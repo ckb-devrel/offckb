@@ -1,4 +1,4 @@
-import { execFile, execFileSync, spawn, ChildProcess } from 'child_process';
+import { execFileSync, spawn, ChildProcess } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import {
@@ -8,7 +8,7 @@ import {
   TERMINAL_RPC_MIN_CKB_VERSION,
 } from '../node/init-chain';
 import { getVersionFromBinary, installCKBBinary } from '../node/install';
-import { getCKBBinaryPath, readSettings } from '../cfg/setting';
+import { getCKBBinaryPath, readSettings, Settings } from '../cfg/setting';
 import { createRPCProxy } from '../tools/rpc-proxy';
 import { markForkFirstRunComplete, readForkState } from '../devnet/fork';
 import { callJsonRpc } from '../util/json-rpc';
@@ -16,7 +16,33 @@ import { Network } from '../type/base';
 import { logger } from '../util/logger';
 import { checkNodeReadiness, waitForNodeReady } from '../devnet/readiness';
 import { devnetTcpListenAddress, subscribeToNodeLogs, SubscriptionHandle } from '../devnet/log-subscription';
-import { SCRIPT_LOG_TARGET } from '../devnet/log-file';
+import { isScriptDebugRecord } from '../devnet/log-file';
+import {
+  cleanupPidFile,
+  closeFileDescriptors,
+  isProcessAlive,
+  nodeDaemonPaths,
+  PidMetadata,
+  readPidFile,
+  reservePidFile,
+  resolveCliEntry,
+  terminateProcess,
+  verifyDaemonIdentity,
+  waitForProcessExit,
+  writePidFile,
+} from '../util/daemon';
+import { assertPlainDevnet } from '../fiber/ckb-env';
+import { acquireEnvLock, EnvLockHandle } from '../fiber/env-lock';
+import { resolveFiberChainScripts } from '../fiber/scripts';
+import { FiberEnvironment, startFiberEnvironment, stopFiberNodes } from '../fiber/manager';
+import { printFiberSummary } from './fiber';
+import { readRuntime } from '../fiber/runtime';
+import { enterGracefulShutdown } from '../util/shutdown';
+import { fiberDaemonPaths } from '../fiber/paths';
+import { assertNodeStopDoesNotOrphanFiber, FIBER_DAEMON_READY_TIMEOUT_MS } from '../fiber/daemon';
+import { bindChildrenToProcessLifetime, ChildLifetimeGuard } from '../util/child-lifetime';
+import { installSessionSignalHandlers, SessionSignalHandlers } from '../util/session-signals';
+import { minerArgs, reapStaleMiners } from '../devnet/stale-miner';
 
 export interface NodeProp {
   version?: string;
@@ -24,18 +50,12 @@ export interface NodeProp {
   binaryPath?: string;
   daemon?: boolean;
   verbose?: boolean;
+  fiber?: boolean;
+  fnnVersion?: string;
+  fiberNodes?: number;
+  fnnBinaryPath?: string;
 }
 
-interface PidMetadata {
-  pid: number;
-  scriptPath: string;
-  startedAt: string;
-  status?: 'starting' | 'running';
-}
-
-const DAEMON_LOG_DIR = 'logs';
-const DAEMON_LOG_FILE = 'daemon.log';
-const DAEMON_PID_FILE = 'daemon.pid';
 const DAEMON_CHILD_ENV = 'OFFCKB_DAEMON_CHILD';
 const NODE_READY_TIMEOUT_MS = 90_000;
 const FORK_NODE_READY_TIMEOUT_MS = 10 * 60_000;
@@ -52,7 +72,17 @@ function cleanChildOutput(data: unknown): string {
     .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '');
 }
 
-export function startNode({ version, network = Network.devnet, binaryPath, daemon, verbose }: NodeProp) {
+export function startNode({
+  version,
+  network = Network.devnet,
+  binaryPath,
+  daemon,
+  verbose,
+  fiber,
+  fnnVersion,
+  fiberNodes,
+  fnnBinaryPath,
+}: NodeProp) {
   if (binaryPath && network !== Network.devnet) {
     logger.warn('Custom binaryPath is only supported for devnet. The provided binaryPath will be ignored.');
   }
@@ -60,9 +90,18 @@ export function startNode({ version, network = Network.devnet, binaryPath, daemo
     logger.warn('Daemon mode is only supported for devnet. The daemon flag will be ignored.');
   }
 
+  if (fiber) {
+    if (network !== Network.devnet) {
+      throw new Error(`--fiber is only supported on the plain local devnet; --network ${network} cannot be used.`);
+    }
+    // A forked devnet is rejected before any daemon respawn, so an
+    // unsupported environment always fails in the foreground.
+    assertPlainDevnet(readSettings());
+  }
+
   switch (network) {
     case Network.devnet:
-      return nodeDevnet({ version, binaryPath, daemon, verbose });
+      return nodeDevnet({ version, binaryPath, daemon, verbose, fiber, fnnVersion, fiberNodes, fnnBinaryPath });
     case Network.testnet:
       return nodeTestnet();
     case Network.mainnet:
@@ -72,13 +111,42 @@ export function startNode({ version, network = Network.devnet, binaryPath, daemo
   }
 }
 
-export async function nodeDevnet({ version, binaryPath, daemon, verbose }: NodeProp) {
+export async function nodeDevnet(props: NodeProp) {
+  const { daemon, fiber } = props;
   if (daemon) {
-    return startDaemon();
+    return startDaemon(!!fiber);
   }
 
   const settings = readSettings();
+  // --fiber shares the devnet environment with the fiber commands, so it
+  // takes the same environment lock before mutating anything, and refuses to
+  // adopt an already-running CKB (use `offckb fiber start` for that).
+  let envLock: EnvLockHandle | null = null;
+  if (fiber) {
+    const occupied = await checkNodeReadiness(settings.devnet.rpcUrl, 1000);
+    if (occupied.ready) {
+      throw new Error(
+        `A CKB node is already answering at ${settings.devnet.rpcUrl}. OffCKB does not take over a node it did not start; ` +
+          'add FNN nodes to it with: offckb fiber start',
+      );
+    }
+    envLock = acquireEnvLock('offckb node --fiber');
+  }
+  try {
+    return await runNodeDevnet(props, envLock, settings);
+  } catch (error) {
+    envLock?.release();
+    throw error;
+  }
+}
+
+async function runNodeDevnet(
+  { version, binaryPath, verbose, fiber, fnnVersion, fiberNodes, fnnBinaryPath }: NodeProp,
+  envLock: EnvLockHandle | null,
+  settings: Settings,
+) {
   const ckbVersion = version || settings.bins.defaultCKBVersion;
+
   let ckbBinPath = '';
   // The version the chain config will be validated against. A managed binary
   // knows its version by construction; a custom --binary-path is probed, and
@@ -124,10 +192,55 @@ export async function nodeDevnet({ version, binaryPath, daemon, verbose }: NodeP
     logger.info(`Forked devnet (${forkState.source}) detected, first run uses --skip-spec-check --overwrite-spec.`);
   }
 
+  // Miners orphaned by an earlier run that died without cleanup (#512) would
+  // keep polling the RPC and start mining on this node as extra miners.
+  await reapStaleMiners(devnetConfigPath);
+
+  // From here on, the CKB node and miner are stopped whenever this process
+  // exits (crash, process.exit), and SIGINT/SIGTERM/SIGHUP always end in an
+  // exit that runs that hook.
+  const lifetime = bindChildrenToProcessLifetime();
+  const signals = installSessionSignalHandlers();
+  try {
+    return await superviseDevnet(
+      { verbose, fiber, fnnVersion, fiberNodes, fnnBinaryPath },
+      { ckbBinPath, devnetConfigPath, forkState, firstRunFlags },
+      envLock,
+      settings,
+      { lifetime, signals },
+    );
+  } catch (error) {
+    // Startup failed: whatever was spawned must not outlive this attempt,
+    // even if the failing path did not stop it itself.
+    lifetime.stopAll();
+    lifetime.dispose();
+    signals.dispose();
+    throw error;
+  }
+}
+
+async function superviseDevnet(
+  { verbose, fiber, fnnVersion, fiberNodes, fnnBinaryPath }: NodeProp,
+  {
+    ckbBinPath,
+    devnetConfigPath,
+    forkState,
+    firstRunFlags,
+  }: {
+    ckbBinPath: string;
+    devnetConfigPath: string;
+    forkState: ReturnType<typeof readForkState>;
+    firstRunFlags: string;
+  },
+  envLock: EnvLockHandle | null,
+  settings: Settings,
+  { lifetime, signals }: { lifetime: ChildLifetimeGuard; signals: SessionSignalHandlers },
+) {
   logger.info(`Launching CKB devnet Node...`);
   const runArgs = ['run', '-C', devnetConfigPath];
   if (firstRunFlags) runArgs.push('--skip-spec-check', '--overwrite-spec');
   const ckbProcess = spawn(ckbBinPath, runArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
+  lifetime.track(ckbProcess);
   // Quiet by default: the node keeps its full log in data/logs/run.log
   // (see `offckb logs`), and contract script debug output streams over the
   // TCP log subscription below. --verbose restores the raw stdout/stderr relay.
@@ -180,7 +293,8 @@ export async function nodeDevnet({ version, binaryPath, daemon, verbose }: NodeP
 
   let minerProcess: ChildProcess;
   try {
-    minerProcess = spawn(ckbBinPath, ['miner', '-C', devnetConfigPath], { stdio: ['ignore', 'pipe', 'pipe'] });
+    minerProcess = spawn(ckbBinPath, minerArgs(devnetConfigPath), { stdio: ['ignore', 'pipe', 'pipe'] });
+    lifetime.track(minerProcess);
   } catch (error) {
     ckbProcess.kill('SIGTERM');
     throw new Error(`CKB miner failed to start: ${(error as Error).message}`);
@@ -214,7 +328,7 @@ export async function nodeDevnet({ version, binaryPath, daemon, verbose }: NodeP
     logSubscription = subscribeToNodeLogs(
       tcpAddress,
       (entry) => {
-        if (entry.target === SCRIPT_LOG_TARGET) logger.info(['CKB-Script:', cleanChildOutput(entry.message)]);
+        if (isScriptDebugRecord(entry)) logger.info(['CKB-Script:', cleanChildOutput(entry.message)]);
       },
       (error) => logger.warn(`${error.message} Full logs remain available via: offckb logs -f`),
     );
@@ -226,30 +340,116 @@ export async function nodeDevnet({ version, binaryPath, daemon, verbose }: NodeP
   if (!verbose) {
     logger.info('Follow the full node log with: offckb logs -f');
   }
+
+  // The CKB environment is up. With --fiber, reuse the saved environment
+  // or initialize a fresh one through the shared Fiber startup flow. Any failure stops everything started here.
+  let fiberEnv: FiberEnvironment | null = null;
+  if (fiber) {
+    const stopStartedProcesses = () => {
+      logSubscription?.close();
+      if (!ckbProcess.killed) ckbProcess.kill('SIGTERM');
+      if (!minerProcess.killed) minerProcess.kill('SIGTERM');
+      proxy.stop();
+      envLock?.release();
+    };
+    try {
+      // startFiberEnvironment owns signals throughout preparation and FNN
+      // startup; its exit then triggers cleanup of CKB and the miner.
+      const endDelegation = signals.delegate();
+      try {
+        fiberEnv = await startFiberEnvironment({
+          version: fnnVersion,
+          binaryPath: fnnBinaryPath,
+          chainScripts: resolveFiberChainScripts(),
+          nodeCount: fiberNodes,
+          settings,
+        });
+      } finally {
+        endDelegation();
+      }
+    } catch (error) {
+      stopStartedProcesses();
+      throw error;
+    }
+    printFiberSummary(fiberEnv);
+    // The environment is built; further mutations by other OffCKB processes
+    // (stop/clean) check the manager records instead of the lock.
+    envLock?.release();
+    envLock = null;
+  }
+
   logger.result({
     command: 'node',
     network: Network.devnet,
     daemon: false,
     rpcUrl: settings.devnet.rpcUrl,
     proxyUrl: `http://127.0.0.1:${settings.devnet.rpcProxyPort}`,
+    ...(fiberEnv
+      ? { fiber: fiberEnv.nodes.map((node) => ({ id: node.id, pid: node.process.pid, rpcUrl: node.rpcUrl })) }
+      : {}),
   });
 
-  // Treat CKB, miner and proxy as one service. A dead CKB must not leave a
-  // healthy-looking proxy and a miner that retries forever.
-  let serviceStopping = false;
-  const stopService = (component: 'CKB node' | 'CKB miner', code: number | null, signal: NodeJS.Signals | null) => {
-    if (serviceStopping) return;
-    serviceStopping = true;
-    logSubscription?.close();
-    if (component !== 'CKB node' && !ckbProcess.killed) ckbProcess.kill('SIGTERM');
-    if (component !== 'CKB miner' && !minerProcess.killed) minerProcess.kill('SIGTERM');
-    proxy.stop();
-    if (process.env[DAEMON_CHILD_ENV] === '1') cleanupPidFile(resolveDaemonPaths().pidFile);
-    logger.error(`${component} exited unexpectedly (code=${code ?? 'null'}, signal=${signal ?? 'none'}).`);
-    process.exitCode = typeof code === 'number' && code > 0 ? code : 1;
+  // Treat CKB, miner, proxy and the FNNs as one service. A dead component
+  // must not leave the rest looking healthy.
+  //
+  // Component-exit and Ctrl+C/SIGTERM shutdowns share ONE cleanup promise:
+  // whoever fires second awaits the in-progress cleanup instead of running a
+  // competing stopFiberNodes on the same handles and exiting the process in
+  // the middle of runtime/lock teardown. Only a component exit reports the
+  // failure and sets the exit code; the signal path reports its own code.
+  type ShutdownTrigger =
+    | { component: string; code: number | null; signal: NodeJS.Signals | null }
+    | { signal: NodeJS.Signals };
+  let shutdownPromise: Promise<void> | null = null;
+  const runShutdownOnce = (trigger: ShutdownTrigger): Promise<void> => {
+    if (shutdownPromise) return shutdownPromise;
+    // Committed to tearing down: a broken stdout/stderr pipe must not abort
+    // the cleanup below (see util/shutdown.ts).
+    enterGracefulShutdown();
+    shutdownPromise = (async () => {
+      const failedComponent = 'component' in trigger ? trigger.component : null;
+      logSubscription?.close();
+      if (failedComponent !== 'CKB node' && !ckbProcess.killed) ckbProcess.kill('SIGTERM');
+      if (failedComponent !== 'CKB miner' && !minerProcess.killed) minerProcess.kill('SIGTERM');
+      proxy.stop();
+      if (fiberEnv) {
+        await stopFiberNodes(fiberEnv.nodes, settings);
+      }
+      if (process.env[DAEMON_CHILD_ENV] === '1') cleanupPidFile(resolveDaemonPaths().pidFile);
+      envLock?.release();
+      lifetime.dispose();
+      if ('component' in trigger) {
+        signals.dispose();
+        logger.error(
+          `${trigger.component} exited unexpectedly (code=${trigger.code ?? 'null'}, signal=${trigger.signal ?? 'none'}).`,
+        );
+        process.exitCode = typeof trigger.code === 'number' && trigger.code > 0 ? trigger.code : 1;
+      }
+    })();
+    return shutdownPromise;
+  };
+  const stopService = (component: string, code: number | null, signal: NodeJS.Signals | null) => {
+    void runShutdownOnce({ component, code, signal });
   };
   ckbProcess.once('exit', (code, signal) => stopService('CKB node', code, signal));
   minerProcess.once('exit', (code, signal) => stopService('CKB miner', code, signal));
+  // A component that already exited (e.g. during the Fiber startup above)
+  // will not emit 'exit' again; stop the rest now instead of leaving them up.
+  for (const [component, child] of [
+    ['CKB node', ckbProcess],
+    ['CKB miner', minerProcess],
+  ] as const) {
+    if (child.exitCode != null || child.signalCode != null) stopService(component, child.exitCode, child.signalCode);
+  }
+  if (fiberEnv) {
+    for (const node of fiberEnv.nodes) {
+      node.process.once('exit', (code, signal) => stopService(`FNN node ${node.id}`, code, signal));
+    }
+  }
+  // Ctrl+C/SIGTERM/SIGHUP stop the whole service through the same shared
+  // cleanup as a component exit (FNN runtime.json, daemon pid file, env lock),
+  // then exit with 128+n.
+  signals.setShutdown(fiberEnv ? 'the devnet and fiber nodes' : 'the devnet', (signal) => runShutdownOnce({ signal }));
 }
 
 // CKB < 0.205.0 rejects the Terminal RPC module during config deserialization
@@ -281,11 +481,7 @@ function waitForChildSpawn(child: ChildProcess, label: string): Promise<void> {
 }
 
 function resolveDaemonPaths() {
-  const settings = readSettings();
-  const logDir = path.join(settings.devnet.dataPath, DAEMON_LOG_DIR);
-  const logFile = path.join(logDir, DAEMON_LOG_FILE);
-  const pidFile = path.join(logDir, DAEMON_PID_FILE);
-  return { logDir, logFile, pidFile };
+  return nodeDaemonPaths(readSettings());
 }
 
 // Best-effort check that the spawned process is the one listening on the RPC
@@ -384,220 +580,6 @@ async function clearForkFirstRunWhenNodeUp(
   }
 }
 
-function readPidFile(pidFile: string): PidMetadata | null {
-  let raw: string;
-  try {
-    raw = fs.readFileSync(pidFile, 'utf8').trim();
-  } catch (error) {
-    // Treat a missing or unreadable PID file as "no daemon".
-    return null;
-  }
-
-  if (!raw) {
-    return null;
-  }
-
-  // Backward compatibility: plain integer PID written by older versions.
-  const plainPid = Number(raw);
-  if (Number.isInteger(plainPid) && plainPid > 0) {
-    return { pid: plainPid, scriptPath: resolveCliEntry() ?? '', startedAt: new Date(0).toISOString() };
-  }
-
-  try {
-    const parsed = JSON.parse(raw) as Partial<PidMetadata>;
-    const pid = Number(parsed.pid);
-    if (Number.isInteger(pid) && pid > 0 && typeof parsed.scriptPath === 'string') {
-      return {
-        pid,
-        scriptPath: parsed.scriptPath,
-        startedAt: parsed.startedAt ?? new Date(0).toISOString(),
-        status: parsed.status,
-      };
-    }
-  } catch {
-    // fall through to sentinel below
-  }
-
-  // Content exists but is neither a valid plain PID nor valid metadata.
-  // Return a sentinel so stopNode can report an invalid PID and clean up.
-  return { pid: NaN, scriptPath: '', startedAt: new Date(0).toISOString() };
-}
-
-function writePidFile(pidFile: string, metadata: PidMetadata) {
-  fs.writeFileSync(pidFile, JSON.stringify(metadata, null, 2));
-}
-
-function reservePidFile(pidFile: string, scriptPath: string): void {
-  let fd: number;
-  try {
-    fd = fs.openSync(pidFile, 'wx');
-  } catch (error) {
-    const err = error as NodeJS.ErrnoException;
-    if (err.code === 'EEXIST') {
-      throw new Error('A CKB devnet daemon startup is already in progress. Try again after it completes.');
-    }
-    throw new Error(`Failed to reserve daemon PID file ${pidFile}: ${err.message}`);
-  }
-
-  let writeError: Error | undefined;
-  try {
-    const reservation: PidMetadata = {
-      pid: process.pid,
-      scriptPath,
-      startedAt: new Date().toISOString(),
-      status: 'starting',
-    };
-    fs.writeFileSync(fd, JSON.stringify(reservation, null, 2));
-  } catch (error) {
-    writeError = error as Error;
-  } finally {
-    fs.closeSync(fd);
-  }
-  if (writeError) {
-    cleanupPidFile(pidFile);
-    throw new Error(`Failed to initialize daemon PID reservation ${pidFile}: ${writeError.message}`);
-  }
-}
-
-function resolveCliEntry(): string | null {
-  // In priority order. process.argv[1] is the most reliable for a Node CLI.
-  // OFFCKB_CLI_PATH is an escape hatch for packaged/npx/weird environments.
-  // require.main?.filename is a final fallback when argv is unavailable.
-  const candidates = [process.env.OFFCKB_CLI_PATH, process.argv[1], require.main?.filename].filter(
-    (c): c is string => typeof c === 'string' && c.length > 0,
-  );
-
-  for (const candidate of candidates) {
-    try {
-      const resolved = path.resolve(candidate);
-      const stats = fs.statSync(resolved);
-      if (stats.isFile()) {
-        return resolved;
-      }
-    } catch {
-      // Candidate is missing or not a file; try the next one.
-    }
-  }
-
-  return null;
-}
-
-function isProcessAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    const err = error as NodeJS.ErrnoException;
-    if (err.code === 'ESRCH') return false;
-    if (err.code === 'EPERM') throw new Error(`Permission denied when checking daemon process ${pid}.`);
-    throw error;
-  }
-}
-
-function cleanupPidFile(pidFile: string) {
-  try {
-    fs.unlinkSync(pidFile);
-  } catch (error) {
-    logger.warn(`Failed to remove PID file ${pidFile}:`, error);
-  }
-}
-
-function waitForProcessExit(pid: number, timeoutMs: number): Promise<boolean> {
-  const start = Date.now();
-  return new Promise((resolve, reject) => {
-    const check = () => {
-      try {
-        if (!isProcessAlive(pid)) {
-          resolve(true);
-          return;
-        }
-      } catch (error) {
-        reject(error);
-        return;
-      }
-      if (Date.now() - start >= timeoutMs) {
-        resolve(false);
-        return;
-      }
-      setTimeout(check, 100);
-    };
-    check();
-  });
-}
-
-function getProcessCommandLine(pid: number): Promise<string | null> {
-  return new Promise((resolve) => {
-    // Argument arrays, never an interpolated shell string: even though pid is
-    // validated as a positive integer on every path here, execFile keeps that
-    // true after any future refactor.
-    const [cmd, args]: [string, string[]] =
-      process.platform === 'win32'
-        ? ['wmic', ['process', 'where', `ProcessId=${pid}`, 'get', 'CommandLine', '/format:list']]
-        : ['ps', ['-p', String(pid), '-o', 'args=']];
-    execFile(cmd, args, (error, stdout) => {
-      if (error) {
-        resolve(null);
-        return;
-      }
-      if (process.platform === 'win32') {
-        const match = stdout.match(/CommandLine=(.+)/);
-        resolve(match ? match[1].trim() : null);
-      } else {
-        resolve(stdout.trim());
-      }
-    });
-  });
-}
-
-async function verifyDaemonIdentity(pid: number, metadata: PidMetadata): Promise<boolean> {
-  const cmdline = await getProcessCommandLine(pid);
-  if (!cmdline) {
-    return false;
-  }
-
-  // The daemon child re-runs the same CLI entry point, so its command line
-  // should reference the same script and should be a Node process.
-  const scriptName = path.basename(metadata.scriptPath);
-  const scriptDir = path.dirname(metadata.scriptPath);
-  const looksLikeNode = cmdline.includes('node') || cmdline.includes('nodejs');
-  const looksLikeOurScript =
-    cmdline.includes(metadata.scriptPath) || (scriptName !== '' && cmdline.includes(scriptName));
-  const looksLikeOffckb = cmdline.includes('offckb') || scriptDir.includes('offckb');
-
-  return looksLikeNode && (looksLikeOurScript || looksLikeOffckb);
-}
-
-function terminateProcess(pid: number, signal: 'SIGTERM' | 'SIGKILL'): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (process.platform === 'win32') {
-      // Windows has no POSIX signals and process.kill(pid) only terminates the
-      // single process. Use taskkill to terminate the whole tree.
-      // /T kills the process and all child processes.
-      // /F forces termination when SIGKILL is requested.
-      const args = signal === 'SIGKILL' ? ['/T', '/F', '/PID', String(pid)] : ['/T', '/PID', String(pid)];
-      const taskkill = spawn('taskkill', args, { stdio: 'ignore' });
-      taskkill.on('error', reject);
-      taskkill.on('exit', () => {
-        // taskkill may return non-zero if the process is already gone, which
-        // is acceptable for our purposes.
-        resolve();
-      });
-      return;
-    }
-
-    // On POSIX, detached: true makes the child a session/process group leader.
-    // A negative pid sends the signal to the entire process group, ensuring
-    // the CKB node, miner and RPC proxy all receive it.
-    try {
-      process.kill(-pid, signal);
-      resolve();
-    } catch (error) {
-      reject(error);
-    }
-  });
-}
-
 async function failDaemonStartup(error: Error, pid: number, pidFile: string): Promise<never> {
   let exited = false;
   try {
@@ -628,7 +610,7 @@ async function failDaemonStartup(error: Error, pid: number, pidFile: string): Pr
   throw error;
 }
 
-async function startDaemon() {
+async function startDaemon(waitForFiber = false) {
   const { logDir, logFile, pidFile } = resolveDaemonPaths();
 
   try {
@@ -745,6 +727,11 @@ async function startDaemon() {
         `CKB devnet daemon failed to become ready. See ${logFile}. ${readiness.error ?? 'Daemon process exited.'}`,
       );
     }
+    if (waitForFiber) {
+      // node --fiber --daemon: the child records a running fiber environment
+      // in runtime.json only after every Fiber startup check has passed.
+      await waitForFiberRuntimeRunning(child.pid!, settings, logFile);
+    }
     writePidFile(pidFile, { ...metadata, status: 'running' });
   } catch (error) {
     return failDaemonStartup(error as Error, child.pid, pidFile);
@@ -766,18 +753,22 @@ async function startDaemon() {
   });
 }
 
-function closeFileDescriptors(...fds: (number | undefined)[]) {
-  for (const fd of fds) {
-    if (fd === undefined) continue;
-    try {
-      fs.closeSync(fd);
-    } catch {
-      // ignore
+async function waitForFiberRuntimeRunning(managerPid: number, settings: Settings, logFile: string) {
+  const start = Date.now();
+  while (Date.now() - start < FIBER_DAEMON_READY_TIMEOUT_MS) {
+    if (!isProcessAlive(managerPid)) {
+      throw new Error(`The daemon exited before the fiber environment became ready. See ${logFile}.`);
     }
+    const runtime = readRuntime(settings);
+    if (runtime && runtime.managerPid === managerPid && runtime.status === 'running') {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500));
   }
+  throw new Error(`Timed out waiting for the fiber environment to become ready. See ${logFile}.`);
 }
 
-export async function stopNode() {
+export async function stopNode(options: { force?: boolean } = {}) {
   const { pidFile } = resolveDaemonPaths();
 
   const metadata = readPidFile(pidFile);
@@ -785,6 +776,32 @@ export async function stopNode() {
     logger.warn(`No daemon PID file found at ${pidFile}. Is the devnet daemon running?`);
     logger.result({ command: 'node.stop', stopped: false, reason: 'not-running' });
     return;
+  }
+
+  // FNNs managed by a separate fiber daemon must be stopped by that daemon's
+  // owner command; node stop never reaches across another manager. The guard
+  // fires only for a CONFIRMED fiber daemon — an unverifiable (recycled or
+  // foreign) PID must not deadlock node stop, and the runtime-based check
+  // below (assertNodeStopDoesNotOrphanFiber) remains the fail-closed net for
+  // any live fiber manager, verified or not.
+  const settings = readSettings();
+  const fiberDaemon = readPidFile(fiberDaemonPaths(settings).pidFile);
+  if (
+    fiberDaemon &&
+    Number.isInteger(fiberDaemon.pid) &&
+    fiberDaemon.pid > 0 &&
+    isProcessAlive(fiberDaemon.pid) &&
+    (await verifyDaemonIdentity(fiberDaemon.pid, fiberDaemon))
+  ) {
+    if (!options.force) {
+      throw new Error(
+        `Fiber nodes are managed by a separate fiber daemon (PID ${fiberDaemon.pid}). ` +
+          'Stop them first with: offckb fiber stop, or override with: offckb node stop --force',
+      );
+    }
+    logger.warn(
+      `Fiber nodes managed by the fiber daemon (PID ${fiberDaemon.pid}) will keep running on a stopped chain (--force).`,
+    );
   }
 
   const pid = metadata.pid;
@@ -811,6 +828,10 @@ export async function stopNode() {
         `If you are sure this is the daemon, stop it manually and remove ${pidFile}.`,
     );
   }
+
+  // A fiber environment managed by another live process (a foreground
+  // terminal) would be orphaned on the stopped chain — refuse unless forced.
+  assertNodeStopDoesNotOrphanFiber({ ckbDaemonPid: pid, force: options.force }, settings);
 
   logger.info(`Stopping CKB devnet daemon (PID ${pid})...`);
   try {

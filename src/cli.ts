@@ -18,12 +18,25 @@ import { debugSingleScript, debugTransaction, parseSingleScriptOption } from './
 import { logsCommand, LogsOptions } from './cmd/logs';
 import { printSystemScripts } from './cmd/system-scripts';
 import { transferAll } from './cmd/transfer-all';
+import {
+  fiberCleanCommand,
+  fiberInit,
+  fiberLogs,
+  fiberStart,
+  fiberStatusCommand,
+  fiberStopCommand,
+  FiberLogsOptions,
+  FiberStartOptions,
+} from './cmd/fiber';
+import { FiberCleanOptions } from './fiber/clean';
 import { genSystemScriptsJsonFile } from './scripts/gen';
 import { CKBDebugger } from './tools/ckb-debugger';
 import { resolveMainnetForkOverride } from './util/fork-safety';
 import { logger } from './util/logger';
+import { installBrokenPipeHandlers } from './util/shutdown';
 import { Network } from './type/base';
 import { status } from './cmd/status';
+import { coreCommandIndex, registerPluginManagement } from './plugins/cli';
 
 const version = require('../package.json').version;
 const description = require('../package.json').description;
@@ -81,10 +94,33 @@ const nodeCommand = program
     '--verbose',
     'Print the full raw node/miner output (default shows lifecycle events, script output, tx hashes, and RPC errors)',
   )
+  .option('--fiber', 'Also start Fiber (FNN) nodes on the devnet (plain local chain only)')
+  .option('--fnn-version <fnnVersion>', 'Specify the FNN version to use with --fiber')
+  .option('--fnn-binary-path <fnnBinaryPath>', 'Specify a locally built FNN binary to use with --fiber')
+  .option(
+    '--fiber-nodes <count>',
+    'Initial FNN node count (1-16, default 2); add nodes with fiber init',
+    (value: string) => {
+      const parsed = Number(value);
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 16) {
+        throw new InvalidArgumentError('--fiber-nodes must be an integer between 1 and 16');
+      }
+      return parsed;
+    },
+  )
   .action(
     async (
       version: string,
-      options: { network: Network; binaryPath?: string; daemon?: boolean; verbose?: boolean },
+      options: {
+        network: Network;
+        binaryPath?: string;
+        daemon?: boolean;
+        verbose?: boolean;
+        fiber?: boolean;
+        fnnVersion?: string;
+        fiberNodes?: number;
+        fnnBinaryPath?: string;
+      },
     ) => {
       return startNode({
         version,
@@ -92,6 +128,10 @@ const nodeCommand = program
         binaryPath: options.binaryPath,
         daemon: options.daemon,
         verbose: options.verbose,
+        fiber: options.fiber,
+        fnnVersion: options.fnnVersion,
+        fiberNodes: options.fiberNodes,
+        fnnBinaryPath: options.fnnBinaryPath,
       });
     },
   );
@@ -99,7 +139,95 @@ const nodeCommand = program
 nodeCommand
   .command('stop')
   .description('Stop the running CKB devnet daemon')
-  .action(async () => stopNode());
+  .option('--force', 'Stop CKB even while a foreground fiber environment is running (its FNNs keep running)')
+  .action(async (options: { force?: boolean }) => stopNode(options));
+
+const fiberCommand = program.command('fiber').description('Manage Fiber (FNN) nodes on the local devnet');
+
+fiberCommand
+  .command('init [FNN-Version]')
+  .description('Prepare Fiber configs and keys without starting FNN (optional before start)')
+  .addOption(
+    new Option('--nodes <count>', 'Prepare node ids 1 through N (1-16, first-use default 2)')
+      .argParser((value: string) => {
+        const count = Number(value);
+        if (!Number.isInteger(count) || count < 1 || count > 16)
+          throw new InvalidArgumentError('--nodes must be between 1 and 16');
+        return count;
+      })
+      .conflicts('add'),
+  )
+  .option('--add', 'Append one new node to an existing environment')
+  .option('-b, --binary-path <binaryPath>', 'FNN binary to select when first preparing the environment')
+  .addOption(
+    new Option('--account-index <index>', 'Built-in funding account for --add')
+      .argParser((value: string) => {
+        const index = Number(value);
+        if (!Number.isInteger(index) || index < 0)
+          throw new InvalidArgumentError('--account-index must be a non-negative integer');
+        return index;
+      })
+      .conflicts('randomAccount'),
+  )
+  .option('--random-account', 'Generate an unfunded account for --add')
+  .action(fiberInit);
+
+fiberCommand
+  .command('start [FNN-Version]')
+  .description('Start Fiber (FNN) nodes on the running devnet CKB')
+  .option(
+    '--nodes <count>',
+    'Initial node count (1-16, default 2); existing environments retain their node list',
+    (value: string) => {
+      const parsed = Number(value);
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 16) {
+        throw new InvalidArgumentError('--nodes must be an integer between 1 and 16');
+      }
+      return parsed;
+    },
+  )
+  .option('-b, --binary-path <binaryPath>', 'Specify a locally built FNN binary path to use')
+  .option('--daemon', 'Run the fiber nodes in the background as a daemon')
+  .action(async (version: string | undefined, options: FiberStartOptions) => {
+    return fiberStart(version, options);
+  });
+
+fiberCommand
+  .command('stop')
+  .description('Stop the daemon-managed fiber nodes')
+  .action(async () => fiberStopCommand());
+
+fiberCommand
+  .command('status')
+  .description('Show the status of the local CKB and all fiber nodes')
+  .action(async () => fiberStatusCommand());
+
+fiberCommand
+  .command('logs')
+  .description('Show the log of a fiber node')
+  .requiredOption('--node <id>', 'Which fiber node to read logs from', (value: string) => {
+    const parsed = Number(value);
+    if (!Number.isInteger(parsed) || parsed <= 0) {
+      throw new InvalidArgumentError('--node must be a positive integer');
+    }
+    return parsed;
+  })
+  .option('-f, --follow', 'Stream new log lines as they are written (like tail -f)')
+  .option('--tail <lines>', 'Show the last N lines before following', (value: string) => {
+    const parsed = Number(value);
+    if (!Number.isInteger(parsed) || parsed < 0) {
+      throw new InvalidArgumentError('--tail must be a non-negative integer');
+    }
+    return parsed;
+  })
+  .action((options: FiberLogsOptions) => fiberLogs(options));
+
+fiberCommand
+  .command('clean')
+  .description('Clean the fiber environment (does not touch the devnet CKB config or chain data)')
+  .option('-d, --data', 'Only remove the FNN stores, keep node accounts, identity keys and configs')
+  .option('-y, --yes', 'Skip the confirmation prompt')
+  .action(async (options: FiberCleanOptions) => fiberCleanCommand(options));
 
 program
   .command('logs')
@@ -187,13 +315,18 @@ program
 
 program
   .command('clean')
-  .description('Clean the devnet data, need to stop running the chain first')
-  .option('-d, --data', 'Only remove chain data, keep devnet config files')
+  .description('Reset the devnet (deletes data); stop the chain first')
+  .option('-d, --data', 'Delete chain and Fiber stores, keep configs, accounts and keys')
   .action((options: { data?: boolean }) => clean(options));
 program
   .command('accounts')
   .description('Print account list info')
-  .option('--show-private-keys', 'Include built-in dev private keys (hidden by default)')
+  .addOption(new Option('--show-private-keys', 'Include built-in dev private keys (default, except on a Mainnet fork)'))
+  .addOption(
+    new Option('--hide-private-keys', 'Omit private keys, e.g. when output is captured in logs').conflicts(
+      'showPrivateKeys',
+    ),
+  )
   .action(async (options) => {
     await accounts(options);
   });
@@ -274,21 +407,17 @@ mainnetForkOverrideOption(
 });
 
 program
-  .command('install')
-  .description('Install a tool binary used by offckb (e.g. the native ckb-debugger)')
-  .addArgument(new Argument('<tool>', 'The tool to install').choices(['ckb-debugger']))
-  .action(async () => {
-    await CKBDebugger.installCKBDebuggerBinary();
-  });
-
-program
   .command('debugger')
   .description('Port of the raw CKB Standalone Debugger')
   .passThroughOptions()
   .allowUnknownOption()
   .helpOption(false) // Disable the default help option
-  .action(async () => {
-    return CKBDebugger.runWithArgs(process.argv.slice(2));
+  .action(async (...args: unknown[]) => {
+    // Commander already split the plugin arguments from the command name and
+    // consumed the `--` separator; passing raw process.argv would inject the
+    // literal `debugger` token into the binary's arguments.
+    const command = args[args.length - 1] as { args: string[] };
+    return CKBDebugger.runWithArgs(command.args);
   });
 
 program
@@ -339,21 +468,12 @@ devnetCommand
   .option('--dry-run', 'Run source/spec/database preflight without replacing the current devnet')
   .action(devnetFork);
 
+const plugins = registerPluginManagement(program);
+
 function normalizeGlobalJsonFlag(argv: string[]): string[] {
   const jsonRequested = argv.slice(2).includes('--json');
   if (!jsonRequested) return argv;
   return [argv[0], argv[1], '--json', ...argv.slice(2).filter((arg) => arg !== '--json')];
-}
-
-function installBrokenPipeHandlers() {
-  for (const stream of [process.stdout, process.stderr]) {
-    stream.on('error', (error: NodeJS.ErrnoException) => {
-      if (error.code === 'EPIPE') {
-        process.exit(0);
-      }
-      throw error;
-    });
-  }
 }
 
 function configureCommanderErrors(command: Command) {
@@ -368,19 +488,26 @@ function configureCommanderErrors(command: Command) {
 
 export async function runCli(argv: string[] = process.argv): Promise<void> {
   installBrokenPipeHandlers();
-  const normalizedArgv = normalizeGlobalJsonFlag(argv);
-  if (normalizedArgv.includes('--json')) logger.setJsonMode(true);
-
-  if (!normalizedArgv.slice(2).length) {
-    program.outputHelp();
-    return;
-  }
-
-  configureCommanderErrors(program);
-
   try {
+    const commandIndex = coreCommandIndex(program, argv);
+    if (argv.slice(2, commandIndex === -1 ? argv.length : commandIndex).includes('--json')) logger.setJsonMode(true);
+    // Determine the plugin boundary before the legacy global flag normalization.
+    // Only core arguments may participate in --json promotion.
+    const invocation = plugins.prepare(argv);
+    const normalizedArgv = normalizeGlobalJsonFlag(invocation.argv);
+    if (normalizedArgv.includes('--json')) logger.setJsonMode(true);
+    if (!normalizedArgv.slice(2).length) {
+      program.outputHelp();
+      return;
+    }
+    configureCommanderErrors(program);
     await program.parseAsync(normalizedArgv);
-    if (logger.isJsonMode() && !logger.hasResult() && (process.exitCode == null || process.exitCode === 0)) {
+    if (
+      !invocation.delegated() &&
+      logger.isJsonMode() &&
+      !logger.hasResult() &&
+      (process.exitCode == null || process.exitCode === 0)
+    ) {
       logger.result({ command: activeCommand, completed: true });
     }
   } catch (error) {

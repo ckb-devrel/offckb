@@ -14,9 +14,7 @@ CKB local development network for your first try.
 - Create boilerplate to build CKB Smart Contract in Typescript
 - Proxy RPC that automatically dumps failed transactions for easier debugging
 
-**Migrate from v0.3.x to v0.4.x:**
-
-There are BREAKING CHANGES between v0.3.x and v0.4.x, make sure to read the [migration guide](/docs/migration.md) before upgrading.
+**Upgrading from v0.4.x to v0.5.0?** Restart with your existing devnet data. Rebuild only if you want Fiber on a chain whose genesis lacks the Fiber contracts. If you capture `offckb accounts` output, add `--hide-private-keys` to keep the previous default. See the [upgrade guide](docs/migration.md#migration-from-v04x-to-v050) for debugger, settings and reset changes, or the [v0.3.x to v0.4.x instructions](docs/migration.md#migration-from-v03x-to-v04x) if you are upgrading from v0.3.x.
 
 ---
 
@@ -31,6 +29,7 @@ There are BREAKING CHANGES between v0.3.x and v0.4.x, make sure to read the [mig
   - [5. Explore Built-in Scripts {#explore-scripts}](#5-explore-built-in-scripts-explore-scripts)
   - [6. Tweak Devnet Config {#tweak-devnet-config}](#6-tweak-devnet-config-tweak-devnet-config)
   - [7. Fork Mainnet/Testnet Into Your Devnet {#fork-devnet}](#7-fork-mainnettestnet-into-your-devnet-fork-devnet)
+  - [8. Run a Fiber Devnet {#fiber-devnet}](#8-run-a-fiber-devnet-fiber-devnet)
 - [Config Setting](#config-setting)
   - [List All Settings](#list-all-settings)
   - [Set CKB version](#set-ckb-version)
@@ -73,6 +72,12 @@ Options:
 Commands:
   node [CKB-Version]                            Use the CKB to start devnet
   node stop                                     Stop the running CKB devnet daemon
+  fiber init [FNN-Version]                      Prepare Fiber configs and keys without starting FNN (optional)
+  fiber start [FNN-Version]                     Start Fiber (FNN) nodes on the running devnet CKB
+  fiber stop                                    Stop the daemon-managed fiber nodes
+  fiber status                                  Show the status of the local CKB and all fiber nodes
+  fiber logs --node <id>                        Show the log of a fiber node
+  fiber clean                                   Clean the fiber environment
   create [options] [project-name]               Create a new CKB Smart Contract project in JavaScript.
   deploy [options]                              Deploy contracts to different networks, only supports devnet and testnet
   debug [options]                               Quickly debug transaction with tx-hash
@@ -83,7 +88,7 @@ Commands:
   transfer [options] [toAddress] [amountInCKB]  Transfer CKB tokens to address, only devnet and testnet
   transfer-all [options] [toAddress]            Transfer All CKB tokens to address, only devnet and testnet
   balance [options] [toAddress]                 Check account balance, only devnet and testnet
-  install <tool>                                Install a tool binary used by offckb (e.g. the native ckb-debugger)
+  install [options] <source>                    Alias for `offckb plugin install <source>` (plugins and binary tools)
   debugger                                      Port of the raw CKB Standalone Debugger
   status [options]                              Show ckb-tui status interface
   logs [options] [target]                       Show devnet logs: node (default), contract script debug output, miner, or RPC proxy events
@@ -145,6 +150,8 @@ Stop the daemon later with:
 ```sh
 offckb node stop
 ```
+
+If a fiber environment is running in a foreground terminal, `node stop` refuses rather than orphaning its FNNs on a stopped chain — stop them there first, or pass `offckb node stop --force` to stop CKB anyway (the FNNs keep running).
 
 **View Logs**
 
@@ -225,7 +232,9 @@ The generated project uses `ckb-testtool` with the WASM debugger by default, whi
 offckb install ckb-debugger
 ```
 
-This downloads the prebuilt `ckb-debugger` binary for your platform from the official [ckb-standalone-debugger releases](https://github.com/nervosnetwork/ckb-standalone-debugger/releases) and puts a `ckb-debugger` shim next to the offckb binary so it is available on PATH.
+(`offckb install <source>` is an alias of `offckb plugin install <source>`; both share one install lifecycle.)
+
+This installs the catalog-pinned native debugger or adopts a qualifying v0.4 installation. With the default plugin home, installation puts a `ckb-debugger` shim next to `offckb` when possible. Check [debugger migration and PATH setup](docs/binary-tools.md#upgrading-ckb-debugger) if your project still resolves an older debugger.
 
 Then disable the WASM debugger in your mock test file:
 
@@ -324,9 +333,9 @@ All debug utilities are powered by [ckb-debugger](https://github.com/nervosnetwo
 offckb install ckb-debugger
 ```
 
-This downloads the prebuilt binary for your platform from the official [ckb-standalone-debugger releases](https://github.com/nervosnetwork/ckb-standalone-debugger/releases) (no Rust toolchain or compilation needed), verifies its checksum, and exposes it on PATH.
+This is an alias of `offckb plugin install ckb-debugger`. It adopts an eligible legacy install or downloads and verifies the prebuilt version pinned in the OffCKB catalog. To locate the managed executable, run `offckb plugin which ckb-debugger`. See [upgrading ckb-debugger](docs/binary-tools.md#upgrading-ckb-debugger) for path and version details.
 
-To uninstall, remove the binary under the offckb data directory (see `offckb config list`) and the `ckb-debugger` shim next to the offckb binary.
+To uninstall, run `offckb plugin remove ckb-debugger`; it removes the managed binary and the offckb-owned shim while keeping data and cache.
 
 ### 5. Explore Built-in Scripts {#explore-scripts}
 
@@ -383,12 +392,16 @@ offckb devnet config --set ckb.rpc.enable_deprecated_rpc=true --set miner.client
 
 If your terminal is non-interactive (no TTY, e.g. CI/remote pipeline), use `--set` mode directly instead of the full-screen editor.
 
-1. Save changes and restart devnet:
+1. Save changes and restart devnet. Stop a foreground node with Ctrl+C, or stop a daemon with:
 
 ```sh
-offckb clean -d
-offckb node
+offckb node stop
+offckb node # reuse the original options, e.g. --fiber --daemon
 ```
+
+Restart with the same options used originally, including `--fiber` when applicable, so Fiber starts with CKB again. If Fiber was started separately with `fiber start`, stop it before CKB and restart it separately afterward.
+
+Ordinary runtime config changes do not require deleting data. Changes to the genesis/spec may require an explicit reset with `offckb clean -d`: this deletes chain history and Fiber channel/payment stores, while preserving configs and keys. If system-cell hashes changed, update the retained Fiber contract references before starting Fiber; see [recovery after genesis or contract changes](docs/fiber-devnet.md#修改创世或系统合约后的恢复). `offckb clean` removes the environment under the devnet directory, including Fiber keys; externally referenced files remain.
 
 1. (Advanced) Locate your Devnet config folder for manual edits:
 
@@ -411,8 +424,8 @@ Example result:
 Pay attention to the `devnet.configPath` and `devnet.dataPath`.
 
 1. `cd` into the `devnet.configPath` . Modify the config files as needed. See [Custom Devnet Setup](https://docs.nervos.org/docs/node/run-devnet-node#custom-devnet-setup) and [Configure CKB](https://github.com/nervosnetwork/ckb/blob/develop/docs/configure.md) for details.
-2. After modifications, run `offckb clean -d` to remove the chain data if needed while keeping the updated config files.
-3. Restart local blockchain by running `offckb node`
+2. Stop and restart the local blockchain with `offckb node` and the original options (including `--fiber` if used) to apply runtime changes.
+3. Only when rebuilding the genesis/spec, explicitly reset with `offckb clean -d`; it deletes chain history and Fiber channel/payment stores while keeping the updated configs and keys.
 
 ### 7. Fork Mainnet/Testnet Into Your Devnet {#fork-devnet}
 
@@ -444,7 +457,66 @@ On a forked devnet, `offckb system-scripts`, transfers, deploys and `offckb debu
 
 `offckb transfer` fails closed on a Mainnet fork: non-built-in keys require `--allow-external-key-on-mainnet-fork`, and inputs copied from Mainnet are rejected even with that override. (`--allow-mainnet-replay-risk` from 0.4.9 remains as a deprecated alias.)
 
+### 8. Run a Fiber Devnet {#fiber-devnet}
+
+OffCKB can start and manage a local [Fiber](https://github.com/nervosnetwork/fiber) development environment on top of the devnet: the Fiber contracts (`auth`, `funding_lock`, `commitment_lock`) live in the local chain's genesis block, and each FNN node gets its own CKB account, network identity, ports, data and log file.
+
+```sh
+# Start CKB, miner, RPC proxy and 2 FNN nodes in one command
+offckb node --fiber
+
+# Or start only the FNN nodes on an already-running devnet (auto-initializes on first use)
+offckb node
+offckb fiber start
+
+# Background mode
+offckb node --fiber --daemon      # one manager for CKB + FNNs, stopped by `offckb node stop`
+offckb fiber start --daemon       # separate fiber manager, stopped by `offckb fiber stop`
+
+# Inspect
+offckb fiber status [--json]
+offckb fiber logs --node 1 [-f]
+
+# Clean up
+offckb fiber clean --data         # delete only the FNN stores (channels/payments)
+offckb fiber clean                # delete the whole fiber environment
+```
+
+- Only the plain local devnet is supported: no mainnet/testnet, and no forked devnet (a `fork.json` present in the devnet directory rejects Fiber startup).
+- OffCKB manages FNN processes, configuration, accounts and management RPC. It does not depend on LSP or `lsp-cli`; extension features are optional and must be supported by the selected FNN executable.
+- A plain `offckb node` continues to use the existing v0.4 chain. To enable Fiber on a chain whose genesis lacks the contracts, follow the [Fiber migration steps](docs/migration.md#rebuild-only-if-you-want-fiber-on-an-existing-v04-devnet). Rebuilding deletes local chain state and changes the genesis hash.
+- New node `N` defaults to built-in CKB account `N+2`, RPC port `21713+N` and P2P port `8343+N`. The account binding is saved, not recalculated on restart. Up to 16 nodes: first start with `offckb fiber start --nodes 4`, or prepare them without starting with `offckb fiber init --nodes 4`. Append a node with `offckb fiber init --add`; optionally choose `--account-index 12` or `--random-account` (unfunded).
+- First initialization downloads a tested FNN release (currently `0.9.0`), unless a version or `--binary-path <fnn>` is supplied (`--fnn-binary-path` with `node --fiber`). Downloads are verified against pinned SHA-256 digests. The absolute program and template paths are saved in `fiber/nodes.yml`; subsequent starts reuse that program without downloading or upgrading. Startup selection flags must agree with an existing environment. Use `fiber init --add` or `fiber init --nodes N` to prepare additional nodes.
+- Every FNN writes stdout/stderr to `devnet/fiber/nodes/<id>/fnn.log`. Each node has a persistent full `config.yml`, generated once by initialization and never overwritten by startup. `nodes.yml` records its `config_file`, funding `account`, and `rpc_token_file`; relative paths resolve from `nodes.yml`. Keep the local chain/scripts, fixed ports, node store location and required `fiber`/`rpc`/`ckb` services and `info`/`peer` RPC modules. Other services and modules may be added. The old `nodes[].config` format is unsupported; there is no legacy environment migration.
+- Startup checks every registered config and key before creating FNN processes, then verifies chain, network identity and funding lock. Zero-balance accounts can start and wait for external funding; initialization does not pre-fund random accounts. Shared funding locks are permitted with a warning about Cell contention. Missing files or changed account bindings fail explicitly instead of generating replacement keys.
+- One fiber environment per machine: the RPC/P2P ports are fixed per node id, so a second concurrent fiber environment fails its port check. Note the CKB side of the check is the chain's genesis hash, and every plain offckb devnet shares the same genesis — if you run several offckb environments on one machine (e.g. separate `XDG_DATA_HOME`), make sure `fiber start` attaches to the CKB you actually started for it; when in doubt, check `offckb fiber status` against the environment you mean to use.
+- Initialization also prepares independent Biscuit keys (`nodes/<id>/biscuit/private.key`, `public.key`) and a management `rpc-token` for each node. Authentication is off by default; to enable it, put the generated public key in `rpc.biscuit_public_key`. OffCKB automatically sends the node's token on internal RPC calls and reports authentication errors separately from stopped nodes. If you or an external tool replace the RPC public key, also supply a matching management token with node/peer permissions. These credentials do not grant channel/payment access.
+- `fiber status` includes `CUSTOM_CONFIG` (`yes`, `no`, `unknown`) compared with the node's initialization baseline `config.default.yml`. Running nodes use their startup snapshot until restarted; stopped/new nodes report pending config. Missing baselines do not overwrite user files. Runtime records contain public account information and credential paths, never private keys or token contents.
+- Stop/restart preserves chain and Fiber data. `fiber clean --data` resets only FNN stores and keeps configs, accounts, passwords, Biscuit keys and tokens. Both data-only clean commands refuse before deleting anything if a registered config/token file is inside a deletion target; relocate the file and update `nodes.yml` first. `fiber clean` deletes the Fiber directory; `clean --data` resets the chain and dependent FNN stores; `clean` deletes the devnet directory. Referenced files outside the directory being removed remain. None of the clean commands is a normal restart.
+
+To customize a node before its first launch, after CKB is running:
+
+```sh
+offckb fiber init --nodes 3 --binary-path /absolute/path/to/fnn
+# Edit the printed node config for features supported by your FNN executable.
+offckb fiber start --daemon
+# After editing config: stop and start Fiber to apply changes.
+offckb fiber stop
+offckb fiber start --daemon
+```
+
+The complete lifecycle and configuration contract is in [Fiber devnet design](docs/fiber-devnet.md).
+
+- UDT channels: the FNN config whitelists the devnet sUDT and xUDT issued by built-in account 19, so issue test UDTs from that account (`offckb udt issue ... --privkey-file` with account 19's key) to the node accounts before opening UDT channels. A few things that differ from plain CKB channels:
+  - `offckb udt issue <amount>` takes the amount in the token's base unit (no 10^8 conversion): `3000` issues 0.00003 sUDT at 8 decimals, so issue generously before funding a channel.
+  - Both sides of a UDT channel must hold the UDT. The accepting node needs its own UDT cells — otherwise `accept_channel` fails with "can not find enough UDT owner cells" — so issue the UDT to both node accounts first.
+  - UDT channels are not auto-accepted (CKB channels are). After `open_channel` the peer stays in `NegotiatingFunding` until you call `accept_channel` on the peer node, and its `funding_amount` must be `0x0` — a nonzero amount fails with "invalid funding tx".
+
 ## Config Setting
+
+Starting with v0.5.0, `config set` and `config rm proxy` return an error if the settings file
+cannot be read, parsed, or saved. Use the path in the error to repair the file or permissions,
+then retry the command.
 
 ### List All Settings
 
@@ -501,6 +573,8 @@ LOG_LEVEL=debug offckb node
   - version: 1.0.0
 - [x] Nostr-Lock https://github.com/cryptape/nostr-binding/tree/main/contracts/nostr-lock
   - version: 25dd59d
+- [x] Fiber (auth / funding-lock / commitment-lock) https://github.com/nervosnetwork/fiber
+  - commit id: e6cb7ac (FNN v0.9.0)
 - [x] Type ID built-in
 
 ## Accounts
@@ -508,11 +582,13 @@ LOG_LEVEL=debug offckb node
 On a pure OffCKB devnet, OffCKB comes with 20 pre-funded accounts, each initialized with `42_000_000_00000000` capacity in the genesis block. A fork keeps the source chain genesis and therefore has no OffCKB genesis allocation; built-in dev accounts are funded by locally mined cellbase cells instead.
 
 ```sh
-offckb accounts
-offckb accounts --show-private-keys  # trusted local terminals only
+offckb accounts                      # prints address, private key, pubkey and lock script
+offckb accounts --hide-private-keys  # omit private keys, e.g. when output goes to logs
 ```
 
-On a Mainnet fork, `accounts` re-encodes the same dev lock scripts with the `ckb` address prefix. Once the Indexer is caught up it also reports each account's spendable pure-CKB balance; until then the field is omitted with a warning. Private keys are hidden by default so JSON and agent logs do not collect them.
+Starting with v0.5.0, `accounts` prints the built-in public test private keys by default, including in `--json` output. Use `offckb --json accounts --hide-private-keys` to preserve the v0.4 output for automation.
+
+On a Mainnet fork, `accounts` re-encodes the same dev lock scripts with the `ckb` address prefix, so private keys are hidden by default there; pass `--show-private-keys` (trusted local terminals only) to print them. Once the Indexer is caught up it also reports each account's spendable pure-CKB balance; until then the field is omitted with a warning.
 
 - All private keys are stored in the `account/keys` file.
 - Detailed information for each account is recorded in `account/account.json`.
@@ -534,6 +610,14 @@ Sometimes you might encounter sudo permission problems. Granting the current use
 sudo chown -R $(whoami) /usr/local/lib/node_modules
 npm install -g @offckb/cli
 ```
+
+## Experimental local plugins
+
+Interactive npm/GitHub installs show the requested permissions for one confirmation; no repeated `--allow` flags are needed. Same-source managed updates reuse approved capabilities and ask again for additions. CI, pipes and `--json` mode require explicit grants for first installs or expanded permissions. Trusting native execution and allowing install scripts remain separate choices.
+
+Install tool plugins with `offckb plugin install <npm-package|github:owner/repo[#ref]>` (the top-level `offckb install <source>` is an equivalent alias), or link a development directory with `offckb plugin link <directory>`. Inspect them with `offckb plugin list`, and run them as `offckb <plugin-command>`. Default sandbox mode requires macOS/Linux and Node 22.21+ (22.x) or 24.5+. Windows users can run plugins natively with Node 20+ by explicitly installing/linking with `--trust`; this mode runs with the user's OS permissions and needs no WSL or sandbox setup. Both modes filter inherited credentials, supply minimal devnet context/read-RPC interfaces and own foreground cleanup. A sandbox failure never silently enables trusted execution. See the [plugin guide](docs/plugins.md) for grants, mode differences and security limits. Reinstall to update a managed package; `offckb plugin remove <command>` removes its package while keeping data/cache. Install scripts are disabled unless explicitly authorized with `--trust --allow-scripts`. For npm/GitHub installation, the bundled npm CLI requires Node 20.17+ (20.x) or 22.9+; GitHub sources also require Git. Background plugins and automatic upgrades are deferred.
+
+Native binary tools install from the official catalog or a local directory, without npm packaging or installation scripts: `offckb plugin install ckb-cli --allow devnet-read`, or `offckb plugin install ./dir` for a directory holding an `offckb-tool.json` plus its executable. `offckb plugin list` shows registered binary tools and catalog tools available to install. Binary tools always run natively with your user permissions. See [native tool integration](docs/binary-tools.md) for the catalog, local installs and the pending ckb-cli TUI release.
 
 ## Contributing
 

@@ -1,6 +1,15 @@
 const mockBalanceOf = jest.fn();
 const mockLogsCommand = jest.fn();
+const mockListPlugins = jest.fn();
+const mockRunPlugin = jest.fn();
 const jsonMode = { value: false };
+
+jest.mock('../src/plugins/store', () => ({
+  listPlugins: (...args: unknown[]) => mockListPlugins(...args),
+  linkPlugin: jest.fn(),
+  unlinkPlugin: jest.fn(),
+}));
+jest.mock('../src/plugins/run', () => ({ runPlugin: (...args: unknown[]) => mockRunPlugin(...args) }));
 
 jest.mock('../src/cmd/node', () => ({ startNode: jest.fn(), stopNode: jest.fn() }));
 jest.mock('../src/cmd/accounts', () => ({ accounts: jest.fn() }));
@@ -75,6 +84,8 @@ function captureStderr() {
 describe('CLI error output', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mockListPlugins.mockReturnValue([]);
+    mockRunPlugin.mockResolvedValue(undefined);
     jsonMode.value = false;
     process.exitCode = undefined;
   });
@@ -144,5 +155,157 @@ describe('CLI error output', () => {
     await runCli(['node', 'offckb', 'balance', 'ckt1qaddress']);
 
     expect(mockBalanceOf).toHaveBeenCalledWith('ckt1qaddress', expect.anything());
+  });
+
+  it('does not append a core JSON result after delegating to a plugin', async () => {
+    mockListPlugins.mockReturnValue([{ command: 'probe', state: 'available', directory: '/unused' }]);
+    const { runCli } = loadCli();
+    await runCli(['node', 'offckb', '--json', 'probe', '--', '--json', '--json', '--path', 'a b']);
+    expect(mockRunPlugin).toHaveBeenCalledWith('probe', ['--json', '--json', '--path', 'a b'], true, 7070);
+    const { logger } = require('../src/util/logger');
+    expect(logger.result).not.toHaveBeenCalled();
+    expect(mockFailure).not.toHaveBeenCalled();
+  });
+
+  it('shows plugin statuses and a single row for a broken catalog tool while retaining its JSON source', async () => {
+    const plugins = [
+      { command: 'explorer', kind: 'js', state: 'available', mode: 'sandbox', version: '1.0.0' },
+      {
+        command: 'local-tool',
+        kind: 'binary',
+        state: 'available',
+        mode: 'trusted',
+        version: '1.0.0',
+        source: { resolved: 'local-tool@1.0.0#sha256:healthy' },
+      },
+      { command: 'legacy-tool', kind: 'binary', state: 'available', mode: 'trusted', version: '' },
+      {
+        command: 'sandbox-tool',
+        kind: 'js',
+        state: 'incompatible',
+        mode: 'sandbox',
+        version: '1.0.0',
+        error: 'Unsupported Node version',
+      },
+      {
+        command: 'balance',
+        kind: 'js',
+        state: 'shadowed',
+        mode: 'trusted',
+        error: 'A core command has priority',
+      },
+      {
+        command: 'ckb-debugger',
+        kind: 'binary',
+        state: 'invalid',
+        mode: 'trusted',
+        error: 'Executable is missing',
+        source: { resolved: 'ckb-debugger@0.200.0#sha256:example' },
+      },
+    ];
+    mockListPlugins.mockReturnValue(plugins);
+    const { runCli } = loadCli();
+    const { logger } = require('../src/util/logger');
+
+    await runCli(['node', 'offckb', 'plugin', 'list']);
+
+    const output = logger.info.mock.calls.flat(2).join('\n');
+    expect(output).toMatch(/JavaScript plugins\n  explorer\s+1\.0\.0\s+✓ installed \(sandbox\)/);
+    expect(output).toMatch(/^  local-tool +1\.0\.0 +✓ installed$/m);
+    expect(output).toMatch(/^  legacy-tool +- +✓ installed$/m);
+    expect(output).toMatch(/^  sandbox-tool +1\.0\.0 +incompatible \(sandbox\) — Unsupported Node version$/m);
+    expect(output).toMatch(/^  balance +- +shadowed \(trusted\) — A core command has priority$/m);
+    expect(output).toMatch(/^  ckb-cli +\S+ +✗ available\n    [^\n]+does not include tui/m);
+    expect(output).toMatch(
+      /^  ckb-debugger +- +invalid — Executable is missing\n    Source: ckb-debugger@0\.200\.0#sha256:example$/m,
+    );
+    expect(output.match(/^  ckb-debugger /gm)).toHaveLength(1);
+    expect(output).not.toContain('sha256:healthy');
+
+    logger.info.mockClear();
+    logger.result.mockClear();
+    await runCli(['node', 'offckb', '--json', 'plugin', 'list']);
+
+    expect(logger.info).not.toHaveBeenCalled();
+    expect(logger.result).toHaveBeenCalledWith({
+      command: 'plugin.list',
+      plugins,
+      catalog: expect.arrayContaining([expect.objectContaining({ command: 'ckb-debugger', installed: true })]),
+    });
+  });
+
+  it('shows catalog tools as blocked when JavaScript plugins occupy their commands', async () => {
+    const commands = ['ckb-cli', 'ckb-debugger'];
+    mockListPlugins.mockReturnValue(
+      commands.map((command) => ({ command, kind: 'js', state: 'available', mode: 'sandbox', version: '1.0.0' })),
+    );
+    const { runCli } = loadCli();
+    const { logger } = require('../src/util/logger');
+
+    await runCli(['node', 'offckb', 'plugin', 'list']);
+
+    const output = logger.info.mock.calls.flat(2).join('\n');
+    const [jsSection, binarySection] = output.split('\n\n');
+    for (const command of commands) {
+      expect(jsSection).toMatch(new RegExp(`^  ${command} +\\S+ +✓ installed \\(sandbox\\)$`, 'm'));
+      expect(binarySection).toMatch(
+        new RegExp(`^  ${command} +\\S+ +blocked — command used by a JavaScript plugin$`, 'm'),
+      );
+    }
+    expect(output).not.toContain('Install a catalog tool');
+    expect(logger.result).toHaveBeenCalledWith(
+      expect.objectContaining({
+        catalog: expect.arrayContaining(
+          commands.map((command) => expect.objectContaining({ command, installed: false })),
+        ),
+      }),
+    );
+  });
+
+  it('does not promote --json from the plugin argument suffix', async () => {
+    mockListPlugins.mockReturnValue([{ command: 'probe', state: 'available', directory: '/unused' }]);
+    const { runCli } = loadCli();
+    await runCli(['node', 'offckb', 'probe', '--json']);
+    expect(mockRunPlugin).toHaveBeenCalledWith('probe', ['--json'], false, 7070);
+    expect(jsonMode.value).toBe(false);
+  });
+
+  it('refreshes plugin commands across runCli calls without duplicate help entries or stale arguments', async () => {
+    mockListPlugins.mockReturnValue([
+      { command: 'probe', state: 'available', directory: '/unused' },
+      { command: 'other-tool', state: 'available', directory: '/unused' },
+    ]);
+    const { runCli } = loadCli();
+    await runCli(['node', 'offckb', 'probe', 'first']);
+    await runCli(['node', 'offckb', 'probe', 'second']);
+    expect(mockRunPlugin.mock.calls).toEqual([
+      ['probe', ['first'], false, 7070],
+      ['probe', ['second'], false, 7070],
+    ]);
+
+    let help = '';
+    const stdout = jest.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
+      help += String(chunk);
+      return true;
+    });
+    try {
+      await runCli(['node', 'offckb', '--help']);
+    } finally {
+      stdout.mockRestore();
+    }
+    for (const command of ['probe', 'other-tool', 'plugin', 'balance']) {
+      expect(help.match(new RegExp(`^\\s+${command}(?:\\s|$)`, 'gm'))).toHaveLength(1);
+    }
+    expect(mockRunPlugin).toHaveBeenCalledTimes(2);
+    expect(mockFailure).not.toHaveBeenCalled();
+  });
+
+  it('parses a valued core option before the plugin boundary and resets it between invocations', async () => {
+    mockListPlugins.mockReturnValue([{ command: 'probe', state: 'available', directory: '/unused' }]);
+    const { runCli } = loadCli();
+    await runCli(['node', 'offckb', '--plugin-port', '0', '--json', 'probe', '--plugin-port', '123']);
+    expect(mockRunPlugin).toHaveBeenLastCalledWith('probe', ['--plugin-port', '123'], true, 0);
+    await runCli(['node', 'offckb', 'probe']);
+    expect(mockRunPlugin).toHaveBeenLastCalledWith('probe', [], false, 7070);
   });
 });
