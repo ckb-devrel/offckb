@@ -5,6 +5,10 @@ on:
     branches: ["master"]
     tags: ["v*.*.*"]
 
+permissions:
+  contents: read
+  id-token: write # npm trusted publishing (OIDC) + provenance
+
 jobs:
   build-and-publish:
     runs-on: ubuntu-latest
@@ -20,7 +24,8 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '20.x'
+          # Trusted publishing needs Node >= 22.14 and npm >= 11.5.1; Node 24 bundles npm 11.
+          node-version: '24.x'
           registry-url: 'https://registry.npmjs.org'
 
       - name: Install dependencies
@@ -40,9 +45,17 @@ jobs:
       - name: Build
         run: pnpm build
 
-      # Setup .npmrc file to publish to npm
+      - name: Ensure npm supports trusted publishing
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          node -v
+          if [ "$(node -p "require('semver').gte('$(npm -v)', '11.5.1')")" != "true" ]; then
+            npm install -g npm@^11.5.1
+          fi
+          npm -v
+
+      # Authenticates via npm trusted publishing (GitHub OIDC); no npm token is used.
+      # Provenance is generated automatically.
       - name: Publish to npm
         if: startsWith(github.ref, 'refs/tags/')
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_AUTH_TOKEN }}
         run: npm publish --access public
