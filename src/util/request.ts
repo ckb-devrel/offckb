@@ -15,7 +15,14 @@ export class Request {
     try {
       return await fetch(url, opt);
     } catch (error: unknown) {
-      throw Object.assign(new Error(`fetch error! ${(error as Error).message}`), { cause: error });
+      const wrapped = new Error(`fetch error! ${(error as Error).message}`);
+      Object.defineProperty(wrapped, 'cause', {
+        value: error,
+        enumerable: false,
+        configurable: true,
+        writable: true,
+      });
+      throw wrapped;
     }
   }
 
