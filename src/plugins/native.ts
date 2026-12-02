@@ -323,6 +323,7 @@ export async function installNativeTool(
         throw new Error(`Legacy install directory escapes the tools root: ${tool.legacyInstallDir}`);
 
       const candidates: Array<{ binaryPath: string; cleanup: LegacyAdoptionCleanup }> = [];
+      const resolvedNativeDir = fs.existsSync(nativeDir) ? fs.realpathSync(nativeDir) : path.resolve(nativeDir);
 
       // 1. Nested legacy layout: <toolsRoot>/<legacyInstallDir>/<binName>
       const segmentDir = path.join(toolsRoot, tool.legacyInstallDir);
@@ -336,7 +337,7 @@ export async function installNativeTool(
         if (resolvedDir !== path.join(resolvedRoot, tool.legacyInstallDir))
           throw new Error(`Legacy install directory escapes the tools root: ${tool.legacyInstallDir}`);
         const legacyBinary = path.join(resolvedDir, binName);
-        if (fs.existsSync(legacyBinary)) {
+        if (resolvedDir !== resolvedNativeDir && fs.existsSync(legacyBinary)) {
           const stat = fs.lstatSync(legacyBinary);
           if (stat.isFile() && !stat.isSymbolicLink()) {
             candidates.push({
@@ -356,7 +357,7 @@ export async function installNativeTool(
         if (stat.isFile() && !stat.isSymbolicLink()) {
           const resolvedRoot = fs.realpathSync(toolsRoot);
           const legacyBinary = path.join(resolvedRoot, binName);
-          if (fs.existsSync(legacyBinary)) {
+          if (resolvedRoot !== resolvedNativeDir && fs.existsSync(legacyBinary)) {
             const resolvedStat = fs.lstatSync(legacyBinary);
             if (resolvedStat.isFile() && !resolvedStat.isSymbolicLink()) {
               candidates.push({ binaryPath: legacyBinary, cleanup: { binaryPath: legacyBinary } });
@@ -366,6 +367,13 @@ export async function installNativeTool(
       }
 
       for (const candidate of candidates) {
+        if (process.platform !== 'win32') {
+          try {
+            fs.accessSync(candidate.binaryPath, fs.constants.X_OK);
+          } catch {
+            continue;
+          }
+        }
         // Copy first, then probe the staged copy so the recorded version
         // always matches the exact bytes being installed. Never move: if any
         // later step fails, the user's working binary is still in place.
@@ -483,9 +491,13 @@ export async function installNativeTool(
       // directory only if it is now empty (never recursively, never toolsRoot).
       // Uses the canonical paths captured at adoption time, never a fresh lookup.
       const legacyTarget = adoptedLegacyCleanup;
+      const installedPath = fs.existsSync(record.path) ? fs.realpathSync(record.path) : path.resolve(record.path);
       try {
         if (fs.existsSync(legacyTarget.binaryPath)) {
-          fs.rmSync(legacyTarget.binaryPath, { force: true });
+          const targetReal = fs.realpathSync(legacyTarget.binaryPath);
+          if (targetReal !== installedPath) {
+            fs.rmSync(legacyTarget.binaryPath, { force: true });
+          }
         }
         if (legacyTarget.emptyParentDir) {
           try {

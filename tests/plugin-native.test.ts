@@ -157,14 +157,14 @@ describe('binary tool installation', () => {
   function seedLegacyInstall(version: string): string {
     const legacyDir = path.join(mockDirs.toolsRoot, 'ckb-debugger');
     fs.mkdirSync(legacyDir, { recursive: true });
-    fs.writeFileSync(path.join(legacyDir, BINARY_NAME), fakeBinaryPayload(version));
+    fs.writeFileSync(path.join(legacyDir, BINARY_NAME), fakeBinaryPayload(version), { mode: 0o755 });
     return legacyDir;
   }
 
   function seedFlatLegacyInstall(version: string, binaryName: string = BINARY_NAME): string {
     fs.mkdirSync(mockDirs.toolsRoot, { recursive: true });
     const legacyBinary = path.join(mockDirs.toolsRoot, binaryName);
-    fs.writeFileSync(legacyBinary, fakeBinaryPayload(version));
+    fs.writeFileSync(legacyBinary, fakeBinaryPayload(version), { mode: 0o755 });
     return legacyBinary;
   }
 
@@ -344,7 +344,7 @@ describe('binary tool installation', () => {
   });
 
   it('ignores a symlinked flat legacy executable without adopting or deleting it', async () => {
-    if (process.platform === 'win32') return; // symlink creation may require elevation.
+    if (originalPlatform === 'win32') return; // symlink creation may require elevation.
     mockHost('darwin', 'x64');
     const outside = path.join(root, 'outside');
     fs.mkdirSync(outside, { recursive: true });
@@ -420,6 +420,33 @@ describe('binary tool installation', () => {
     expect(fs.existsSync(flatBinary)).toBe(true);
     const binaryPath = getNativeBinaryPath('ckb-debugger')!;
     expect(fs.readFileSync(binaryPath, 'utf-8')).toContain('1.1.1-nested');
+  });
+
+  it('skips a non-executable flat legacy file on POSIX without deleting it', async () => {
+    if (originalPlatform === 'win32') return;
+    mockHost('darwin', 'x64');
+    probeVersion.current = '1.1.1';
+    fs.mkdirSync(mockDirs.toolsRoot, { recursive: true });
+    const nonExec = path.join(mockDirs.toolsRoot, BINARY_NAME);
+    fs.writeFileSync(nonExec, fakeBinaryPayload('1.1.1'), { mode: 0o644 });
+
+    await expect(installPlugin('ckb-debugger', new Set(), {})).rejects.toThrow(/has no binary for darwin\/x64/);
+    expect(fs.existsSync(nonExec)).toBe(true);
+    expect(getNativeBinaryPath('ckb-debugger')).toBeNull();
+  });
+
+  it('skips flat adoption when toolsRoot overlaps the managed native directory', async () => {
+    mockHost('darwin', 'x64');
+    probeVersion.current = '1.1.1';
+    const managedDir = pluginNativeDir('ckb-debugger');
+    mockDirs.toolsRoot = managedDir;
+    const legacyBinary = seedFlatLegacyInstall('1.1.1');
+    const sibling = path.join(managedDir, 'other-tool');
+    fs.writeFileSync(sibling, 'keep-me');
+
+    await expect(installPlugin('ckb-debugger', new Set(), {})).rejects.toThrow(/has no binary for darwin\/x64/);
+    expect(fs.existsSync(legacyBinary)).toBe(true);
+    expect(fs.readFileSync(sibling, 'utf-8')).toBe('keep-me');
   });
 
   it('does not clobber a foreign file at the shim location', async () => {
