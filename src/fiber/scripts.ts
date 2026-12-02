@@ -88,8 +88,8 @@ export class FiberContractsMissingError extends Error {
  * cell; both test UDTs are issued by built-in account 19, so their whitelist
  * args anchor to that account's lock hash.
  */
-export function resolveFiberChainScripts(): FiberChainScripts {
-  const resolved = resolveDevnetSystemScripts();
+export function resolveFiberChainScripts(options?: { ckbBinPath?: string }): FiberChainScripts {
+  const resolved = resolveDevnetSystemScripts(options);
   if (resolved == null) {
     throw new Error(
       'Failed to read the devnet chain spec hashes (ckb list-hashes). Is the CKB binary installed and the devnet initialized?',
