@@ -13,10 +13,10 @@ overrides:
   # GHSA-j8rw-jp99-435v / GHSA-6cv4-p8m7-4r25 / GHSA-w4xr-hqv8-ch44: TLS crashes and ReDoS.
   # GHSA-6889-vf6x-f3g5: Ed25519 small-order public keys. Remove when the lockfile resolves >=1.4.3.
   "node-forge@<=1.4.2": "1.4.3"
-  # GHSA-g3hv-75wg-m249: globparts amplification DoS. Remove when consumers allow minimatch >=11.0.1.
-  "minimatch@>=7.0.0 <11.0.1": "11.0.1"
-  # GHSA-3g3m-2fjr-6pw4: aborted walks continue filesystem traversal. Remove when Jest allows glob >=14.0.2.
-  "glob@>=9.0.0 <=14.0.1": "14.0.2"
+  # GHSA-g3hv-75wg-m249 / Dependabot #394: minimatch security fixes. Remove when consumers allow minimatch >=11.0.7.
+  "minimatch@>=7.0.0 <11.0.10": "11.0.10"
+  # GHSA-3g3m-2fjr-6pw4 / Dependabot #393: glob security fixes. Remove when Jest allows glob >=14.0.6.
+  "glob@>=9.0.0 <14.0.7": "14.0.7"
   # GHSA-h67p-54hq-rp68: quadratic-complexity DoS in merge key handling. Remove when js-yaml 3.x >=3.15.0.
   # GHSA-5p4m-2wfm-xmqj: quadratic CPU consumption in !!omap resolution. Remove when js-yaml 3.x >=3.15.1.
   # GHSA-2883-xcg3-v3hh: maxTotalMergeKeys does not limit CPU use for empty merge sources. Remove when js-yaml 3.x >=3.15.2.
@@ -51,8 +51,8 @@ minimumReleaseAgeExclude:
   - "zod@4.6.6"
   - "follow-redirects@1.16.3"
   - "node-forge@1.4.3"
-  - "minimatch@11.0.1"
-  - "glob@14.0.2"
+  - "minimatch@11.0.10"
+  - "glob@14.0.7"
 
 # Build-script approvals read by newer pnpm (11+ fails the install on any unlisted build script).
 # - cpu-features: optional runtime dep of the CLI; src/node/install.ts falls back to the portable CKB
