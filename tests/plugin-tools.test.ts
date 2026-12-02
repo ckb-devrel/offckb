@@ -349,6 +349,33 @@ it('aborts the underlying hop signal on redirect, HTTP error, and size limit ove
   expect(signals[0].aborted).toBe(true);
 });
 
+it('redacts signed redirect query strings from catalog transport errors', async () => {
+  const fetcher = mockDownload();
+  fetcher.mockResolvedValueOnce(
+    new FetchResponse(null, {
+      status: 302,
+      headers: { location: 'https://assets.example/release.tar.gz?signature=top-secret-token' },
+    }),
+  );
+  fetcher.mockRejectedValueOnce(
+    new Error(
+      'fetch error! request to https://assets.example/release.tar.gz?signature=top-secret-token failed, reason: ECONNRESET',
+    ),
+  );
+
+  let caught: Error | undefined;
+  try {
+    await downloadToolFile('https://tools.example/a', 100);
+  } catch (error) {
+    caught = error as Error;
+  }
+  expect(caught).toBeDefined();
+  expect(caught!.message).toContain('assets.example');
+  expect(caught!.message).toContain('ECONNRESET');
+  expect(caught!.message).not.toContain('top-secret-token');
+  expect(caught!.message).not.toContain('signature=');
+});
+
 it('extracts only the exact declared regular ZIP file and rejects symlinks or missing entries', async () => {
   const zip = new AdmZip();
   zip.addFile('release/probe', bytes);

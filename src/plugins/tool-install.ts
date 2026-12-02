@@ -8,6 +8,7 @@ import { readJsonFile, readPluginManifest } from './manifest';
 import { NativeSource, PluginLinkOptions, pluginNativeDir, PluginSource } from './store';
 import { installNativeTool } from './native';
 import { Request } from '../util/request';
+import { HttpsProxyAgent } from 'https-proxy-agent';
 import type { RequestInit } from 'node-fetch';
 
 export const MAX_ARCHIVE = 128 * 1024 * 1024;
@@ -34,13 +35,36 @@ function discardBody(body: NodeJS.ReadableStream | Buffer | null | undefined): v
   }
 }
 
-/** Explicit redirects keep HTTPS validation on every hop. One deadline includes body reads. */
+const DOWNLOAD_TIMEOUT_MS = 120_000;
+
+function formatDownloadTransportError(error: unknown, requestUrl: string): string {
+  const host = new URL(requestUrl).host;
+  const raw = error instanceof Error ? error.message : String(error);
+  const sanitized = raw.replace(/https?:\/\/[^\s,'"]+/gi, (match) => {
+    try {
+      const parsed = new URL(match);
+      return `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
+    } catch {
+      return '<redacted-url>';
+    }
+  });
+  return `Tool download failed for ${host}: ${sanitized}`;
+}
+
+/** Explicit redirects keep HTTPS validation on every hop. One deadline includes proxy setup and body reads. */
 export async function downloadToolFile(input: string, limit: number): Promise<Buffer> {
   let url = toolUrl(input).href;
-  const deadline = AbortSignal.timeout(120_000);
+  const deadlineAt = Date.now() + DOWNLOAD_TIMEOUT_MS;
+  const deadline = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
   for (let redirects = 0; redirects <= 5; redirects++) {
+    const remainingMs = deadlineAt - Date.now();
+    if (deadline.aborted || remainingMs <= 0) throw new Error('Tool download timed out');
+    const proxy = Request.proxy;
+    const agent = proxy ? new HttpsProxyAgent(Request.proxyConfigToUrl(proxy), { timeout: remainingMs }) : undefined;
     const hopController = new AbortController();
+    const onAbort = () => agent?.destroy();
     const onDeadline = () => hopController.abort(deadline.reason);
+    hopController.signal.addEventListener('abort', onAbort, { once: true });
     if (deadline.aborted) {
       hopController.abort(deadline.reason);
     } else {
@@ -49,7 +73,16 @@ export async function downloadToolFile(input: string, limit: number): Promise<Bu
     const signal = hopController.signal as RequestInit['signal'];
     let finished = false;
     try {
-      const response = await Request.fetch(url, { redirect: 'manual', signal });
+      let response;
+      try {
+        response = await Request.fetch(url, {
+          redirect: 'manual',
+          signal,
+          ...(agent ? { agent } : {}),
+        });
+      } catch (error) {
+        throw new Error(formatDownloadTransportError(error, url));
+      }
       if ([301, 302, 303, 307, 308].includes(response.status)) {
         discardBody(response.body);
         hopController.abort();
@@ -88,7 +121,9 @@ export async function downloadToolFile(input: string, limit: number): Promise<Bu
       }
     } finally {
       deadline.removeEventListener('abort', onDeadline);
+      hopController.signal.removeEventListener('abort', onAbort);
       if (!finished) hopController.abort();
+      agent?.destroy();
     }
   }
   throw new Error('Tool download redirect limit exceeded');
