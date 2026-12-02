@@ -125,7 +125,7 @@ export function resolveNpmCli(): string {
     throw new Error('Unexpected installer npm version; reinstall offckb with its pinned optional dependencies');
   if (!npm.engines?.node || !semver.satisfies(process.versions.node, npm.engines.node))
     throw new Error(
-      `Plugin installation requires Node ${npm.engines?.node || '22.9+'}; core commands and linked plugins keep their own requirements`,
+      'Plugin installation requires Node 22.9+; core commands and linked plugins keep their own requirements',
     );
   const file = path.join(path.dirname(packageFile), 'bin/npm-cli.js');
   if (!fs.statSync(file).isFile()) throw new Error('Installer npm CLI is missing; reinstall offckb');
