@@ -455,11 +455,11 @@ describe('binary tool installation', () => {
     expect(getNativeBinaryPath('ckb-debugger')).toBeNull();
   });
 
-  it('refuses install when toolsRoot is nested inside the managed native directory', async () => {
+  it('refuses install when toolsRoot is nested inside the managed native directory (including ..-prefixed names)', async () => {
     mockHost('linux', 'x64');
     probeVersion.current = '1.1.1';
     const managedDir = pluginNativeDir('ckb-debugger');
-    const nestedToolsRoot = path.join(managedDir, 'sub-tools');
+    const nestedToolsRoot = path.join(managedDir, '..tools');
     mockDirs.toolsRoot = nestedToolsRoot;
     const legacyBinary = seedFlatLegacyInstall('1.1.1');
     const sibling = path.join(nestedToolsRoot, 'other-tool');
