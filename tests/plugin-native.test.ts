@@ -161,6 +161,13 @@ describe('binary tool installation', () => {
     return legacyDir;
   }
 
+  function seedFlatLegacyInstall(version: string, binaryName: string = BINARY_NAME): string {
+    fs.mkdirSync(mockDirs.toolsRoot, { recursive: true });
+    const legacyBinary = path.join(mockDirs.toolsRoot, binaryName);
+    fs.writeFileSync(legacyBinary, fakeBinaryPayload(version));
+    return legacyBinary;
+  }
+
   it('rejects a version the catalog does not pin', async () => {
     await expect(installPlugin('ckb-debugger@v9.9.9', new Set(), {})).rejects.toThrow(
       /catalog pins ckb-debugger at v1\.1\.2/,
@@ -311,6 +318,108 @@ describe('binary tool installation', () => {
     const binaryPath = getNativeBinaryPath('ckb-debugger')!;
     expect(fs.existsSync(binaryPath)).toBe(true);
     expect(fs.readFileSync(binaryPath, 'utf-8')).toContain('echo "ckb-debugger 1.1.1"');
+  });
+
+  it('adopts a flat v0.4.x ckb-debugger install without deleting the shared tools root', async () => {
+    // v0.4.13 stored ckb-debugger directly under tools.rootFolder alongside
+    // other tools; Intel macOS (darwin/x64) also has no catalog asset to fall
+    // back to, so offline adoption must succeed and remove only the binary.
+    mockHost('darwin', 'x64');
+    probeVersion.current = '1.1.1';
+    const legacyBinary = seedFlatLegacyInstall('1.1.1');
+    const siblingTool = path.join(mockDirs.toolsRoot, 'other-tool');
+    fs.writeFileSync(siblingTool, 'keep-me');
+
+    const { source } = await installPlugin('ckb-debugger', new Set(), {});
+
+    expect(source.resolved).toBe('ckb-debugger@1.1.1');
+    expect(requestSend).not.toHaveBeenCalled();
+    // Only the adopted flat executable is removed; toolsRoot and siblings stay intact.
+    expect(fs.existsSync(legacyBinary)).toBe(false);
+    expect(fs.existsSync(mockDirs.toolsRoot)).toBe(true);
+    expect(fs.readFileSync(siblingTool, 'utf-8')).toBe('keep-me');
+    const binaryPath = getNativeBinaryPath('ckb-debugger')!;
+    expect(fs.existsSync(binaryPath)).toBe(true);
+    expect(fs.readFileSync(binaryPath, 'utf-8')).toContain('echo "ckb-debugger 1.1.1"');
+  });
+
+  it('ignores a symlinked flat legacy executable without adopting or deleting it', async () => {
+    if (process.platform === 'win32') return; // symlink creation may require elevation.
+    mockHost('darwin', 'x64');
+    const outside = path.join(root, 'outside');
+    fs.mkdirSync(outside, { recursive: true });
+    const target = path.join(outside, BINARY_NAME);
+    fs.writeFileSync(target, fakeBinaryPayload('1.1.1'));
+    fs.mkdirSync(mockDirs.toolsRoot, { recursive: true });
+    const link = path.join(mockDirs.toolsRoot, BINARY_NAME);
+    fs.symlinkSync(target, link);
+
+    await expect(installPlugin('ckb-debugger', new Set(), {})).rejects.toThrow(/has no binary for darwin\/x64/);
+    expect(fs.existsSync(target)).toBe(true);
+    expect(fs.lstatSync(link).isSymbolicLink()).toBe(true);
+    expect(getNativeBinaryPath('ckb-debugger')).toBeNull();
+  });
+
+  it('preserves unrelated sibling files inside a nested legacy directory', async () => {
+    probeVersion.current = '1.1.1';
+    const legacyDir = seedLegacyInstall('1.1.1');
+    const sibling = path.join(legacyDir, 'keep.txt');
+    fs.writeFileSync(sibling, 'unrelated');
+
+    const { source } = await installPlugin('ckb-debugger', new Set(), {});
+
+    expect(source.resolved).toBe('ckb-debugger@1.1.1');
+    expect(fs.existsSync(path.join(legacyDir, BINARY_NAME))).toBe(false);
+    expect(fs.existsSync(legacyDir)).toBe(true);
+    expect(fs.readFileSync(sibling, 'utf-8')).toBe('unrelated');
+  });
+
+  it('skips a flat legacy executable below minVersion without deleting it', async () => {
+    mockHost('darwin', 'x64');
+    probeVersion.current = '0.199.0';
+    const legacyBinary = seedFlatLegacyInstall('0.199.0');
+
+    await expect(installPlugin('ckb-debugger', new Set(), {})).rejects.toThrow(/has no binary for darwin\/x64/);
+    expect(fs.existsSync(legacyBinary)).toBe(true);
+    expect(getNativeBinaryPath('ckb-debugger')).toBeNull();
+  });
+
+  it('adopts a flat Windows .exe legacy install and preserves the tools root', async () => {
+    mockHost('win32', 'x64');
+    probeVersion.current = '1.1.1';
+    const legacyBinary = seedFlatLegacyInstall('1.1.1', 'ckb-debugger.exe');
+    const sibling = path.join(mockDirs.toolsRoot, 'other.exe');
+    fs.writeFileSync(sibling, 'keep-win');
+
+    const { source } = await installPlugin('ckb-debugger', new Set(), {});
+
+    expect(source.resolved).toBe('ckb-debugger@1.1.1');
+    expect(requestSend).not.toHaveBeenCalled();
+    expect(fs.existsSync(legacyBinary)).toBe(false);
+    expect(fs.existsSync(mockDirs.toolsRoot)).toBe(true);
+    expect(fs.readFileSync(sibling, 'utf-8')).toBe('keep-win');
+    const binaryPath = getNativeBinaryPath('ckb-debugger')!;
+    expect(path.basename(binaryPath)).toBe('ckb-debugger.exe');
+    expect(fs.existsSync(binaryPath)).toBe(true);
+  });
+
+  it('prefers nested legacy layout over flat layout when both exist', async () => {
+    mockHost('win32', 'x64');
+    probeVersion.current = '1.1.1';
+    const nestedDir = path.join(mockDirs.toolsRoot, 'ckb-debugger');
+    fs.mkdirSync(nestedDir, { recursive: true });
+    const nestedBinary = path.join(nestedDir, 'ckb-debugger.exe');
+    fs.writeFileSync(nestedBinary, fakeBinaryPayload('1.1.1-nested'));
+    const flatBinary = seedFlatLegacyInstall('1.1.1-flat', 'ckb-debugger.exe');
+
+    const { source } = await installPlugin('ckb-debugger', new Set(), {});
+
+    expect(source.resolved).toBe('ckb-debugger@1.1.1');
+    expect(fs.existsSync(nestedBinary)).toBe(false);
+    expect(fs.existsSync(nestedDir)).toBe(false);
+    expect(fs.existsSync(flatBinary)).toBe(true);
+    const binaryPath = getNativeBinaryPath('ckb-debugger')!;
+    expect(fs.readFileSync(binaryPath, 'utf-8')).toContain('1.1.1-nested');
   });
 
   it('does not clobber a foreign file at the shim location', async () => {

@@ -308,10 +308,11 @@ export async function installNativeTool(
     // the latest-tag lookup and is fully offline; the recorded version is
     // read from the binary itself, and the next `@latest` install upgrades
     // it when a newer release exists.
-    // Captured once at adoption: the canonical legacy directory reused for
-    // both the copy and the post-commit cleanup, so a settings change or a
-    // raced symlink can never redirect either.
-    let adoptedLegacyDir: string | undefined;
+    // Captured once at adoption: the canonical legacy target reused for both
+    // the copy and the post-commit cleanup, so a settings change or a raced
+    // symlink can never redirect either.
+    type LegacyAdoptionCleanup = { binaryPath: string; emptyParentDir?: string };
+    let adoptedLegacyCleanup: LegacyAdoptionCleanup | undefined;
     if (!existing && ref === 'latest' && tool.legacyInstallDir) {
       const toolsRoot = readSettings().tools.rootFolder;
       // The segment itself must be a plain single name: path.join resolves
@@ -320,28 +321,59 @@ export async function installNativeTool(
       // delete the entire tools root.
       if (!isSafeLegacySegment(tool.legacyInstallDir))
         throw new Error(`Legacy install directory escapes the tools root: ${tool.legacyInstallDir}`);
+
+      const candidates: Array<{ binaryPath: string; cleanup: LegacyAdoptionCleanup }> = [];
+
+      // 1. Nested legacy layout: <toolsRoot>/<legacyInstallDir>/<binName>
       const segmentDir = path.join(toolsRoot, tool.legacyInstallDir);
-      const candidateBinary = path.join(segmentDir, binName);
+      const nestedCandidate = path.join(segmentDir, binName);
       // The catalog validates the segment; canonicalize before touching
       // anything so a symlinked segment (inside or outside the root) is
       // rejected instead of adopted or deleted.
-      if (fs.existsSync(candidateBinary)) {
+      if (fs.existsSync(nestedCandidate)) {
         const resolvedRoot = fs.realpathSync(toolsRoot);
         const resolvedDir = fs.realpathSync(segmentDir);
         if (resolvedDir !== path.join(resolvedRoot, tool.legacyInstallDir))
           throw new Error(`Legacy install directory escapes the tools root: ${tool.legacyInstallDir}`);
-        adoptedLegacyDir = resolvedDir;
+        const legacyBinary = path.join(resolvedDir, binName);
+        if (fs.existsSync(legacyBinary)) {
+          const stat = fs.lstatSync(legacyBinary);
+          if (stat.isFile() && !stat.isSymbolicLink()) {
+            candidates.push({
+              binaryPath: legacyBinary,
+              cleanup: { binaryPath: legacyBinary, emptyParentDir: resolvedDir },
+            });
+          }
+        }
       }
-      const legacyBinary = adoptedLegacyDir ? path.join(adoptedLegacyDir, binName) : candidateBinary;
-      if (adoptedLegacyDir && fs.existsSync(legacyBinary) && !fs.lstatSync(legacyBinary).isSymbolicLink()) {
-        const legacyVersion = getVersionFromBinary(legacyBinary);
+
+      // 2. Flat v0.4.x legacy layout: <toolsRoot>/<binName>
+      // v0.4.13 stored ckb-debugger directly under tools.rootFolder.
+      // Only remove the adopted executable itself on cleanup, never toolsRoot.
+      const flatCandidate = path.join(toolsRoot, binName);
+      if (fs.existsSync(flatCandidate)) {
+        const stat = fs.lstatSync(flatCandidate);
+        if (stat.isFile() && !stat.isSymbolicLink()) {
+          const resolvedRoot = fs.realpathSync(toolsRoot);
+          const legacyBinary = path.join(resolvedRoot, binName);
+          if (fs.existsSync(legacyBinary)) {
+            const resolvedStat = fs.lstatSync(legacyBinary);
+            if (resolvedStat.isFile() && !resolvedStat.isSymbolicLink()) {
+              candidates.push({ binaryPath: legacyBinary, cleanup: { binaryPath: legacyBinary } });
+            }
+          }
+        }
+      }
+
+      for (const candidate of candidates) {
+        // Copy first, then probe the staged copy so the recorded version
+        // always matches the exact bytes being installed. Never move: if any
+        // later step fails, the user's working binary is still in place.
+        fs.copyFileSync(candidate.binaryPath, stagedBinary);
+        if (process.platform !== 'win32') fs.chmodSync(stagedBinary, 0o755);
+        const legacyVersion = getVersionFromBinary(stagedBinary);
         if (legacyVersion && (!tool.minVersion || isVersionAtLeast(legacyVersion, tool.minVersion))) {
           logger.info(`Adopting the existing ${tool.command} ${legacyVersion} installation...`);
-          // Copy, never move: if any later step fails, the user's working
-          // binary is still in place. The legacy directory is removed only
-          // after the registry commit succeeds.
-          fs.copyFileSync(legacyBinary, stagedBinary);
-          if (process.platform !== 'win32') fs.chmodSync(stagedBinary, 0o755);
           planned = {
             version: legacyVersion,
             descriptor: {
@@ -357,8 +389,11 @@ export async function installNativeTool(
             binaryIsFile: true,
             descriptorHash: '',
           };
+          adoptedLegacyCleanup = candidate.cleanup;
           adopted = true;
+          break;
         }
+        fs.rmSync(stagedBinary, { force: true });
       }
     }
 
@@ -442,15 +477,27 @@ export async function installNativeTool(
     }
 
     ensureCommandShim(tool.command, record.path, record.source.kind === 'catalog' ? tool.command : undefined);
-    if (adopted) {
-      // The adopted binary copied out of the legacy location; drop the empty
-      // shell so nothing probes it as an unmanaged install anymore. Uses the
-      // canonical path captured at adoption time, never a fresh lookup.
-      const legacyDir = adoptedLegacyDir!;
+    if (adopted && adoptedLegacyCleanup) {
+      // The adopted binary copied out of the legacy location; remove only the
+      // adopted executable itself, and for nested layouts prune the parent
+      // directory only if it is now empty (never recursively, never toolsRoot).
+      // Uses the canonical paths captured at adoption time, never a fresh lookup.
+      const legacyTarget = adoptedLegacyCleanup;
       try {
-        if (fs.existsSync(legacyDir)) fs.rmSync(legacyDir, { recursive: true, force: true });
+        if (fs.existsSync(legacyTarget.binaryPath)) {
+          fs.rmSync(legacyTarget.binaryPath, { force: true });
+        }
+        if (legacyTarget.emptyParentDir) {
+          try {
+            fs.rmdirSync(legacyTarget.emptyParentDir);
+          } catch {
+            // Directory is non-empty or already removed; preserve any other files.
+          }
+        }
       } catch {
-        logger.warn(`Adopted ${tool.command}, but legacy cleanup failed at ${legacyDir}; remove it manually.`);
+        logger.warn(
+          `Adopted ${tool.command}, but legacy cleanup failed at ${legacyTarget.binaryPath}; remove it manually.`,
+        );
       }
     }
     logger.info(`✅ ${tool.command} installed successfully at ${record.path} (version ${version}).`);
