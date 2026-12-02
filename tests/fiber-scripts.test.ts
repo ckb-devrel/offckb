@@ -3,7 +3,7 @@ import { SystemScript } from '../src/scripts/type';
 
 const mockResolve = jest.fn();
 jest.mock('../src/scripts/private', () => ({
-  resolveDevnetSystemScripts: () => mockResolve(),
+  resolveDevnetSystemScripts: (...args: unknown[]) => mockResolve(...args),
 }));
 
 function script(name: string, txHash: string, index: number, codeHash: string, hashType: 'type' | 'data2'): SystemScript {
@@ -92,5 +92,11 @@ describe('resolveFiberChainScripts', () => {
   it('throws when list-hashes is unavailable', () => {
     mockResolve.mockReturnValue(null);
     expect(() => resolveFiberChainScripts()).toThrow('list-hashes');
+  });
+
+  it('forwards ckbBinPath option to resolveDevnetSystemScripts', () => {
+    mockResolve.mockReturnValue({ scripts: fullRecord(), forkedFrom: null, genesisHash: '0xgenesis' });
+    resolveFiberChainScripts({ ckbBinPath: '/custom/ckb' });
+    expect(mockResolve).toHaveBeenCalledWith({ ckbBinPath: '/custom/ckb' });
   });
 });
