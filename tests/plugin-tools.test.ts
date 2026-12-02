@@ -1,6 +1,8 @@
 import fs from 'fs';
+import http from 'http';
 import os from 'os';
 import path from 'path';
+import { Readable } from 'stream';
 import { createHash } from 'crypto';
 import { spawnSync } from 'child_process';
 
@@ -25,13 +27,16 @@ jest.mock('child_process', () => {
   };
 });
 import AdmZip from 'adm-zip';
+import { Response as FetchResponse } from 'node-fetch';
 import * as tar from 'tar';
+import * as settingModule from '../src/cfg/setting';
 import { parseToolDescriptor } from '../src/plugins/tool-descriptor';
 import { downloadToolFile, extractToolBinary } from '../src/plugins/tool-install';
 import { installPlugin } from '../src/plugins/install';
 import { readPluginManifest } from '../src/plugins/manifest';
 import { acquirePlugin, getNativeBinaryPath, listPlugins, pluginStoragePaths, removePlugin } from '../src/plugins/store';
 import { preparePluginExecution } from '../src/plugins/sandbox';
+import { Request } from '../src/util/request';
 import ckbCli from '../tools/ckb-cli.json';
 import ckbDebugger from '../tools/ckb-debugger.json';
 import { catalogEntry } from '../src/plugins/catalog';
@@ -72,7 +77,7 @@ function writeToolDir(value: unknown = descriptor(), binary: Buffer | string = b
 }
 const writeDescriptor = writeToolDir; // alias for tests that only swap the descriptor
 function mockDownload(binary = bytes) {
-  return jest.spyOn(global, 'fetch').mockImplementation(async () => new Response(binary));
+  return jest.spyOn(Request, 'fetch').mockImplementation(async () => new FetchResponse(Readable.from([binary])));
 }
 
 beforeEach(() => {
@@ -235,12 +240,196 @@ it('bounds downloads, rejects HTTP/credentialed sources and HTTPS downgrades, an
   await expect(downloadToolFile('http://tools.example/a', 100)).rejects.toThrow('HTTPS');
   await expect(downloadToolFile('https://user:secret@tools.example/a', 100)).rejects.toThrow('HTTPS');
   await expect(downloadToolFile('https://tools.example/a', 1)).rejects.toThrow('size limit');
-  fetcher.mockResolvedValueOnce(new Response(null, { status: 302, headers: { location: 'http://tools.example/a' } }));
+  fetcher.mockResolvedValueOnce(
+    new FetchResponse(null, { status: 302, headers: { location: 'http://tools.example/a' } }),
+  );
   await expect(downloadToolFile('https://tools.example/a', 100)).rejects.toThrow('Unsafe');
   fetcher.mockResolvedValueOnce(
-    new Response(null, { status: 302, headers: { location: 'https://assets.example/a?signature=example' } }),
+    new FetchResponse(null, { status: 302, headers: { location: 'https://assets.example/a?signature=example' } }),
   );
   expect(await downloadToolFile('https://tools.example/a', 100)).toEqual(bytes);
+});
+
+it('honors configured offckb proxy without proxy environment variables on initial and redirect hops', async () => {
+  const savedEnv = new Map<string, string>();
+  let proxyServer: http.Server | undefined;
+
+  try {
+    for (const [key, value] of Object.entries(process.env)) {
+      if (/^(http|https|all)_proxy$/i.test(key) && value !== undefined) {
+        savedEnv.set(key, value);
+        delete process.env[key];
+      }
+    }
+
+    const connectTargets: string[] = [];
+    proxyServer = http.createServer();
+    proxyServer.on('connect', (req, socket) => {
+      connectTargets.push(req.url ?? '');
+      socket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+      socket.destroy();
+    });
+
+    await new Promise<void>((resolve) => proxyServer!.listen(0, '127.0.0.1', resolve));
+    const address = proxyServer.address();
+    if (!address || typeof address === 'string') throw new Error('Expected TCP proxy address');
+
+    jest.spyOn(settingModule, 'readSettings').mockReturnValue({
+      ...settingModule.defaultSettings,
+      proxy: {
+        protocol: 'http',
+        host: '127.0.0.1',
+        port: address.port,
+      },
+    });
+
+    // End-to-end check: with no proxy env vars set, downloadToolFile routes through
+    // the configured offckb proxy via CONNECT rather than connecting directly.
+    await expect(downloadToolFile('https://tools.example/a', 100)).rejects.toThrow();
+    expect(connectTargets).toEqual(['tools.example:443']);
+
+    // Redirect hop check: mock hop 1 to redirect to a second HTTPS host, then let
+    // hop 2 call the real Request.fetch so it also routes through the configured proxy.
+    const realFetch = Request.fetch.bind(Request);
+    const fetcher = jest.spyOn(Request, 'fetch').mockImplementationOnce(
+      async () =>
+        new FetchResponse(null, {
+          status: 302,
+          headers: { location: 'https://assets.example/a?signature=example' },
+        }),
+    );
+    fetcher.mockImplementationOnce(realFetch);
+
+    await expect(downloadToolFile('https://tools.example/a', 100)).rejects.toThrow();
+    expect(connectTargets).toEqual(['tools.example:443', 'assets.example:443']);
+  } finally {
+    if (proxyServer?.listening) {
+      await new Promise<void>((resolve) => proxyServer!.close(() => resolve()));
+    }
+    for (const [key, value] of savedEnv) {
+      process.env[key] = value;
+    }
+  }
+});
+
+it('aborts the underlying hop signal on redirect, HTTP error, and size limit overflow', async () => {
+  const signals: AbortSignal[] = [];
+  const fetcher = jest.spyOn(Request, 'fetch').mockImplementation(async (_url, options) => {
+    if (options?.signal) signals.push(options.signal as unknown as AbortSignal);
+    return new FetchResponse(Readable.from([bytes]));
+  });
+
+  // 1. Redirect hop signal is aborted after reading Location; final hop completes cleanly.
+  fetcher.mockImplementationOnce(async (_url, options) => {
+    if (options?.signal) signals.push(options.signal as unknown as AbortSignal);
+    return new FetchResponse(Readable.from([Buffer.from('redirect body')]), {
+      status: 302,
+      headers: { location: 'https://assets.example/a?signature=ok' },
+    });
+  });
+  expect(await downloadToolFile('https://tools.example/a', 100)).toEqual(bytes);
+  expect(signals).toHaveLength(2);
+  expect(signals[0].aborted).toBe(true);
+  expect(signals[1].aborted).toBe(false);
+
+  // 2. Non-2xx response aborts the hop signal.
+  signals.length = 0;
+  fetcher.mockImplementationOnce(async (_url, options) => {
+    if (options?.signal) signals.push(options.signal as unknown as AbortSignal);
+    return new FetchResponse(Readable.from([Buffer.from('err')]), { status: 500 });
+  });
+  await expect(downloadToolFile('https://tools.example/a', 100)).rejects.toThrow('HTTP 500');
+  expect(signals).toHaveLength(1);
+  expect(signals[0].aborted).toBe(true);
+
+  // 3. Size limit overflow aborts the hop signal.
+  signals.length = 0;
+  await expect(downloadToolFile('https://tools.example/a', 1)).rejects.toThrow('size limit');
+  expect(signals).toHaveLength(1);
+  expect(signals[0].aborted).toBe(true);
+});
+
+it('reports only destination host and allowlisted error code for catalog transport errors', async () => {
+  const fetcher = mockDownload();
+  fetcher.mockResolvedValueOnce(
+    new FetchResponse(null, {
+      status: 302,
+      headers: { location: 'https://assets.example/release.tar.gz?signature=top-secret-token' },
+    }),
+  );
+  const cause = Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
+  fetcher.mockRejectedValueOnce(
+    Object.assign(
+      new Error(
+        'fetch error! request to https://assets.example/release.tar.gz?signature=top-secret-token failed, reason: socket hang up',
+      ),
+      { cause },
+    ),
+  );
+
+  await expect(downloadToolFile('https://tools.example/a', 100)).rejects.toThrow(
+    /^Tool download failed for assets\.example \(ECONNRESET\)$/,
+  );
+
+  fetcher.mockRejectedValueOnce(new Error('raw transport detail with ECONNRESET and signature=leaked-value'));
+  await expect(downloadToolFile('https://tools.example/a', 100)).rejects.toThrow(
+    /^Tool download failed for tools\.example$/,
+  );
+});
+
+it('closes pending proxy CONNECT socket immediately when download deadline expires', async () => {
+  const savedEnv = new Map<string, string>();
+  let proxyServer: http.Server | undefined;
+
+  try {
+    for (const [key, value] of Object.entries(process.env)) {
+      if (/^(http|https|all)_proxy$/i.test(key) && value !== undefined) {
+        savedEnv.set(key, value);
+        delete process.env[key];
+      }
+    }
+
+    let socketClosed!: () => void;
+    const serverSocketClosed = new Promise<void>((resolve) => {
+      socketClosed = resolve;
+    });
+
+    proxyServer = http.createServer();
+    proxyServer.on('connect', (_req, socket) => {
+      // Intentionally stall CONNECT handshake without replying; deadline must close socket.
+      socket.once('end', () => {
+        socket.destroy();
+        socketClosed();
+      });
+      socket.once('close', socketClosed);
+      socket.resume();
+    });
+
+    await new Promise<void>((resolve) => proxyServer!.listen(0, '127.0.0.1', resolve));
+    const address = proxyServer.address();
+    if (!address || typeof address === 'string') throw new Error('Expected TCP proxy address');
+
+    jest.spyOn(settingModule, 'readSettings').mockReturnValue({
+      ...settingModule.defaultSettings,
+      proxy: {
+        protocol: 'http',
+        host: '127.0.0.1',
+        port: address.port,
+      },
+    });
+
+    await expect(downloadToolFile('https://tools.example/a', 100, 150)).rejects.toThrow(
+      /^Tool download failed for tools\.example \(ABORT_ERR\)$/,
+    );
+    await serverSocketClosed;
+  } finally {
+    if (proxyServer?.listening) {
+      await new Promise<void>((resolve) => proxyServer!.close(() => resolve()));
+    }
+    for (const [key, value] of savedEnv) {
+      process.env[key] = value;
+    }
+  }
 });
 
 it('extracts only the exact declared regular ZIP file and rejects symlinks or missing entries', async () => {
