@@ -293,6 +293,14 @@ export async function installNativeTool(
   }
 
   const nativeDir = pluginNativeDir(tool.command);
+  const toolsRootSetting = readSettings().tools.rootFolder;
+  if (fs.existsSync(nativeDir) && fs.existsSync(toolsRootSetting)) {
+    if (fs.realpathSync(toolsRootSetting) === fs.realpathSync(nativeDir)) {
+      throw new Error(
+        `Configured tools.rootFolder (${toolsRootSetting}) overlaps the managed native install directory (${nativeDir}); change tools.rootFolder before installing ${tool.command}.`,
+      );
+    }
+  }
   const staging = path.join(pluginNativeRoot(), `.staging-${tool.command}-${randomUUID()}`);
   let adopted = false;
   let plannedTempDir: string | undefined;

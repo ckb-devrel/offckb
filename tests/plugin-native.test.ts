@@ -435,8 +435,10 @@ describe('binary tool installation', () => {
     expect(getNativeBinaryPath('ckb-debugger')).toBeNull();
   });
 
-  it('skips flat adoption when toolsRoot overlaps the managed native directory', async () => {
-    mockHost('darwin', 'x64');
+  it('refuses install before download or swap when toolsRoot overlaps the managed native directory', async () => {
+    // Use a supported platform (linux/x64) so a fallback download/swap would
+    // otherwise run and clobber sibling files inside the shared toolsRoot.
+    mockHost('linux', 'x64');
     probeVersion.current = '1.1.1';
     const managedDir = pluginNativeDir('ckb-debugger');
     mockDirs.toolsRoot = managedDir;
@@ -444,9 +446,13 @@ describe('binary tool installation', () => {
     const sibling = path.join(managedDir, 'other-tool');
     fs.writeFileSync(sibling, 'keep-me');
 
-    await expect(installPlugin('ckb-debugger', new Set(), {})).rejects.toThrow(/has no binary for darwin\/x64/);
+    await expect(installPlugin('ckb-debugger', new Set(), {})).rejects.toThrow(
+      /overlaps the managed native install directory/,
+    );
+    expect(requestSend).not.toHaveBeenCalled();
     expect(fs.existsSync(legacyBinary)).toBe(true);
     expect(fs.readFileSync(sibling, 'utf-8')).toBe('keep-me');
+    expect(getNativeBinaryPath('ckb-debugger')).toBeNull();
   });
 
   it('does not clobber a foreign file at the shim location', async () => {
