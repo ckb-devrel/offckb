@@ -217,6 +217,11 @@ function planLocalInstall(tool: NativeToolInstall): PlannedInstall {
  * failure; an existing registration and its binary are left untouched until
  * the staged directory has been fully validated and committed.
  */
+function isSameOrSubpath(parent: string, child: string): boolean {
+  const rel = path.relative(parent, child);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
 export async function installNativeTool(
   tool: NativeToolInstall,
   ref: string,
@@ -295,10 +300,20 @@ export async function installNativeTool(
   const nativeDir = pluginNativeDir(tool.command);
   const toolsRootSetting = readSettings().tools.rootFolder;
   if (fs.existsSync(nativeDir) && fs.existsSync(toolsRootSetting)) {
-    if (fs.realpathSync(toolsRootSetting) === fs.realpathSync(nativeDir)) {
+    const resolvedNativeDir = fs.realpathSync(nativeDir);
+    const resolvedToolsRoot = fs.realpathSync(toolsRootSetting);
+    if (isSameOrSubpath(resolvedNativeDir, resolvedToolsRoot)) {
       throw new Error(
         `Configured tools.rootFolder (${toolsRootSetting}) overlaps the managed native install directory (${nativeDir}); change tools.rootFolder before installing ${tool.command}.`,
       );
+    }
+    if (tool.legacyInstallDir && isSafeLegacySegment(tool.legacyInstallDir)) {
+      const legacySegmentDir = path.join(toolsRootSetting, tool.legacyInstallDir);
+      if (fs.existsSync(legacySegmentDir) && isSameOrSubpath(resolvedNativeDir, fs.realpathSync(legacySegmentDir))) {
+        throw new Error(
+          `Legacy install directory (${legacySegmentDir}) overlaps the managed native install directory (${nativeDir}); change tools.rootFolder before installing ${tool.command}.`,
+        );
+      }
     }
   }
   const staging = path.join(pluginNativeRoot(), `.staging-${tool.command}-${randomUUID()}`);

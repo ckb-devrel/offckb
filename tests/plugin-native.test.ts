@@ -455,6 +455,41 @@ describe('binary tool installation', () => {
     expect(getNativeBinaryPath('ckb-debugger')).toBeNull();
   });
 
+  it('refuses install when toolsRoot is nested inside the managed native directory', async () => {
+    mockHost('linux', 'x64');
+    probeVersion.current = '1.1.1';
+    const managedDir = pluginNativeDir('ckb-debugger');
+    const nestedToolsRoot = path.join(managedDir, 'sub-tools');
+    mockDirs.toolsRoot = nestedToolsRoot;
+    const legacyBinary = seedFlatLegacyInstall('1.1.1');
+    const sibling = path.join(nestedToolsRoot, 'other-tool');
+    fs.writeFileSync(sibling, 'keep-nested');
+
+    await expect(installPlugin('ckb-debugger', new Set(), {})).rejects.toThrow(
+      /overlaps the managed native install directory/,
+    );
+    expect(requestSend).not.toHaveBeenCalled();
+    expect(fs.existsSync(legacyBinary)).toBe(true);
+    expect(fs.readFileSync(sibling, 'utf-8')).toBe('keep-nested');
+  });
+
+  it('refuses install when the nested legacy directory resolves to the managed native directory', async () => {
+    mockHost('linux', 'x64');
+    probeVersion.current = '1.1.1';
+    const managedDir = pluginNativeDir('ckb-debugger');
+    mockDirs.toolsRoot = path.dirname(managedDir);
+    const legacyDir = seedLegacyInstall('1.1.1');
+    const sibling = path.join(legacyDir, 'keep.txt');
+    fs.writeFileSync(sibling, 'keep-sibling');
+
+    await expect(installPlugin('ckb-debugger', new Set(), {})).rejects.toThrow(
+      /overlaps the managed native install directory/,
+    );
+    expect(requestSend).not.toHaveBeenCalled();
+    expect(fs.existsSync(path.join(legacyDir, BINARY_NAME))).toBe(true);
+    expect(fs.readFileSync(sibling, 'utf-8')).toBe('keep-sibling');
+  });
+
   it('does not clobber a foreign file at the shim location', async () => {
     probeVersion.current = '1.1.2';
     seedLegacyInstall('1.1.2');
