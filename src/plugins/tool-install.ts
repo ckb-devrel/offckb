@@ -7,6 +7,8 @@ import { parseToolDescriptor, ToolAsset, toolUrl } from './tool-descriptor';
 import { readJsonFile, readPluginManifest } from './manifest';
 import { NativeSource, PluginLinkOptions, pluginNativeDir, PluginSource } from './store';
 import { installNativeTool } from './native';
+import { Request } from '../util/request';
+import type { RequestInit } from 'node-fetch';
 
 export const MAX_ARCHIVE = 128 * 1024 * 1024;
 const MAX_BINARY = 256 * 1024 * 1024;
@@ -23,41 +25,70 @@ export function isToolSource(input: string): boolean {
   }
 }
 
+function discardBody(body: NodeJS.ReadableStream | Buffer | null | undefined): void {
+  if (!body || Buffer.isBuffer(body)) return;
+  if ('destroy' in body && typeof body.destroy === 'function') {
+    body.destroy();
+  } else if (typeof body.resume === 'function') {
+    body.resume();
+  }
+}
+
 /** Explicit redirects keep HTTPS validation on every hop. One deadline includes body reads. */
 export async function downloadToolFile(input: string, limit: number): Promise<Buffer> {
   let url = toolUrl(input).href;
-  const signal = AbortSignal.timeout(120_000);
+  const deadline = AbortSignal.timeout(120_000);
   for (let redirects = 0; redirects <= 5; redirects++) {
-    const response = await fetch(url, { redirect: 'manual', signal });
-    if ([301, 302, 303, 307, 308].includes(response.status)) {
-      await response.body?.cancel();
-      const location = response.headers.get('location');
-      if (!location || redirects === 5) throw new Error('Invalid or excessive tool download redirects');
-      // GitHub release assets redirect to signed HTTPS URLs. Credentials in userinfo are forbidden;
-      // signed query parameters are permitted only on redirects and are never persisted/logged.
-      const next = new URL(location, url);
-      if (next.protocol !== 'https:' || next.username || next.password || next.hash)
-        throw new Error('Unsafe tool download redirect');
-      url = next.href;
-      continue;
+    const hopController = new AbortController();
+    const onDeadline = () => hopController.abort(deadline.reason);
+    if (deadline.aborted) {
+      hopController.abort(deadline.reason);
+    } else {
+      deadline.addEventListener('abort', onDeadline, { once: true });
     }
-    if (!response.ok || !response.body) {
-      await response.body?.cancel();
-      throw new Error(`Tool download failed (HTTP ${response.status})`);
-    }
-    const reader = response.body.getReader();
-    const chunks: Buffer[] = [];
-    let size = 0;
+    const signal = hopController.signal as RequestInit['signal'];
+    let finished = false;
     try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) return Buffer.concat(chunks, size);
-        size += value.byteLength;
-        if (size > limit) throw new Error('Tool download exceeds size limit');
-        chunks.push(Buffer.from(value));
+      const response = await Request.fetch(url, { redirect: 'manual', signal });
+      if ([301, 302, 303, 307, 308].includes(response.status)) {
+        discardBody(response.body);
+        hopController.abort();
+        const location = response.headers.get('location');
+        if (!location || redirects === 5) throw new Error('Invalid or excessive tool download redirects');
+        // GitHub release assets redirect to signed HTTPS URLs. Credentials in userinfo are forbidden;
+        // signed query parameters are permitted only on redirects and are never persisted/logged.
+        const next = new URL(location, url);
+        if (next.protocol !== 'https:' || next.username || next.password || next.hash)
+          throw new Error('Unsafe tool download redirect');
+        url = next.href;
+        continue;
+      }
+      if (!response.ok || !response.body) {
+        discardBody(response.body);
+        throw new Error(`Tool download failed (HTTP ${response.status})`);
+      }
+      if (Buffer.isBuffer(response.body)) {
+        if (response.body.byteLength > limit) throw new Error('Tool download exceeds size limit');
+        finished = true;
+        return response.body;
+      }
+      const chunks: Buffer[] = [];
+      let size = 0;
+      try {
+        for await (const chunk of response.body) {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          size += buf.byteLength;
+          if (size > limit) throw new Error('Tool download exceeds size limit');
+          chunks.push(buf);
+        }
+        finished = true;
+        return Buffer.concat(chunks, size);
+      } finally {
+        discardBody(response.body);
       }
     } finally {
-      await reader.cancel();
+      deadline.removeEventListener('abort', onDeadline);
+      if (!finished) hopController.abort();
     }
   }
   throw new Error('Tool download redirect limit exceeded');

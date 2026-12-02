@@ -3,11 +3,14 @@ import { HttpsProxyAgent } from 'https-proxy-agent';
 import fetch, { RequestInit } from 'node-fetch';
 
 export class Request {
-  static proxy = readSettings().proxy;
+  static get proxy(): ProxyConfig | undefined {
+    return readSettings().proxy;
+  }
 
   /** Fetch without an ok-check so callers can handle 404s themselves. */
   static async fetch(url: string, options: RequestInit = {}) {
-    const agent = this.proxy ? new HttpsProxyAgent(this.proxyConfigToUrl(this.proxy)) : undefined;
+    const proxy = this.proxy;
+    const agent = proxy ? new HttpsProxyAgent(this.proxyConfigToUrl(proxy)) : undefined;
     const opt: RequestInit = { ...{ agent }, ...options };
     try {
       return await fetch(url, opt);
