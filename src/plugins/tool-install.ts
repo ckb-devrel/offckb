@@ -1,5 +1,7 @@
 import fs from 'fs';
+import net from 'net';
 import path from 'path';
+import tls from 'tls';
 import AdmZip from 'adm-zip';
 import * as tar from 'tar';
 import { gunzipSync, inflateRawSync } from 'zlib';
@@ -9,6 +11,7 @@ import { NativeSource, PluginLinkOptions, pluginNativeDir, PluginSource } from '
 import { installNativeTool } from './native';
 import { Request } from '../util/request';
 import { HttpsProxyAgent } from 'https-proxy-agent';
+import type { ClientRequest } from 'http';
 import type { RequestInit } from 'node-fetch';
 
 export const MAX_ARCHIVE = 128 * 1024 * 1024;
@@ -37,39 +40,198 @@ function discardBody(body: NodeJS.ReadableStream | Buffer | null | undefined): v
 
 const DOWNLOAD_TIMEOUT_MS = 120_000;
 
-function formatDownloadTransportError(error: unknown, requestUrl: string): string {
-  const host = new URL(requestUrl).host;
-  const raw = error instanceof Error ? error.message : String(error);
-  const sanitized = raw.replace(/https?:\/\/[^\s,'"]+/gi, (match) => {
-    try {
-      const parsed = new URL(match);
-      return `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
-    } catch {
-      return '<redacted-url>';
+const SAFE_TRANSPORT_ERROR_CODES = new Set([
+  'ABORT_ERR',
+  'EACCES',
+  'EAI_AGAIN',
+  'ECONNABORTED',
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'ENOTFOUND',
+  'EPIPE',
+  'EPROTO',
+  'EPROXY',
+  'ETIMEDOUT',
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+  'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'SELF_SIGNED_CERT_IN_CHAIN',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'CERT_HAS_EXPIRED',
+]);
+
+function extractTransportErrorCode(error: unknown): string | undefined {
+  if (!error || typeof error !== 'object') return undefined;
+  const candidate = error as { code?: unknown; cause?: unknown; name?: unknown; message?: unknown };
+  if (typeof candidate.code === 'string' && SAFE_TRANSPORT_ERROR_CODES.has(candidate.code)) {
+    return candidate.code;
+  }
+  if (candidate.cause) {
+    const nested = extractTransportErrorCode(candidate.cause);
+    if (nested) return nested;
+  }
+  if (candidate.name === 'AbortError' || candidate.name === 'TimeoutError') {
+    return 'ABORT_ERR';
+  }
+  if (typeof candidate.message === 'string') {
+    for (const code of SAFE_TRANSPORT_ERROR_CODES) {
+      if (new RegExp(`\\b${code}\\b`).test(candidate.message)) return code;
     }
-  });
-  return `Tool download failed for ${host}: ${sanitized}`;
+  }
+  return undefined;
+}
+
+function formatDownloadTransportError(error: unknown, requestUrl: string, aborted = false): string {
+  const host = new URL(requestUrl).host;
+  const code = aborted ? 'ABORT_ERR' : extractTransportErrorCode(error);
+  return code ? `Tool download failed for ${host} (${code})` : `Tool download failed for ${host}`;
+}
+
+/** Proxy agent whose pending CONNECT socket is destroyed immediately when signal aborts. */
+class AbortableProxyAgent extends HttpsProxyAgent<string> {
+  private readonly signal: AbortSignal;
+
+  constructor(proxyUrl: string, signal: AbortSignal) {
+    super(proxyUrl);
+    this.signal = signal;
+  }
+
+  override async connect(
+    _req: ClientRequest,
+    opts: { host?: string; port?: number | string; secureEndpoint?: boolean },
+  ): Promise<net.Socket> {
+    if (this.signal.aborted) {
+      throw Object.assign(new Error('Tool download timed out'), { code: 'ABORT_ERR' });
+    }
+    if (!opts.host) {
+      throw new TypeError('No "host" provided');
+    }
+
+    const proxy = this.proxy;
+    const proxyHost = (proxy.hostname || proxy.host).replace(/^\[|\]$/g, '');
+    const proxyPort = proxy.port ? parseInt(proxy.port, 10) : proxy.protocol === 'https:' ? 443 : 80;
+    const socket: net.Socket =
+      proxy.protocol === 'https:'
+        ? tls.connect({
+            host: proxyHost,
+            port: proxyPort,
+            servername: net.isIP(proxyHost) ? undefined : proxyHost,
+            ALPNProtocols: ['http/1.1'],
+          })
+        : net.connect({ host: proxyHost, port: proxyPort });
+
+    const onAbort = () => {
+      socket.destroy(Object.assign(new Error('Tool download timed out'), { code: 'ABORT_ERR' }));
+    };
+    this.signal.addEventListener('abort', onAbort, { once: true });
+    if (this.signal.aborted) {
+      onAbort();
+    }
+
+    const targetHost = net.isIPv6(opts.host) ? `[${opts.host}]` : opts.host;
+    const targetPort = opts.port ?? (opts.secureEndpoint ? 443 : 80);
+    const headers: string[] = [
+      `CONNECT ${targetHost}:${targetPort} HTTP/1.1`,
+      `Host: ${targetHost}:${targetPort}`,
+      'Proxy-Connection: close',
+    ];
+    if (proxy.username || proxy.password) {
+      const auth = `${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`;
+      headers.push(`Proxy-Authorization: Basic ${Buffer.from(auth).toString('base64')}`);
+    }
+
+    try {
+      const statusCode = await new Promise<number>((resolve, reject) => {
+        let headerBuf = '';
+        const cleanup = () => {
+          socket.off('data', onData);
+          socket.off('error', onError);
+          socket.off('close', onClose);
+          socket.off('end', onClose);
+        };
+        const onError = (err: Error) => {
+          cleanup();
+          reject(err);
+        };
+        const onClose = () => {
+          cleanup();
+          reject(
+            Object.assign(new Error('Proxy connection closed'), {
+              code: this.signal.aborted ? 'ABORT_ERR' : 'ECONNRESET',
+            }),
+          );
+        };
+        const onData = (chunk: Buffer) => {
+          headerBuf += chunk.toString('latin1');
+          const endIdx = headerBuf.indexOf('\r\n\r\n');
+          if (endIdx === -1) {
+            if (headerBuf.length > 16 * 1024) {
+              cleanup();
+              reject(Object.assign(new Error('Proxy response header too large'), { code: 'EPROXY' }));
+            }
+            return;
+          }
+          cleanup();
+          const statusLine = headerBuf.slice(0, headerBuf.indexOf('\r\n'));
+          const match = /^HTTP\/\d+\.\d+\s+(\d{3})/.exec(statusLine);
+          if (!match) {
+            reject(Object.assign(new Error('Invalid proxy response'), { code: 'EPROXY' }));
+            return;
+          }
+          resolve(parseInt(match[1], 10));
+        };
+        socket.on('data', onData);
+        socket.on('error', onError);
+        socket.on('close', onClose);
+        socket.on('end', onClose);
+        socket.write(`${headers.join('\r\n')}\r\n\r\n`);
+      });
+
+      if (statusCode !== 200) {
+        socket.destroy();
+        throw Object.assign(new Error(`Proxy CONNECT rejected (${statusCode})`), { code: 'EPROXY' });
+      }
+      if (this.signal.aborted) {
+        socket.destroy();
+        throw Object.assign(new Error('Tool download timed out'), { code: 'ABORT_ERR' });
+      }
+
+      this.signal.removeEventListener('abort', onAbort);
+      if (opts.secureEndpoint) {
+        return tls.connect({
+          socket,
+          servername: net.isIP(opts.host) ? undefined : opts.host,
+        });
+      }
+      return socket;
+    } catch (error) {
+      this.signal.removeEventListener('abort', onAbort);
+      socket.destroy();
+      throw error;
+    }
+  }
 }
 
 /** Explicit redirects keep HTTPS validation on every hop. One deadline includes proxy setup and body reads. */
-export async function downloadToolFile(input: string, limit: number): Promise<Buffer> {
+export async function downloadToolFile(
+  input: string,
+  limit: number,
+  timeoutMs: number = DOWNLOAD_TIMEOUT_MS,
+): Promise<Buffer> {
   let url = toolUrl(input).href;
-  const deadlineAt = Date.now() + DOWNLOAD_TIMEOUT_MS;
-  const deadline = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
+  const deadline = AbortSignal.timeout(timeoutMs);
   for (let redirects = 0; redirects <= 5; redirects++) {
-    const remainingMs = deadlineAt - Date.now();
-    if (deadline.aborted || remainingMs <= 0) throw new Error('Tool download timed out');
-    const proxy = Request.proxy;
-    const agent = proxy ? new HttpsProxyAgent(Request.proxyConfigToUrl(proxy), { timeout: remainingMs }) : undefined;
+    if (deadline.aborted) throw new Error('Tool download timed out');
     const hopController = new AbortController();
-    const onAbort = () => agent?.destroy();
     const onDeadline = () => hopController.abort(deadline.reason);
-    hopController.signal.addEventListener('abort', onAbort, { once: true });
     if (deadline.aborted) {
       hopController.abort(deadline.reason);
     } else {
       deadline.addEventListener('abort', onDeadline, { once: true });
     }
+    const proxy = Request.proxy;
+    const agent = proxy ? new AbortableProxyAgent(Request.proxyConfigToUrl(proxy), hopController.signal) : undefined;
     const signal = hopController.signal as RequestInit['signal'];
     let finished = false;
     try {
@@ -81,7 +243,7 @@ export async function downloadToolFile(input: string, limit: number): Promise<Bu
           ...(agent ? { agent } : {}),
         });
       } catch (error) {
-        throw new Error(formatDownloadTransportError(error, url));
+        throw new Error(formatDownloadTransportError(error, url, hopController.signal.aborted));
       }
       if ([301, 302, 303, 307, 308].includes(response.status)) {
         discardBody(response.body);
@@ -121,7 +283,6 @@ export async function downloadToolFile(input: string, limit: number): Promise<Bu
       }
     } finally {
       deadline.removeEventListener('abort', onDeadline);
-      hopController.signal.removeEventListener('abort', onAbort);
       if (!finished) hopController.abort();
       agent?.destroy();
     }

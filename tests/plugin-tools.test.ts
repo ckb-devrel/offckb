@@ -349,7 +349,7 @@ it('aborts the underlying hop signal on redirect, HTTP error, and size limit ove
   expect(signals[0].aborted).toBe(true);
 });
 
-it('redacts signed redirect query strings from catalog transport errors', async () => {
+it('reports only destination host and allowlisted error code for catalog transport errors', async () => {
   const fetcher = mockDownload();
   fetcher.mockResolvedValueOnce(
     new FetchResponse(null, {
@@ -363,17 +363,69 @@ it('redacts signed redirect query strings from catalog transport errors', async 
     ),
   );
 
-  let caught: Error | undefined;
+  await expect(downloadToolFile('https://tools.example/a', 100)).rejects.toThrow(
+    /^Tool download failed for assets\.example \(ECONNRESET\)$/,
+  );
+
+  fetcher.mockRejectedValueOnce(new Error('raw transport detail with signature=leaked-value'));
+  await expect(downloadToolFile('https://tools.example/a', 100)).rejects.toThrow(
+    /^Tool download failed for tools\.example$/,
+  );
+});
+
+it('closes pending proxy CONNECT socket immediately when download deadline expires', async () => {
+  const savedEnv = new Map<string, string>();
+  let proxyServer: http.Server | undefined;
+
   try {
-    await downloadToolFile('https://tools.example/a', 100);
-  } catch (error) {
-    caught = error as Error;
+    for (const [key, value] of Object.entries(process.env)) {
+      if (/^(http|https|all)_proxy$/i.test(key) && value !== undefined) {
+        savedEnv.set(key, value);
+        delete process.env[key];
+      }
+    }
+
+    let socketClosed!: () => void;
+    const serverSocketClosed = new Promise<void>((resolve) => {
+      socketClosed = resolve;
+    });
+
+    proxyServer = http.createServer();
+    proxyServer.on('connect', (_req, socket) => {
+      // Intentionally stall CONNECT handshake without replying; deadline must close socket.
+      socket.once('end', () => {
+        socket.destroy();
+        socketClosed();
+      });
+      socket.once('close', socketClosed);
+      socket.resume();
+    });
+
+    await new Promise<void>((resolve) => proxyServer!.listen(0, '127.0.0.1', resolve));
+    const address = proxyServer.address();
+    if (!address || typeof address === 'string') throw new Error('Expected TCP proxy address');
+
+    jest.spyOn(settingModule, 'readSettings').mockReturnValue({
+      ...settingModule.defaultSettings,
+      proxy: {
+        protocol: 'http',
+        host: '127.0.0.1',
+        port: address.port,
+      },
+    });
+
+    await expect(downloadToolFile('https://tools.example/a', 100, 150)).rejects.toThrow(
+      /^Tool download failed for tools\.example \(ABORT_ERR\)$/,
+    );
+    await serverSocketClosed;
+  } finally {
+    if (proxyServer?.listening) {
+      await new Promise<void>((resolve) => proxyServer!.close(() => resolve()));
+    }
+    for (const [key, value] of savedEnv) {
+      process.env[key] = value;
+    }
   }
-  expect(caught).toBeDefined();
-  expect(caught!.message).toContain('assets.example');
-  expect(caught!.message).toContain('ECONNRESET');
-  expect(caught!.message).not.toContain('top-secret-token');
-  expect(caught!.message).not.toContain('signature=');
 });
 
 it('extracts only the exact declared regular ZIP file and rejects symlinks or missing entries', async () => {
