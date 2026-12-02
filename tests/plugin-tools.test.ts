@@ -357,9 +357,13 @@ it('reports only destination host and allowlisted error code for catalog transpo
       headers: { location: 'https://assets.example/release.tar.gz?signature=top-secret-token' },
     }),
   );
+  const cause = Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' });
   fetcher.mockRejectedValueOnce(
-    new Error(
-      'fetch error! request to https://assets.example/release.tar.gz?signature=top-secret-token failed, reason: ECONNRESET',
+    Object.assign(
+      new Error(
+        'fetch error! request to https://assets.example/release.tar.gz?signature=top-secret-token failed, reason: socket hang up',
+      ),
+      { cause },
     ),
   );
 
@@ -367,7 +371,7 @@ it('reports only destination host and allowlisted error code for catalog transpo
     /^Tool download failed for assets\.example \(ECONNRESET\)$/,
   );
 
-  fetcher.mockRejectedValueOnce(new Error('raw transport detail with signature=leaked-value'));
+  fetcher.mockRejectedValueOnce(new Error('raw transport detail with ECONNRESET and signature=leaked-value'));
   await expect(downloadToolFile('https://tools.example/a', 100)).rejects.toThrow(
     /^Tool download failed for tools\.example$/,
   );

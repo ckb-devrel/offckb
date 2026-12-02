@@ -15,7 +15,7 @@ export class Request {
     try {
       return await fetch(url, opt);
     } catch (error: unknown) {
-      throw new Error(`fetch error! ${(error as Error).message}`);
+      throw Object.assign(new Error(`fetch error! ${(error as Error).message}`), { cause: error });
     }
   }
 

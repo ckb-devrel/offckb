@@ -63,7 +63,7 @@ const SAFE_TRANSPORT_ERROR_CODES = new Set([
 
 function extractTransportErrorCode(error: unknown): string | undefined {
   if (!error || typeof error !== 'object') return undefined;
-  const candidate = error as { code?: unknown; cause?: unknown; name?: unknown; message?: unknown };
+  const candidate = error as { code?: unknown; cause?: unknown; name?: unknown };
   if (typeof candidate.code === 'string' && SAFE_TRANSPORT_ERROR_CODES.has(candidate.code)) {
     return candidate.code;
   }
@@ -73,11 +73,6 @@ function extractTransportErrorCode(error: unknown): string | undefined {
   }
   if (candidate.name === 'AbortError' || candidate.name === 'TimeoutError') {
     return 'ABORT_ERR';
-  }
-  if (typeof candidate.message === 'string') {
-    for (const code of SAFE_TRANSPORT_ERROR_CODES) {
-      if (new RegExp(`\\b${code}\\b`).test(candidate.message)) return code;
-    }
   }
   return undefined;
 }
@@ -111,6 +106,23 @@ class AbortableProxyAgent extends HttpsProxyAgent<string> {
     const proxy = this.proxy;
     const proxyHost = (proxy.hostname || proxy.host).replace(/^\[|\]$/g, '');
     const proxyPort = proxy.port ? parseInt(proxy.port, 10) : proxy.protocol === 'https:' ? 443 : 80;
+    const targetHost = net.isIPv6(opts.host) ? `[${opts.host}]` : opts.host;
+    const targetPort = opts.port ?? (opts.secureEndpoint ? 443 : 80);
+    const headers: string[] = [
+      `CONNECT ${targetHost}:${targetPort} HTTP/1.1`,
+      `Host: ${targetHost}:${targetPort}`,
+      'Proxy-Connection: close',
+    ];
+    if (proxy.username || proxy.password) {
+      let auth: string;
+      try {
+        auth = `${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`;
+      } catch {
+        throw Object.assign(new Error('Invalid proxy credentials'), { code: 'EPROXY' });
+      }
+      headers.push(`Proxy-Authorization: Basic ${Buffer.from(auth).toString('base64')}`);
+    }
+
     const socket: net.Socket =
       proxy.protocol === 'https:'
         ? tls.connect({
@@ -127,18 +139,6 @@ class AbortableProxyAgent extends HttpsProxyAgent<string> {
     this.signal.addEventListener('abort', onAbort, { once: true });
     if (this.signal.aborted) {
       onAbort();
-    }
-
-    const targetHost = net.isIPv6(opts.host) ? `[${opts.host}]` : opts.host;
-    const targetPort = opts.port ?? (opts.secureEndpoint ? 443 : 80);
-    const headers: string[] = [
-      `CONNECT ${targetHost}:${targetPort} HTTP/1.1`,
-      `Host: ${targetHost}:${targetPort}`,
-      'Proxy-Connection: close',
-    ];
-    if (proxy.username || proxy.password) {
-      const auth = `${decodeURIComponent(proxy.username)}:${decodeURIComponent(proxy.password)}`;
-      headers.push(`Proxy-Authorization: Basic ${Buffer.from(auth).toString('base64')}`);
     }
 
     try {
