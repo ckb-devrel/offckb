@@ -324,44 +324,21 @@ export async function extractToolBinary(archive: Buffer, asset: ToolAsset): Prom
   let binary: Buffer | undefined;
   let expanded = 0;
   let count = 0;
-  const chunks: Buffer[] = [];
-  const parser = new tar.Parser({ strict: true, maxMetaEntrySize: 1024 * 1024 });
-  await new Promise<void>((resolve, reject) => {
-    parser.on('error', reject);
-    parser.on('end', resolve);
-    parser.on('entry', (entry: tar.ReadEntry) => {
-      expanded += entry.size;
-      count++;
-      if (expanded > MAX_EXPANDED || count > 10_000) {
-        parser.abort(new Error('Tool archive exceeds expanded size limit'));
-        return;
-      }
-      if (entry.path !== asset.executable) {
-        entry.resume();
-        return;
-      }
-      if (
-        binary ||
-        chunks.length ||
-        !['File', 'OldFile'].includes(entry.type) ||
-        !entry.size ||
-        entry.size > MAX_BINARY
-      ) {
-        parser.abort(new Error('Tool archive must contain one declared regular executable'));
-        return;
-      }
-      entry.on('data', (chunk: Buffer) => chunks.push(chunk));
-      entry.on('end', () => {
-        binary = Buffer.concat(chunks);
-      });
-      entry.resume();
-    });
-    try {
-      parser.end(gunzipSync(archive, { maxOutputLength: MAX_EXPANDED }));
-    } catch (error) {
-      reject(error);
+  const uncompressed = gunzipSync(archive, { maxOutputLength: MAX_EXPANDED });
+  for await (const entry of tar.entries(uncompressed, { strict: true, maxMetaEntrySize: 1024 * 1024 })) {
+    expanded += entry.size;
+    count++;
+    if (expanded > MAX_EXPANDED || count > 10_000) {
+      throw new Error('Tool archive exceeds expanded size limit');
     }
-  });
+    if (entry.path !== asset.executable) {
+      continue;
+    }
+    if (binary || !['File', 'OldFile'].includes(entry.type) || !entry.size || entry.size > MAX_BINARY) {
+      throw new Error('Tool archive must contain one declared regular executable');
+    }
+    binary = Buffer.from(await entry.bytes());
+  }
   if (!binary) throw new Error('Declared executable is missing from tool archive');
   return binary;
 }
