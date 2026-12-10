@@ -92,26 +92,16 @@ export async function unZipFile(filePath: string, extractDir: string, useTar: bo
 }
 
 export async function decompressTarGzAsync(tarballPath: string, destinationDir: string): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
-    // Create a readable stream from the .tar.gz file
-    const tarballStream = fs.createReadStream(tarballPath);
-
-    // Extract the contents of the .tar.gz file to the destination directory
-    tarballStream
-      .pipe(
-        tar.x({
-          cwd: destinationDir,
-        }),
-      )
-      .on('error', (err) => {
-        logger.error('Error extracting tarball:', err);
-        reject(err); // Reject with error if extraction fails
-      })
-      .on('finish', () => {
-        logger.info('Extraction complete.');
-        resolve(); // Resolve when extraction completes
-      });
-  });
+  try {
+    await tar.x({
+      file: tarballPath,
+      cwd: destinationDir,
+    });
+    logger.info('Extraction complete.');
+  } catch (err) {
+    logger.error('Error extracting tarball:', err);
+    throw err;
+  }
 }
 
 export function getVersionFromBinary(binPath: string): string | null {

@@ -36,7 +36,7 @@ replacement/removal, local linking, foreground execution and capability grants.
 | Mode | Platforms | Requirements |
 | --- | --- | --- |
 | `sandbox` (default) | macOS/Linux | Node 22.21+ (22.x) or 24.5+, sandbox-runtime and OS prerequisites below |
-| `trusted` (explicit `--trust`) | Windows/macOS/Linux | Node 20+, or the plugin's own higher engine requirement; no sandbox runtime, WSL or administrator setup required |
+| `trusted` (explicit `--trust`) | Windows/macOS/Linux | Node 22+, or the plugin's own higher engine requirement; no sandbox runtime, WSL or administrator setup required |
 
 Windows core commands work without WSL. Windows users can run plugins natively after explicitly selecting trusted mode when installing or linking:
 
@@ -54,7 +54,7 @@ Native Windows OS sandboxing is not implemented. The pinned sandbox-runtime's Wi
 
 ## Try the protocol
 
-For default sandbox mode, use macOS or Linux, Node **22.21+ (22.x) or 24.5+**, and a working sandbox backend. macOS uses `sandbox-exec`; Linux requires bubblewrap, socat, ripgrep and permitted unprivileged user namespaces. The runtime is an optional npm dependency; sandbox users must install it without omitting optional dependencies. Missing dependencies stop sandbox execution. Core commands and explicitly trusted plugins support Node 20 on all three platforms without this dependency.
+For default sandbox mode, use macOS or Linux, Node **22.21+ (22.x) or 24.5+**, and a working sandbox backend. macOS uses `sandbox-exec`; Linux requires bubblewrap, socat, ripgrep and permitted unprivileged user namespaces. The runtime is an optional npm dependency; sandbox users must install it without omitting optional dependencies. Missing dependencies stop sandbox execution. Core commands and explicitly trusted plugins support Node 22+ on all three platforms without this dependency.
 
 ```sh
 pnpm build
@@ -101,7 +101,7 @@ offckb --json plugin install my-offckb-tool@1.2.3 --allow devnet-read
 
 Supplying any `--allow` selects explicit grants, even in a terminal: missing or undeclared capabilities are errors, rather than being filled in by previous grants or a prompt. Missing-grant errors list the required flags. Consent/reuse only approves the displayed host capabilities; it never enables or carries over `--trust`, `--allow-scripts` or additional `--read` paths. Repeat those flags deliberately if needed. Local `plugin link` and native binary tool installs continue to require explicit `--allow` flags. Concurrent replacement/removal or capability regranting while a review is in progress invalidates the pending reuse instead of restoring stale grants.
 
-The npm/GitHub installer uses the pinned npm 11.21.1 CLI shipped as an optional dependency, invoked through the current Node executable on every platform; it never executes `npm.cmd` through a shell. Installation requires Node **20.17+ (20.x) or 22.9+**, this optional dependency, and Git for GitHub sources. Core commands/local links retain their own Node requirements. A missing installer dependency produces an actionable error and does not fall back to an older system npm: npm 10 was observed running Git `prepare` despite `--ignore-scripts`.
+The npm/GitHub installer uses the pinned npm 11.21.1 CLI shipped as an optional dependency, invoked through the current Node executable on every platform; it never executes `npm.cmd` through a shell. Installation requires Node **22.9+**, this optional dependency, and Git for GitHub sources. Core commands/local links retain their own Node requirements. A missing installer dependency produces an actionable error and does not fall back to an older system npm: npm 10 was observed running Git `prepare` despite `--ignore-scripts`.
 
 Packages live under `<plugin home>/packages/<installation-id>`, with an npm lockfile and the resolved npm version or GitHub commit shown by `offckb --json plugin list`. Installation happens in a fresh, undiscovered directory. Declaration, entry, engines, grants and conflicts are checked before the atomic registry switch; a failed download/build/validation or pre-commit replacement leaves the previous registration and package intact. Once the atomic registry switch succeeds, the registry owns the new package: later lock/temporary/old-package cleanup failures produce diagnostics and never delete the registered package. A leftover registry lock still requires manual recovery after confirming the writer stopped. Running plugins cannot be replaced or removed. Successful replacement removes the previous managed package and keeps data/cache. Private npm registries and HTTPS Git credentials use normal npm/Git configuration; credentials must not be embedded in the source argument. Arbitrary file/tarball/SSH source specifications are not supported.
 
@@ -123,7 +123,7 @@ Registrations default to `<offckb data directory>/plugins`. `OFFCKB_PLUGIN_HOME`
 {
   "name": "my-offckb-tool",
   "version": "0.1.0",
-  "engines": { "node": ">=20" },
+  "engines": { "node": ">=22" },
   "offckb": {
     "apiVersion": 1,
     "command": "my-tool",
@@ -224,7 +224,7 @@ node scripts/plugin-install-smoke.mjs
 
 The native security test exercises the production bundle with canary secrets: forbidden reads/writes, symlink/child escape, direct network access, credential inheritance and write RPC rejection, plus positive cache/read-RPC access. CI runs it on native macOS/Linux with Node 24 and on Ubuntu with the minimum supported Node 22.21.0. It also verifies that removing one package and installing a different package with the same command does not grant access to the previous package’s retained data, while upgrading the original package retains its own storage. Synthetic fixtures also verify argv/JSON ownership, offline help, sandboxed HTTP serving, foreground shutdown and cleanup. Tests isolate settings and override `os.homedir()` only in their worker, without changing HOME.
 
-Trusted-mode production smoke runs in the existing native Windows/macOS/Linux Node 20 CI matrix with sandbox-runtime resolution deliberately blocked. It verifies explicit trust, safe environment/context, read-only RPC, TCP HTTP serving, argv/JSON, help and interrupt cleanup. This checks the trusted contract, not OS isolation. The installer smoke uses a local registry and a test-only GitHub-to-local-Git transport mapping to exercise real npm/Git preparation, script consent, version/commit pinning, rollback, live leases, replacement and removal on all three platforms; it does not claim to test public GitHub authentication or availability.
+Trusted-mode production smoke runs in the existing native Windows/macOS/Linux Node 22 CI matrix with sandbox-runtime resolution deliberately blocked. It verifies explicit trust, safe environment/context, read-only RPC, TCP HTTP serving, argv/JSON, help and interrupt cleanup. This checks the trusted contract, not OS isolation. The installer smoke uses a local registry and a test-only GitHub-to-local-Git transport mapping to exercise real npm/Git preparation, script consent, version/commit pinning, rollback, live leases, replacement and removal on all three platforms; it does not claim to test public GitHub authentication or availability.
 
 POSIX foreground groups receive SIGINT/SIGTERM/SIGHUP, a three-second limit and final owned-process cleanup. Windows shutdown uses `taskkill /T /F` for the live child tree, without a graceful signal period; exited/stored PIDs are never targeted. This is best-effort cleanup, not Job Object containment: deliberately detached children or a forcibly killed host can outlive it. Crash/SIGKILL can leave registry/run locks or temporary files: confirm the tool has stopped before manual cleanup. Automatic crash recovery, concurrent instances, resource quotas, background services and arbitrary sandbox network grants are deferred. Native entries support inherited terminal interaction; the read broker permits node inspection RPCs. Core `status` remains available until a pinned ckb-cli release contains the integrated TUI; see [binary tool integration](binary-tools.md).
 

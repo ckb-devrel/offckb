@@ -72,9 +72,9 @@ function supplementFromStaticRecord(scripts: SystemScriptsRecord, staticRecord: 
   }
 }
 
-export function resolveDevnetSystemScripts(): DevnetSystemScripts | null {
+export function resolveDevnetSystemScripts(options?: { ckbBinPath?: string }): DevnetSystemScripts | null {
   const settings = readSettings();
-  const listHashesString = getDevnetListHashes(settings.bins.defaultCKBVersion);
+  const listHashesString = getDevnetListHashes(settings.bins.defaultCKBVersion, options?.ckbBinPath);
   if (!listHashesString) {
     logger.info(`list-hashes not found!`);
     return null;

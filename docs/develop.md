@@ -282,7 +282,7 @@ Update the relevant submodule inside `ckb/`, then run:
 make all
 ```
 
-See `Makefile` for individual targets: `omnilock`, `anyone-can-pay`, `xudt`, `spore`, `ckb-js-vm`, `nostr-lock`, `pw-lock`, `secp256k1_multisig_v2`.
+See `Makefile` for individual targets: `omnilock`, `anyone-can-pay`, `xudt`, `spore`, `ckb-js-vm`, `nostr-lock`, `pw-lock`, `secp256k1_multisig_v2`, `fiber`, `quantum-resistant-lock`.
 
 ---
 
