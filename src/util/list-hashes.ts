@@ -1,6 +1,5 @@
-import { execSync } from 'child_process';
+import { execFileSync } from 'child_process';
 import { getCKBBinaryPath, readSettings } from '../cfg/setting';
-import { encodeBinPathForTerminal } from './encoding';
 import { H256 } from '../type/base';
 import { logger } from './logger';
 
@@ -30,17 +29,14 @@ export interface ListHashes {
   offckb: SpecHashes;
 }
 
-export function getDevnetListHashes(version?: string): string | null {
+export function getDevnetListHashes(version?: string, binaryPath?: string): string | null {
   const settings = readSettings();
   const ckbVersion = version || settings.bins.defaultCKBVersion;
-  const ckbBinPath = encodeBinPathForTerminal(getCKBBinaryPath(ckbVersion));
-  const devnetPath = encodeBinPathForTerminal(settings.devnet.configPath);
-  const cmd = `${ckbBinPath} list-hashes  -C ${devnetPath}`;
+  const ckbBinPath = binaryPath || getCKBBinaryPath(ckbVersion);
   try {
-    const output = execSync(cmd, {
+    return execFileSync(ckbBinPath, ['list-hashes', '-C', settings.devnet.configPath], {
       encoding: 'utf-8',
     });
-    return output;
   } catch (error) {
     logger.error('Error running dependency binary:', error as Error);
     return null;

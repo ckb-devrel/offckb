@@ -360,7 +360,7 @@ async function superviseDevnet(
         fiberEnv = await startFiberEnvironment({
           version: fnnVersion,
           binaryPath: fnnBinaryPath,
-          chainScripts: resolveFiberChainScripts(),
+          chainScripts: resolveFiberChainScripts({ ckbBinPath }),
           nodeCount: fiberNodes,
           settings,
         });

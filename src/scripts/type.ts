@@ -23,6 +23,7 @@ export enum SystemScriptName {
   auth = 'auth',
   funding_lock = 'funding_lock',
   commitment_lock = 'commitment_lock',
+  quantum_resistant_lock = 'quantum_resistant_lock',
 }
 
 export interface ScriptInfo {

@@ -14,7 +14,7 @@ export function assertSandboxSupported(): void {
       'Plugin sandbox is supported on macOS/Linux only; refusing unsandboxed execution. Core commands remain available. To run a package you trust natively, explicitly relink it with plugin link <directory> --trust.',
     );
   if (!semver.satisfies(process.versions.node, '^22.21.0 || >=24.5.0'))
-    throw new Error('Sandboxed plugins require Node 22.21+ or 24.5+; core offckb commands still support Node 20');
+    throw new Error('Sandboxed plugins require Node 22.21+ or 24.5+; core offckb commands still support Node 22+');
 }
 
 function runtimeReadPaths(plugin: PluginManifest): string[] {

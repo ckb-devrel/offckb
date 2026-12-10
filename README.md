@@ -53,7 +53,7 @@ or use `pnpm` to install:
 pnpm install -g @offckb/cli
 ```
 
-_Require Node version `>= v20.0.0`. We recommend using latest [LTS](https://nodejs.org/en/download/package-manager) version of Node to run `offckb`_
+_Require Node version `>= v22.0.0`. We recommend using latest [LTS](https://nodejs.org/en/download/package-manager) version of Node to run `offckb`_
 
 **Note for Windows users:** If installation fails due to native module compilation issues, the CLI will still work but may use portable binaries instead of optimized ones. For better performance, consider installing Visual Studio Build Tools.
 
@@ -575,6 +575,9 @@ LOG_LEVEL=debug offckb node
   - version: 25dd59d
 - [x] Fiber (auth / funding-lock / commitment-lock) https://github.com/nervosnetwork/fiber
   - commit id: e6cb7ac (FNN v0.9.0)
+- [x] Quantum-resistant lock (SPHINCS+ / FIPS 205, Pure C all-in-one) https://github.com/nervosnetwork/quantum-resistant-lock-script
+  - commit id: df4f3a96cb (mainnet deployment); sha256 `59a4c25e6185f906ba379db530fc08c1e1f8aa23db2bcb265a6ab321a0d5b527`; MIT notice in `ckb/devnet/specs/quantum_resistant_lock.LICENSE`
+  - Local pure-devnet genesis uses `create_type_id = true` (same as mainnet `enable_type_id`); the local type id / code_hash differs from mainnet and testnet. Existing initialized devnets must `offckb clean` / re-init to pick up the new genesis cell.
 - [x] Type ID built-in
 
 ## Accounts
@@ -615,7 +618,7 @@ npm install -g @offckb/cli
 
 Interactive npm/GitHub installs show the requested permissions for one confirmation; no repeated `--allow` flags are needed. Same-source managed updates reuse approved capabilities and ask again for additions. CI, pipes and `--json` mode require explicit grants for first installs or expanded permissions. Trusting native execution and allowing install scripts remain separate choices.
 
-Install tool plugins with `offckb plugin install <npm-package|github:owner/repo[#ref]>` (the top-level `offckb install <source>` is an equivalent alias), or link a development directory with `offckb plugin link <directory>`. Inspect them with `offckb plugin list`, and run them as `offckb <plugin-command>`. Default sandbox mode requires macOS/Linux and Node 22.21+ (22.x) or 24.5+. Windows users can run plugins natively with Node 20+ by explicitly installing/linking with `--trust`; this mode runs with the user's OS permissions and needs no WSL or sandbox setup. Both modes filter inherited credentials, supply minimal devnet context/read-RPC interfaces and own foreground cleanup. A sandbox failure never silently enables trusted execution. See the [plugin guide](docs/plugins.md) for grants, mode differences and security limits. Reinstall to update a managed package; `offckb plugin remove <command>` removes its package while keeping data/cache. Install scripts are disabled unless explicitly authorized with `--trust --allow-scripts`. For npm/GitHub installation, the bundled npm CLI requires Node 20.17+ (20.x) or 22.9+; GitHub sources also require Git. Background plugins and automatic upgrades are deferred.
+Install tool plugins with `offckb plugin install <npm-package|github:owner/repo[#ref]>` (the top-level `offckb install <source>` is an equivalent alias), or link a development directory with `offckb plugin link <directory>`. Inspect them with `offckb plugin list`, and run them as `offckb <plugin-command>`. Default sandbox mode requires macOS/Linux and Node 22.21+ (22.x) or 24.5+. Windows users can run plugins natively with Node 22+ by explicitly installing/linking with `--trust`; this mode runs with the user's OS permissions and needs no WSL or sandbox setup. Both modes filter inherited credentials, supply minimal devnet context/read-RPC interfaces and own foreground cleanup. A sandbox failure never silently enables trusted execution. See the [plugin guide](docs/plugins.md) for grants, mode differences and security limits. Reinstall to update a managed package; `offckb plugin remove <command>` removes its package while keeping data/cache. Install scripts are disabled unless explicitly authorized with `--trust --allow-scripts`. For npm/GitHub installation, the bundled npm CLI requires Node 22.9+; GitHub sources also require Git. Background plugins and automatic upgrades are deferred.
 
 Native binary tools install from the official catalog or a local directory, without npm packaging or installation scripts: `offckb plugin install ckb-cli --allow devnet-read`, or `offckb plugin install ./dir` for a directory holding an `offckb-tool.json` plus its executable. `offckb plugin list` shows registered binary tools and catalog tools available to install. Binary tools always run natively with your user permissions. See [native tool integration](docs/binary-tools.md) for the catalog, local installs and the pending ckb-cli TUI release.
 
