@@ -196,6 +196,24 @@ export const TESTNET_SYSTEM_SCRIPTS: SystemScriptsRecord = {
       ],
     },
   },
+  quantum_resistant_lock: {
+    name: 'quantum_resistant_lock',
+    script: {
+      codeHash: '0x147ecbb5c5127d982ee1362d2c2bb4267803da2eb006d150e88af6caaa0a7eaf',
+      hashType: 'data1',
+      cellDeps: [
+        {
+          cellDep: {
+            outPoint: {
+              txHash: '0x631d9a6049fb1fc3790e89d9daf35abe535b5e754cd8c3404319319710f0b106',
+              index: 0,
+            },
+            depType: 'code',
+          },
+        },
+      ],
+    },
+  },
   auth: undefined,
   funding_lock: undefined,
   commitment_lock: undefined,
@@ -319,6 +337,24 @@ export const MAINNET_SYSTEM_SCRIPTS: SystemScriptsRecord = {
               index: 0,
             },
             depType: 'depGroup',
+          },
+        },
+      ],
+    },
+  },
+  quantum_resistant_lock: {
+    name: 'quantum_resistant_lock',
+    script: {
+      codeHash: '0x302d35982f865ebcbedb9a9360e40530ed32adb8e10b42fbbe70d8312ff7cedf',
+      hashType: 'type',
+      cellDeps: [
+        {
+          cellDep: {
+            outPoint: {
+              txHash: '0x4598d00df2f3dc8bc40eee38689a539c94f6cc3720b7a2a6746736daa60f500a',
+              index: 0,
+            },
+            depType: 'code',
           },
         },
       ],

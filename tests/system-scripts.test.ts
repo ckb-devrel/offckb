@@ -156,6 +156,48 @@ describe('resolveDevnetSystemScripts', () => {
   });
 });
 
+
+describe('quantum_resistant_lock system scripts', () => {
+  beforeEach(() => {
+    mockGetDevnetListHashes.mockReset();
+  });
+
+  it('records published mainnet and testnet parameters', () => {
+    expect(TESTNET_SYSTEM_SCRIPTS.quantum_resistant_lock).toBeDefined();
+    expect(TESTNET_SYSTEM_SCRIPTS.quantum_resistant_lock!.script.codeHash).toBe(
+      '0x147ecbb5c5127d982ee1362d2c2bb4267803da2eb006d150e88af6caaa0a7eaf',
+    );
+    expect(TESTNET_SYSTEM_SCRIPTS.quantum_resistant_lock!.script.hashType).toBe('data1');
+    expect(TESTNET_SYSTEM_SCRIPTS.quantum_resistant_lock!.script.cellDeps[0].cellDep.outPoint.txHash).toBe(
+      '0x631d9a6049fb1fc3790e89d9daf35abe535b5e754cd8c3404319319710f0b106',
+    );
+
+    expect(MAINNET_SYSTEM_SCRIPTS.quantum_resistant_lock).toBeDefined();
+    expect(MAINNET_SYSTEM_SCRIPTS.quantum_resistant_lock!.script.codeHash).toBe(
+      '0x302d35982f865ebcbedb9a9360e40530ed32adb8e10b42fbbe70d8312ff7cedf',
+    );
+    expect(MAINNET_SYSTEM_SCRIPTS.quantum_resistant_lock!.script.hashType).toBe('type');
+    expect(MAINNET_SYSTEM_SCRIPTS.quantum_resistant_lock!.script.cellDeps[0].cellDep.outPoint.txHash).toBe(
+      '0x4598d00df2f3dc8bc40eee38689a539c94f6cc3720b7a2a6746736daa60f500a',
+    );
+  });
+
+  it('supplements quantum_resistant_lock on mainnet/testnet forks but not on a pure truncated list-hashes', () => {
+    mockGetDevnetListHashes.mockReturnValue(PURE_DEVNET_LIST_HASHES);
+    expect(resolveDevnetSystemScripts()!.scripts.quantum_resistant_lock).toBeUndefined();
+
+    mockGetDevnetListHashes.mockReturnValue(TESTNET_FORK_LIST_HASHES);
+    expect(resolveDevnetSystemScripts()!.scripts.quantum_resistant_lock!.script.codeHash).toBe(
+      TESTNET_SYSTEM_SCRIPTS.quantum_resistant_lock!.script.codeHash,
+    );
+
+    mockGetDevnetListHashes.mockReturnValue(MAINNET_FORK_LIST_HASHES);
+    expect(resolveDevnetSystemScripts()!.scripts.quantum_resistant_lock!.script.codeHash).toBe(
+      MAINNET_SYSTEM_SCRIPTS.quantum_resistant_lock!.script.codeHash,
+    );
+  });
+});
+
 describe('buildDevnetCCCClient', () => {
   beforeEach(() => {
     mockGetDevnetListHashes.mockReset();
