@@ -575,6 +575,9 @@ LOG_LEVEL=debug offckb node
   - version: 25dd59d
 - [x] Fiber (auth / funding-lock / commitment-lock) https://github.com/nervosnetwork/fiber
   - commit id: e6cb7ac (FNN v0.9.0)
+- [x] Quantum-resistant lock (SPHINCS+ / FIPS 205, Pure C all-in-one) https://github.com/nervosnetwork/quantum-resistant-lock-script
+  - commit id: df4f3a96cb (mainnet deployment); sha256 `59a4c25e6185f906ba379db530fc08c1e1f8aa23db2bcb265a6ab321a0d5b527`; MIT notice in `ckb/devnet/specs/quantum_resistant_lock.LICENSE`
+  - Local pure-devnet genesis uses `create_type_id = true` (same as mainnet `enable_type_id`); the local type id / code_hash differs from mainnet and testnet. Existing initialized devnets must `offckb clean` / re-init to pick up the new genesis cell.
 - [x] Type ID built-in
 
 ## Accounts
