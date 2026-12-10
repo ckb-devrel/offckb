@@ -578,7 +578,7 @@ LOG_LEVEL=debug offckb node
 - [x] Quantum-resistant lock (SPHINCS+ / FIPS 205, Pure C all-in-one) https://github.com/nervosnetwork/quantum-resistant-lock-script
   - commit id: df4f3a96cb (mainnet deployment); sha256 `59a4c25e6185f906ba379db530fc08c1e1f8aa23db2bcb265a6ab321a0d5b527`; MIT notice in `ckb/devnet/specs/quantum_resistant_lock.LICENSE`
   - Local pure-devnet genesis uses `create_type_id = true` (same as mainnet `enable_type_id`); the local type id / code_hash differs from mainnet and testnet. Existing initialized devnets must `offckb clean` / re-init to pick up the new genesis cell.
-  - Keygen, funding and spending for this lock are not in offckb core; use the separate [offckb-qr-devnet-plugin](https://github.com/humble-little-bear/offckb-qr-devnet-plugin): `offckb plugin install github:humble-little-bear/offckb-qr-devnet-plugin --trust --allow devnet-read`
+  - Keygen, funding and spending for this lock are not in offckb core. They are in the separate local-devnet-only [offckb-qr-devnet-plugin](https://github.com/humble-little-bear/offckb-qr-devnet-plugin): `offckb plugin install github:humble-little-bear/offckb-qr-devnet-plugin#f73327b --trust --allow devnet-read`. The `#f73327b` pins the reviewed revision instead of the moving default branch. `fund` and `spend` need `--trust` because the sandbox `devnet-read` gateway cannot send transactions; trusted mode runs the plugin with your OS and network permissions. The prebuilt `bin/qr-helper` is Linux x86_64 only; other platforms need to build it from `helper-src/`.
 - [x] Type ID built-in
 
 ## Accounts
