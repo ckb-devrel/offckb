@@ -73,6 +73,7 @@ fiber:
 
 # Quantum-resistant SPHINCS+ lock (Pure C all-in-one) is vendored under
 # ckb/devnet/specs/quantum_resistant_lock so published packages work offline.
+# MIT notice from upstream ships beside it as quantum_resistant_lock.LICENSE.
 # Binary provenance: extracted from CKB mainnet live cell
 #   tx 0x4598d00df2f3dc8bc40eee38689a539c94f6cc3720b7a2a6746736daa60f500a index 0
 # Upstream: nervosnetwork/quantum-resistant-lock-script @ df4f3a96cb (mainnet deployment #16)
@@ -81,4 +82,4 @@ fiber:
 # Re-verify after replacing the binary; do not rebuild via docker here.
 quantum-resistant-lock:
 	@echo "quantum_resistant_lock is committed under ckb/devnet/specs/; verify:"
-	@echo '59a4c25e6185f906ba379db530fc08c1e1f8aa23db2bcb265a6ab321a0d5b527  ckb/devnet/specs/quantum_resistant_lock' | sha256sum -c -
+	@node -e 'const fs=require("fs"),c=require("crypto");const path="ckb/devnet/specs/quantum_resistant_lock";const expected="59a4c25e6185f906ba379db530fc08c1e1f8aa23db2bcb265a6ab321a0d5b527";const actual=c.createHash("sha256").update(fs.readFileSync(path)).digest("hex");if(actual!==expected){console.error(path+": FAILED");console.error("expected "+expected);console.error("got      "+actual);process.exit(1);}console.log(expected+"  "+path+": OK");'
