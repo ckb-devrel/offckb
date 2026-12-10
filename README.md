@@ -401,7 +401,7 @@ offckb node # reuse the original options, e.g. --fiber --daemon
 
 Restart with the same options used originally, including `--fiber` when applicable, so Fiber starts with CKB again. If Fiber was started separately with `fiber start`, stop it before CKB and restart it separately afterward.
 
-Ordinary runtime config changes do not require deleting data. Changes to the genesis/spec may require an explicit reset with `offckb clean -d`: this deletes chain history and Fiber channel/payment stores, while preserving configs and keys. If system-cell hashes changed, update the retained Fiber contract references before starting Fiber; see [recovery after genesis or contract changes](docs/fiber-devnet.md#修改创世或系统合约后的恢复). `offckb clean` removes the environment under the devnet directory, including Fiber keys; externally referenced files remain.
+Ordinary runtime config changes do not require deleting data. If you edited the genesis/spec yourself in your devnet config folder, reset the chain with `offckb clean -d`: this deletes chain history and Fiber channel/payment stores, while preserving your edited configs and keys. If the new genesis script comes from a newer OffCKB package instead, `offckb clean -d` keeps the old specs, so use full `offckb clean` and then start the node to re-initialize and pick up the bundled genesis cell. If system-cell hashes changed, update the retained Fiber contract references before starting Fiber; see [recovery after genesis or contract changes](docs/fiber-devnet.md#修改创世或系统合约后的恢复). `offckb clean` removes the environment under the devnet directory, including Fiber keys; externally referenced files remain.
 
 1. (Advanced) Locate your Devnet config folder for manual edits:
 
@@ -425,7 +425,7 @@ Pay attention to the `devnet.configPath` and `devnet.dataPath`.
 
 1. `cd` into the `devnet.configPath` . Modify the config files as needed. See [Custom Devnet Setup](https://docs.nervos.org/docs/node/run-devnet-node#custom-devnet-setup) and [Configure CKB](https://github.com/nervosnetwork/ckb/blob/develop/docs/configure.md) for details.
 2. Stop and restart the local blockchain with `offckb node` and the original options (including `--fiber` if used) to apply runtime changes.
-3. Only when rebuilding the genesis/spec, explicitly reset with `offckb clean -d`; it deletes chain history and Fiber channel/payment stores while keeping the updated configs and keys.
+3. Only when rebuilding the genesis/spec, explicitly reset the chain. If you edited the genesis/spec in your devnet config folder, use `offckb clean -d`; it deletes chain history and Fiber channel/payment stores while keeping your updated configs and keys. If the new genesis script comes from a newer OffCKB package, `offckb clean -d` keeps the old specs; use full `offckb clean` and then start the node to re-initialize with the bundled specs.
 
 ### 7. Fork Mainnet/Testnet Into Your Devnet {#fork-devnet}
 
@@ -578,6 +578,7 @@ LOG_LEVEL=debug offckb node
 - [x] Quantum-resistant lock (SPHINCS+ / FIPS 205, Pure C all-in-one) https://github.com/nervosnetwork/quantum-resistant-lock-script
   - commit id: df4f3a96cb (mainnet deployment); sha256 `59a4c25e6185f906ba379db530fc08c1e1f8aa23db2bcb265a6ab321a0d5b527`; MIT notice in `ckb/devnet/specs/quantum_resistant_lock.LICENSE`
   - Local pure-devnet genesis uses `create_type_id = true` (same as mainnet `enable_type_id`); the local type id / code_hash differs from mainnet and testnet. Existing initialized devnets must `offckb clean` / re-init to pick up the new genesis cell.
+  - Keygen, funding and spending for this lock are not in offckb core. They are in the separate local-devnet-only [offckb-qr-devnet-plugin](https://github.com/humble-little-bear/offckb-qr-devnet-plugin): `offckb plugin install github:humble-little-bear/offckb-qr-devnet-plugin#f73327b --trust --allow devnet-read`. The `#f73327b` pins the reviewed revision instead of the moving default branch. `fund` and `spend` need `--trust` because the sandbox `devnet-read` gateway cannot send transactions; trusted mode runs the plugin with your OS and network permissions. The prebuilt `bin/qr-helper` is Linux x86_64 only; other platforms need to build it from `helper-src/`.
 - [x] Type ID built-in
 
 ## Accounts
