@@ -1,5 +1,15 @@
 # @offckb/cli
 
+## 0.5.1
+
+### Patch Changes
+
+- e8bf66e: Adopt flat v0.4.x `ckb-debugger` installations under `tools.rootFolder` during plugin migration without removing the shared tools directory.
+- 089744a: Use the selected CKB executable (from `--binary-path` or a non-default CKB version) when deriving Fiber chain hashes during `offckb node --fiber` startup instead of falling back to the default CKB binary.
+- 6a949e2: Honor the configured `offckb` proxy on every permitted redirect hop during binary tool catalog downloads, while bounding proxy connection setup by the download deadline and redacting sensitive URL query parameters from transport errors.
+- 277c9b3: Bundle the mainnet-deployed SPHINCS+ quantum-resistant lock (Pure C all-in-one) into the local pure-devnet genesis and record published mainnet/testnet parameters in system scripts.
+- 604b93e: Upgrade `tar` to v8 (`^8.0.2`), migrate tar extraction/parsing calls to the v8 API, and patch transitive `cross-spawn`, `ws`, and `node-forge` security advisories. Minimum supported Node.js version is now `>=22.0.0` (Node 20 support removed as required by `tar` v8).
+
 ## 0.5.0
 
 ### Upgrade notes
