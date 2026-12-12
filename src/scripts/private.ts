@@ -33,7 +33,10 @@ function buildSystemScriptsFromSpecHashes(chainSpecHashes: SpecHashes): SystemSc
               txHash: chainSpecHashes.dep_groups[depGroupIndex].tx_hash,
               index: chainSpecHashes.dep_groups[depGroupIndex].index,
             };
-      const scriptInfo = systemCellToScriptInfo({ cell, depType, depGroup });
+      // Use VM2 with the same hash-type convention as Pudge for the local
+      // quantum-resistant lock. Keep the genesis cell and its outpoint unchanged.
+      const scriptCell = name === SystemScriptName.quantum_resistant_lock ? { ...cell, type_hash: undefined } : cell;
+      const scriptInfo = systemCellToScriptInfo({ cell: scriptCell, depType, depGroup });
       return {
         name,
         file: cell.path,
