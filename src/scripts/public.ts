@@ -200,7 +200,7 @@ export const TESTNET_SYSTEM_SCRIPTS: SystemScriptsRecord = {
     name: 'quantum_resistant_lock',
     script: {
       codeHash: '0x147ecbb5c5127d982ee1362d2c2bb4267803da2eb006d150e88af6caaa0a7eaf',
-      hashType: 'data1',
+      hashType: 'data2',
       cellDeps: [
         {
           cellDep: {

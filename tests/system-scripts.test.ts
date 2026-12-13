@@ -162,12 +162,12 @@ describe('quantum_resistant_lock system scripts', () => {
     mockGetDevnetListHashes.mockReset();
   });
 
-  it('records published mainnet and testnet parameters', () => {
+  it('uses data2 for testnet and preserves the published mainnet parameters', () => {
     expect(TESTNET_SYSTEM_SCRIPTS.quantum_resistant_lock).toBeDefined();
     expect(TESTNET_SYSTEM_SCRIPTS.quantum_resistant_lock!.script.codeHash).toBe(
       '0x147ecbb5c5127d982ee1362d2c2bb4267803da2eb006d150e88af6caaa0a7eaf',
     );
-    expect(TESTNET_SYSTEM_SCRIPTS.quantum_resistant_lock!.script.hashType).toBe('data1');
+    expect(TESTNET_SYSTEM_SCRIPTS.quantum_resistant_lock!.script.hashType).toBe('data2');
     expect(TESTNET_SYSTEM_SCRIPTS.quantum_resistant_lock!.script.cellDeps[0].cellDep.outPoint.txHash).toBe(
       '0x631d9a6049fb1fc3790e89d9daf35abe535b5e754cd8c3404319319710f0b106',
     );
@@ -182,6 +182,26 @@ describe('quantum_resistant_lock system scripts', () => {
     );
   });
 
+  it('uses the data hash and original outpoint for the pure-devnet genesis lock', () => {
+    const dataHash = `0x${'ab'.repeat(32)}`;
+    const typeHash = `0x${'cd'.repeat(32)}`;
+    const txHash = `0x${'ef'.repeat(32)}`;
+    mockGetDevnetListHashes.mockReturnValue(`${PURE_DEVNET_LIST_HASHES}
+[[ckb_testnet.system_cells]]
+path = "FileSystem(quantum_resistant_lock)"
+tx_hash = "${txHash}"
+index = 14
+data_hash = "${dataHash}"
+type_hash = "${typeHash}"
+`);
+
+    expect(resolveDevnetSystemScripts()!.scripts.quantum_resistant_lock!.script).toEqual({
+      codeHash: dataHash,
+      hashType: 'data2',
+      cellDeps: [{ cellDep: { outPoint: { txHash, index: 14 }, depType: 'code' } }],
+    });
+  });
+
   it('supplements quantum_resistant_lock on mainnet/testnet forks but not on a pure truncated list-hashes', () => {
     mockGetDevnetListHashes.mockReturnValue(PURE_DEVNET_LIST_HASHES);
     expect(resolveDevnetSystemScripts()!.scripts.quantum_resistant_lock).toBeUndefined();
@@ -190,6 +210,7 @@ describe('quantum_resistant_lock system scripts', () => {
     expect(resolveDevnetSystemScripts()!.scripts.quantum_resistant_lock!.script.codeHash).toBe(
       TESTNET_SYSTEM_SCRIPTS.quantum_resistant_lock!.script.codeHash,
     );
+    expect(resolveDevnetSystemScripts()!.scripts.quantum_resistant_lock!.script.hashType).toBe('data2');
 
     mockGetDevnetListHashes.mockReturnValue(MAINNET_FORK_LIST_HASHES);
     expect(resolveDevnetSystemScripts()!.scripts.quantum_resistant_lock!.script.codeHash).toBe(
