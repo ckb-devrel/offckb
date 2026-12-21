@@ -46,7 +46,7 @@ offckb contract history counter --network mainnet
 ### 产物选择、`prepare` 预算清单与相对路径
 
 - 优先按项目配置中显式指定的合约产物路径选取文件。
-- 目录扫描模式默认跳过 `*.debug`、`*.dSYM`、`*.pdb` 和非 ELF 文件，并提供 `--only` / `--exclude` 覆盖选项。当前 `isBinaryFile` 仅检查是否存在大于 127 的字节，且 `deploy` 的 `500 KiB` 上限虽能丢弃 #597 中的 21 MiB `.debug` 文件，但较小的调试文件仍可能入选。 [文件检测实现](../src/util/fs.ts) · [当前 deploy 过滤](../src/cmd/deploy.ts)
+- 目录扫描模式默认识别受支持的 **ELF 二进制**和内置 JS 模板使用的 **`.bc` 字节码**，默认跳过 `*.debug`、`*.dSYM`、`*.pdb` 及其他非合约文件，并提供 `--only` / `--exclude` 覆盖选项。当前 `isBinaryFile` 仅检查是否存在大于 127 的字节，且 `deploy` 的 `500 KiB` 上限虽能丢弃 #597 中的 21 MiB `.debug` 文件，但较小的调试文件仍可能入选；若改为仅识别 ELF，则会误伤内置 JS 模板的 `.bc` 产物。 [文件检测实现](../src/util/fs.ts) · [当前 deploy 过滤](../src/cmd/deploy.ts) · [v4 JS 模板部署脚本](../templates/v4/base-template/scripts/deploy.js)
 - `prepare` 输出结构化的产物清单和容量预算，供人审阅和自动化校验：选中项、跳过项及跳过原因、内容哈希（`dataHash`）、**完整 Cell 最低容量**（含 data、capacity、lock 及可选 type script）、**实际输出容量**和**手续费**。不再将仅按 data 字节计算的数值作为预算容量展示。 [当前 migration 容量计算](../src/deploy/index.ts)
 - 项目内产物在配置、计划和导出记录中保存**相对明确基准（项目根目录）的路径**，避免写入本机绝对路径泄露目录结构或破坏团队/CI 复现。 [当前 deployment.toml 写入](../src/deploy/toml.ts)
 
@@ -61,7 +61,9 @@ offckb contract history counter --network mainnet
 
 - `contract import` 支持三种定位线索：代码 Cell outpoint、Type ID 链上定位信息，或旧版 `migrations/*.json`（及可选的 `deployment.toml`）。
 - OffCKB 先校验目标网络、交易、代码数据、Type ID、控制锁和 Cell 存活状态，再绑定稳定的 `contractId` 并写入新记录。
-- 迁入后，旧命令 `offckb deploy --type-id` 遇到受 `contractId` 管理的同一合约时**拒绝写入并提示改用 `offckb contract upgrade`**（或严格委派到同一记录路径），避免双份历史分叉。
+- 迁入后记录稳定 `contractId` 与相对产物路径、旧 migration 名称/别名及 Type ID 的映射。在存在托管记录的项目中，旧命令 `offckb deploy --type-id` 必须在**进入按 basename 查找 migration 之前**先检查托管映射：
+  - 命中已纳管合约（含更新后的产物路径或旧别名）时，**拒绝写入并提示改用 `offckb contract upgrade <contractId>`**，避免双份历史分叉。
+  - 若目标产物未匹配到任何已纳管映射（例如用户只改了文件名却未更新项目配置），**默认 fail-closed 中止**，要求先更新配置中的产物路径、或显式使用首次部署流程，避免误走全新 Type ID 首发。
 - 用户可通过 `list`、`status` 和 `history` 区分链上当前版本、本地最新计划、未确认发布以及当前是否具备可用 `cellDeps`。
 
 ## 3. 演进现有插件接口
@@ -131,7 +133,8 @@ offckb contract history counter --network mainnet
 Type ID 升级一旦上链，旧代码 Cell 即已被花费，但新代码 Cell 可能尚未达到要求的确认深度；发生链重组时同理。
 
 - **保留历史记录**：最后一条已确认发布记录不会因为旧 Cell 被花费或新交易未确认而被删除。
-- **独立标记可用性**：当旧代码 Cell 已不在链上存活、而替换交易尚未达到确认深度（或发生确认回退）时，`status` 和导出元数据必须明确标示**当前无可用 `cellDeps`（`unavailable`）**。
+- **双产物清晰分工**：`scripts.json` 定位为**仅包含当前可用（`usable`）条目的兼容导出**；同时在同目录维护带版本的状态元数据文件（如 `deployments-status.json`），记录每个合约的最后确认版本、当前依赖可用状态（`usable` / `unavailable`）及具体原因（如 `replacement_unconfirmed`、`reorg_rollback`、`cell_spent`、`export_interrupted`），供 CLI 与自动化读取原因。
+- **无新发布时也对账刷新**：不仅在确认新发布时重建导出，在 `status`、恢复对账或提交检查发现旧 Cell 已花费、确认回退（reorg）或上次导出写入中断时，也必须重新核对并原子刷新 `scripts.json` 与状态元数据，避免陈旧 `scripts.json` 继续暴露已失效的依赖。
 - **禁止提前晋升**：不得为了保持导出文件非空而将未确认的新代码 Cell 提前晋升为当前确认版本。
 
 ### 恢复、并发与 `scripts.json` 导出
@@ -139,7 +142,7 @@ Type ID 升级一旦上链，旧代码 Cell 即已被花费，但新代码 Cell 
 - 广播前持久化原始交易标识和提交意图。进程中断、RPC 断连或插件报错后，`status` 先查询原交易和相关输入，确认已有结果再决定是否重试。重试同一个发布只使用此前批准的交易。需要换输入、费率、控制锁或二进制时重新准备和审阅。
 - 每笔交易独立记录。一个批次部分提交成功时，保留成功项和待核对项，后续按依赖顺序继续。准备和提交阶段都复查升级输入，处理其他进程在链上先完成升级的情况。
 - **双层并发控制**：记录写入使用原子更新，并以**合约级锁**保护单合约发布状态与输入竞争；共享导出文件（如 `scripts.json`）必须另外按**输出路径加锁或使用 revision 校验**串行化“全量重算 + 原子替换”，避免两个不同合约并发发布时较旧快照覆盖较新快照。
-- **修复整网覆盖与兼容性扩展 `dataHash`**：当前 `generateScriptInfoJsonFile` 会直接用 `existingScripts[network] = myScriptsRecord` 覆盖整个网络条目，导致单独部署合约 B 抹掉合约 A。 [当前 scripts.json 写入](../src/deploy/script.ts) 新实现改为从同一网络所有有效且当前可用的已确认记录全量重建并按路径串行写入。同时在 `ScriptInfo` 与导出器中兼容新增可选字段 `dataHash`，保留现有 `codeHash` 与 `hashType` 语义，方便消费端同时支持 `type` 和固定 `data2` 校验。历史版本作为新的恢复发布输入，仍按当前链上状态和授权执行。 [脚本类型定义](../src/scripts/type.ts) · [当前依赖导出实现](../src/scripts/util.ts)
+- **部分迁入项目的统一导出策略与修复整网覆盖**：当前 `generateScriptInfoJsonFile` 会直接用 `existingScripts[network] = myScriptsRecord` 覆盖整个网络条目，导致单独部署合约 B 抹掉合约 A。 [当前 scripts.json 写入](../src/deploy/script.ts) 新实现要求**新旧部署路径共用同一个导出器和输出路径锁**：若同网络仍存在未迁入的旧合约（如仅迁入 A、B 仍为旧记录），重建 `scripts.json[network]` 时只按当前可用的已确认托管记录更新已纳管条目，并**保留经核验的未纳管条目**（禁止任一路径整网清空对方），或由项目显式要求全部迁入后再开启纯托管导出。同时在 `ScriptInfo` 与导出器中兼容新增可选字段 `dataHash`，保留现有 `codeHash` 与 `hashType` 语义，方便消费端同时支持 `type` 和固定 `data2` 校验。历史版本作为新的恢复发布输入，仍按当前链上状态和授权执行。 [脚本类型定义](../src/scripts/type.ts) · [当前依赖导出实现](../src/scripts/util.ts)
 
 ## 6. Mainnet 发布校验
 
@@ -160,9 +163,9 @@ CKB 的交易哈希（`txHash`）不覆盖 `witnesses`，仅比对 `txHash` 无�
 
 | 阶段 | 交付 | 通过条件 |
 | --- | --- | --- |
-| **零、先行 DX 改进** | `accounts --network <network> [--with-balance]`（支持 `devnet`、`testnet`、`mainnet`）；`system-scripts` 纯 JSON 输出并让 `--output` 保留 `--network` / `--export-style`（同步修正过期 README 示例）；产物默认跳过调试文件、相对路径、内置 key 告警与完整 Cell 容量预览 | 可在单条命令内查 Pudge 账户余额并导出 CCC 可直接导入的 Devnet 系统脚本 JSON；`build/release` 下大小 `.debug` 文件均被默认跳过并说明原因 |
-| **一、单版本技术验证（#597 首期验收）** | 固定单个 `ckb-cli` 版本，实现通用操作协议、适配器与宿主直发提交（或明确上限的提交通道），打通 `contract import` 和 `dataHash` 导出 | 以 #597 的 v0.5.1 项目完成：Devnet 部署、迁入旧记录、产物改名后在 Pudge 完成 Type ID 升级（Type ID 保持、outpoint 更新、旧 `deploy --type-id` 不再分叉历史），CCC 直接消费导出产物；确认从结构化文件恢复交易而非推断终端文案 |
-| **二、测试部署管理与独立分发** | 三网共用记录、双层并发锁、确认/reorg 依赖可用性状态机、插件独立发行与多版本安装 | 同一 OffCKB 版本可显式安装两个兼容插件版本，篡改、过期及不兼容制品被拒绝；注入部分成功、确认超时、进程中断、重复提交、接近上限大小交易部署，以及**两个不同合约并发更新同一 `scripts.json`**，恢复后记录与链上一致；Testnet 快捷与分步路径都通过 |
+| **零、先行 DX 改进** | `accounts --network <network> [--with-balance]`（支持 `devnet`、`testnet`、`mainnet`）；`system-scripts` 纯 JSON 输出并让 `--output` 保留 `--network` / `--export-style`（同步修正过期 README 示例）；产物默认识别 ELF 与 `.bc` 并跳过调试文件、相对路径、内置 key 告警与完整 Cell 容量预览 | 可在单条命令内查 Pudge 账户余额并导出 CCC 可直接导入的 Devnet 系统脚本 JSON；`build/release` 下大小 `.debug` 文件均被默认跳过并说明原因；**未修改的内置 v4 JS 模板（`.bc`）仍可正常部署** |
+| **一、单版本技术验证（#597 首期验收）** | 固定单个 `ckb-cli` 版本，实现通用操作协议、适配器与宿主直发提交（或明确上限的提交通道）；**同步交付最小单网托管记录、`contract import` 与改名路由守卫、Type ID 默认保留原控制锁及内置 key 策略、共享输出锁导出器（含状态元数据、可选 `dataHash` 与未纳管条目保留）** | 以 #597 的双合约 v0.5.1 项目完成：Devnet 部署、导入 A（保留 B）并验证改名路径的旧 `deploy --type-id` 守卫（命中拒绝升级、未映射 fail-closed）以及两种命令顺序下 `scripts.json` 不互抹；在 Pudge 完成 Type ID 升级（Type ID 保持、控制锁默认不变、outpoint 更新），CCC 直接消费导出产物；确认从结构化文件恢复交易而非推断终端文案 |
+| **二、测试部署管理与独立分发** | 完整三网共用记录、双层并发锁、确认/reorg 对账刷新与依赖可用性状态机、插件独立发行与多版本安装 | 同一 OffCKB 版本可显式安装两个兼容插件版本，篡改、过期及不兼容制品被拒绝；注入部分成功、确认超时、进程中断、导出写入中断、无新发布的确认回退、重复提交、接近上限大小交易部署，以及**两个不同合约并发更新同一 `scripts.json`**，对账刷新后导出与链上一致；Testnet 快捷与分步路径都通过 |
 | **三、主网发布** | Mainnet 只读管理、发布包、规范化审批摘要、外部签名和显式提交 | 主网等价流程先在 Testnet 验证单签和选定的多签。覆盖端点误配、本地 fork、内置公开 key 拒绝、控制锁变更单独确认、**篡改非签名 witness 字段**、旧 Cell 已被消费、签名不足、部分提交以及确认期/reorg 后无可用 `cellDeps`。经人工评审后执行真实主网验收 |
 
 验收还应覆盖支持的平台、非交互式 CLI、项目路径带空格、费用与容量边界（明确区分完整 Cell 最低容量、实际输出容量和手续费）。发布看板记录成功或待核对的发布数量、从提交到可确认的耗时、可自动恢复的中断比例，以及 Devnet 从构建产物到可用 `cellDeps` 的耗时。首期测量这几项作为基线。
