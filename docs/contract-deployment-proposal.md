@@ -32,7 +32,7 @@ offckb contract status <release-id>
 offckb contract history counter --network mainnet
 ```
 
-`offckb system-scripts --network devnet --export-style ccc` 已有实现，当前缺口是 stdout 带标题文本而非可直接导入的纯 JSON，以及 `--output` 会忽略 `--network` 和 `--export-style`（同时需同步更新 `README.md` 中过期的 `--list` 示例）。 [系统脚本命令](../src/cmd/system-scripts.ts) · [CLI 入口](../src/cli.ts) · [账户列表命令](../src/cmd/accounts.ts)
+`offckb system-scripts --network devnet --export-style ccc` 已有实现，当前缺口是 stdout 带标题文本而非可直接导入的纯 JSON，以及 `--output` 会忽略显式传入的 `--network` 和 `--export-style`（同时需同步更新 `README.md` 中过期的 `--list` 示例）。为兼容现有脚手架及 v4 测试模板（如读取 `systemScripts.devnet.<name>.script`），**裸 `-o`（未显式传入 `--network` 或 `--export-style`）必须保留原有的多网 `NetworkSystemScripts` 结构**，不得将解析器默认值 `devnet` 视为显式选择；仅当用户显式指定 `--network` 或 `--export-style` 时才按指定网络/格式输出单网纯 JSON。 [系统脚本命令](../src/cmd/system-scripts.ts) · [CLI 入口](../src/cli.ts) · [账户列表命令](../src/cmd/accounts.ts)
 
 | 环节 | Devnet | Testnet | Mainnet |
 | --- | --- | --- | --- |
@@ -61,9 +61,10 @@ offckb contract history counter --network mainnet
 
 - `contract import` 支持三种定位线索：代码 Cell outpoint、Type ID 链上定位信息，或旧版 `migrations/*.json`（及可选的 `deployment.toml`）。
 - OffCKB 先校验目标网络、交易、代码数据、Type ID、控制锁和 Cell 存活状态，再绑定稳定的 `contractId` 并写入新记录。
-- 迁入后记录稳定 `contractId` 与相对产物路径、旧 migration 名称/别名及 Type ID 的映射。在存在托管记录的项目中，旧命令 `offckb deploy --type-id` 必须在**进入按 basename 查找 migration 之前**先检查托管映射：
-  - 命中已纳管合约（含更新后的产物路径或旧别名）时，**拒绝写入并提示改用 `offckb contract upgrade <contractId>`**，避免双份历史分叉。
-  - 若目标产物未匹配到任何已纳管映射（例如用户只改了文件名却未更新项目配置），**默认 fail-closed 中止**，要求先更新配置中的产物路径、或显式使用首次部署流程，避免误走全新 Type ID 首发。
+- 迁入后记录稳定 `contractId` 与相对产物路径、旧 migration 名称/别名、`exportKey` 及 Type ID 的映射。在存在托管记录的项目中，旧命令 `offckb deploy --type-id` 必须在**进入按 basename 查找 migration 之前**按以下顺序路由：
+  1. 命中已纳管合约（含更新后的产物路径或旧别名）时，**拒绝写入并提示改用 `offckb contract upgrade <contractId>`**，避免双份历史分叉。
+  2. 未命中托管映射、但匹配到**无歧义且通过核验的未纳管旧 migration 记录**（例如部分迁入项目中故意保留为旧版的合约 B）时，**允许走旧升级路径**，并通过共享导出器与输出锁更新导出。
+  3. 既未命中托管映射、也没有匹配的已核验旧记录（例如改名后未更新配置，或目标存在歧义）时，**默认 fail-closed 中止**，要求先更新配置中的产物路径、或显式使用首次部署流程，避免误走全新 Type ID 首发。
 - 用户可通过 `list`、`status` 和 `history` 区分链上当前版本、本地最新计划、未确认发布以及当前是否具备可用 `cellDeps`。
 
 ## 3. 演进现有插件接口
@@ -134,7 +135,7 @@ Type ID 升级一旦上链，旧代码 Cell 即已被花费，但新代码 Cell 
 
 - **保留历史记录**：最后一条已确认发布记录不会因为旧 Cell 被花费或新交易未确认而被删除。
 - **双产物清晰分工**：`scripts.json` 定位为**仅包含当前可用（`usable`）条目的兼容导出**；同时在同目录维护带版本的状态元数据文件（如 `deployments-status.json`），记录每个合约的最后确认版本、当前依赖可用状态（`usable` / `unavailable`）及具体原因（如 `replacement_unconfirmed`、`reorg_rollback`、`cell_spent`、`export_interrupted`），供 CLI 与自动化读取原因。
-- **无新发布时也对账刷新**：不仅在确认新发布时重建导出，在 `status`、恢复对账或提交检查发现旧 Cell 已花费、确认回退（reorg）或上次导出写入中断时，也必须重新核对并原子刷新 `scripts.json` 与状态元数据，避免陈旧 `scripts.json` 继续暴露已失效的依赖。
+- **无新发布时也对账刷新，并防止双文件读裂**：不仅在确认新发布时重建导出，在 `status`、恢复对账或提交检查发现旧 Cell 已花费、确认回退（reorg）或上次导出写入中断时，也必须重新核对并原子刷新 `scripts.json` 与状态元数据，避免陈旧 `scripts.json` 继续暴露已失效的依赖。两次原子替换之间若进程中断，单一写锁仍可能让读端看到新旧不一的两个文件；因此状态元数据须携带单调递增的 **`generation` 以及对应 `scripts.json` 的内容摘要（SHA-256）**（或通过单一 generation 指针切换两文件），读端若检测到代次/摘要不一致（`split_export`）须判定当前导出不可信并触发对账修复。
 - **禁止提前晋升**：不得为了保持导出文件非空而将未确认的新代码 Cell 提前晋升为当前确认版本。
 
 ### 恢复、并发与 `scripts.json` 导出
@@ -142,7 +143,8 @@ Type ID 升级一旦上链，旧代码 Cell 即已被花费，但新代码 Cell 
 - 广播前持久化原始交易标识和提交意图。进程中断、RPC 断连或插件报错后，`status` 先查询原交易和相关输入，确认已有结果再决定是否重试。重试同一个发布只使用此前批准的交易。需要换输入、费率、控制锁或二进制时重新准备和审阅。
 - 每笔交易独立记录。一个批次部分提交成功时，保留成功项和待核对项，后续按依赖顺序继续。准备和提交阶段都复查升级输入，处理其他进程在链上先完成升级的情况。
 - **双层并发控制**：记录写入使用原子更新，并以**合约级锁**保护单合约发布状态与输入竞争；共享导出文件（如 `scripts.json`）必须另外按**输出路径加锁或使用 revision 校验**串行化“全量重算 + 原子替换”，避免两个不同合约并发发布时较旧快照覆盖较新快照。
-- **部分迁入项目的统一导出策略与修复整网覆盖**：当前 `generateScriptInfoJsonFile` 会直接用 `existingScripts[network] = myScriptsRecord` 覆盖整个网络条目，导致单独部署合约 B 抹掉合约 A。 [当前 scripts.json 写入](../src/deploy/script.ts) 新实现要求**新旧部署路径共用同一个导出器和输出路径锁**：若同网络仍存在未迁入的旧合约（如仅迁入 A、B 仍为旧记录），重建 `scripts.json[network]` 时只按当前可用的已确认托管记录更新已纳管条目，并**保留经核验的未纳管条目**（禁止任一路径整网清空对方），或由项目显式要求全部迁入后再开启纯托管导出。同时在 `ScriptInfo` 与导出器中兼容新增可选字段 `dataHash`，保留现有 `codeHash` 与 `hashType` 语义，方便消费端同时支持 `type` 和固定 `data2` 校验。历史版本作为新的恢复发布输入，仍按当前链上状态和授权执行。 [脚本类型定义](../src/scripts/type.ts) · [当前依赖导出实现](../src/scripts/util.ts)
+- **兼容导出键（`exportKey`）与旧别名清理**：旧版写入器使用产物 basename（包含 `.bc` 等扩展名）作为导出键，内置 v4 工具链直接消费该键。`contract import` 须在托管记录中保存兼容字段 `exportKey`，**默认取已核验的旧记录键名**（即便 `contractId` 不同也不改变导出键）。当用户显式更改 `exportKey` 时，导出器必须记录已废弃的旧别名并在重建时移除，避免把旧键误判为“未纳管条目”而长期残留过期副本。
+- **部分迁入项目的统一导出策略与修复整网覆盖**：当前 `generateScriptInfoJsonFile` 会直接用 `existingScripts[network] = myScriptsRecord` 覆盖整个网络条目，导致单独部署合约 B 抹掉合约 A。 [当前 scripts.json 写入](../src/deploy/script.ts) 新实现要求**新旧部署路径共用同一个导出器和输出路径锁**：若同网络仍存在未迁入的旧合约（如仅迁入 A、B 仍为旧记录），重建 `scripts.json[network]` 时只按当前可用的已确认托管记录更新已纳管条目（按 `exportKey`），并**保留经核验的未纳管条目**（禁止任一路径整网清空对方），或由项目显式要求全部迁入后再开启纯托管导出。同时在 `ScriptInfo` 与导出器中兼容新增可选字段 `dataHash`，保留现有 `codeHash` 与 `hashType` 语义，方便消费端同时支持 `type` 和固定 `data2` 校验。历史版本作为新的恢复发布输入，仍按当前链上状态和授权执行。 [脚本类型定义](../src/scripts/type.ts) · [当前依赖导出实现](../src/scripts/util.ts)
 
 ## 6. Mainnet 发布校验
 
@@ -163,9 +165,9 @@ CKB 的交易哈希（`txHash`）不覆盖 `witnesses`，仅比对 `txHash` 无�
 
 | 阶段 | 交付 | 通过条件 |
 | --- | --- | --- |
-| **零、先行 DX 改进** | `accounts --network <network> [--with-balance]`（支持 `devnet`、`testnet`、`mainnet`）；`system-scripts` 纯 JSON 输出并让 `--output` 保留 `--network` / `--export-style`（同步修正过期 README 示例）；产物默认识别 ELF 与 `.bc` 并跳过调试文件、相对路径、内置 key 告警与完整 Cell 容量预览 | 可在单条命令内查 Pudge 账户余额并导出 CCC 可直接导入的 Devnet 系统脚本 JSON；`build/release` 下大小 `.debug` 文件均被默认跳过并说明原因；**未修改的内置 v4 JS 模板（`.bc`）仍可正常部署** |
-| **一、单版本技术验证（#597 首期验收）** | 固定单个 `ckb-cli` 版本，实现通用操作协议、适配器与宿主直发提交（或明确上限的提交通道）；**同步交付最小单网托管记录、`contract import` 与改名路由守卫、Type ID 默认保留原控制锁及内置 key 策略、共享输出锁导出器（含状态元数据、可选 `dataHash` 与未纳管条目保留）** | 以 #597 的双合约 v0.5.1 项目完成：Devnet 部署、导入 A（保留 B）并验证改名路径的旧 `deploy --type-id` 守卫（命中拒绝升级、未映射 fail-closed）以及两种命令顺序下 `scripts.json` 不互抹；在 Pudge 完成 Type ID 升级（Type ID 保持、控制锁默认不变、outpoint 更新），CCC 直接消费导出产物；确认从结构化文件恢复交易而非推断终端文案 |
-| **二、测试部署管理与独立分发** | 完整三网共用记录、双层并发锁、确认/reorg 对账刷新与依赖可用性状态机、插件独立发行与多版本安装 | 同一 OffCKB 版本可显式安装两个兼容插件版本，篡改、过期及不兼容制品被拒绝；注入部分成功、确认超时、进程中断、导出写入中断、无新发布的确认回退、重复提交、接近上限大小交易部署，以及**两个不同合约并发更新同一 `scripts.json`**，对账刷新后导出与链上一致；Testnet 快捷与分步路径都通过 |
+| **零、先行 DX 改进** | `accounts --network <network> [--with-balance]`（支持 `devnet`、`testnet`、`mainnet`）；`system-scripts` 纯 JSON 输出并让 `--output` 保留显式 `--network` / `--export-style`（**裸 `-o` 保持多网 `NetworkSystemScripts` 结构**，同步修正过期 README 示例）；产物默认识别 ELF 与 `.bc` 并跳过调试文件、相对路径、内置 key 告警与完整 Cell 容量预览 | 可在单条命令内查 Pudge 账户余额，**验证裸 `-o` 仍输出多网结构且显式 `--network devnet --export-style ccc -o` 输出纯 JSON 供 CCC 直接导入**；`build/release` 下大小 `.debug` 文件均被默认跳过并说明原因；未修改的内置 v4 JS 模板（`.bc`）仍可正常部署 |
+| **一、单版本技术验证（#597 首期验收）** | 固定单个 `ckb-cli` 版本，实现通用操作协议、适配器与宿主直发提交（或明确上限的提交通道）；同步交付最小单网托管记录、`contract import`（保留兼容 `exportKey`）与改名路由守卫、Type ID 默认保留原控制锁及内置 key 策略、共享输出锁导出器（含状态元数据、可选 `dataHash`、未纳管条目保留，以及**最小的旧 Cell 已花费/新交易未确认失效对账**） | 以 #597 的双合约 v0.5.1 项目完成：Devnet 部署、导入 A（保留 B、默认 `exportKey` 不变），验证改名路径的旧 `deploy --type-id` 守卫（命中 A 拒绝、B 合法旧记录放行升级、未映射路径 fail-closed）以及两种命令顺序下 `scripts.json` 不互抹；验证 Type ID 升级期间旧 Cell 已花费且新交易未确认时导出不再暴露旧依赖；在 Pudge 完成 Type ID 升级（Type ID 保持、控制锁默认不变、outpoint 更新），CCC 直接消费导出产物；确认从结构化文件恢复交易而非推断终端文案 |
+| **二、测试部署管理与独立分发** | 完整三网共用记录、双层并发锁、完整确认/reorg 对账刷新与导出代次校验、插件独立发行与多版本安装 | 同一 OffCKB 版本可显式安装两个兼容插件版本，篡改、过期及不兼容制品被拒绝；注入部分成功、确认超时、进程中断、**两次原子替换之间的导出中断（读端检测 `split_export`）**、无新发布的确认回退、旧 `exportKey` 别名清理、重复提交、接近上限大小交易部署，以及两个不同合约并发更新同一 `scripts.json`，对账刷新后导出与链上一致；Testnet 快捷与分步路径都通过 |
 | **三、主网发布** | Mainnet 只读管理、发布包、规范化审批摘要、外部签名和显式提交 | 主网等价流程先在 Testnet 验证单签和选定的多签。覆盖端点误配、本地 fork、内置公开 key 拒绝、控制锁变更单独确认、**篡改非签名 witness 字段**、旧 Cell 已被消费、签名不足、部分提交以及确认期/reorg 后无可用 `cellDeps`。经人工评审后执行真实主网验收 |
 
 验收还应覆盖支持的平台、非交互式 CLI、项目路径带空格、费用与容量边界（明确区分完整 Cell 最低容量、实际输出容量和手续费）。发布看板记录成功或待核对的发布数量、从提交到可确认的耗时、可自动恢复的中断比例，以及 Devnet 从构建产物到可用 `cellDeps` 的耗时。首期测量这几项作为基线。
