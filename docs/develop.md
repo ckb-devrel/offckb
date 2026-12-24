@@ -38,7 +38,7 @@ This is the **single source of truth** for all development workflows in OffCKB.
 
 ### Prerequisites
 
-- Node.js >= 20.0.0
+- Node.js >= 22.0.0
 - pnpm (install via `npm install -g pnpm`)
 
 ### Clone & Install
