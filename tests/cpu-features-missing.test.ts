@@ -28,7 +28,9 @@ beforeAll(() => {
   // Keep this suite's compile/bundle outputs in a private directory inside
   // node_modules/.cache so NCC resolves root dependencies normally and parallel
   // suites (like cli-startup.test.ts) never race on a shared build/ or dist/.
-  buildDir = fs.mkdtempSync(path.join(root, 'node_modules', '.cache', 'offckb-cpu-features-test-'));
+  const cacheDir = path.join(root, 'node_modules', '.cache');
+  fs.mkdirSync(cacheDir, { recursive: true });
+  buildDir = fs.mkdtempSync(path.join(cacheDir, 'offckb-cpu-features-test-'));
   fs.cpSync(path.join(root, 'package.json'), path.join(buildDir, 'package.json'));
   fs.cpSync(path.join(root, 'account'), path.join(buildDir, 'account'), { recursive: true });
   fs.cpSync(path.join(root, 'tools'), path.join(buildDir, 'tools'), { recursive: true });
