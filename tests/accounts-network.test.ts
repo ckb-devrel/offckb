@@ -35,7 +35,7 @@ interface RpcRequest {
   method: string;
   params: [{ script: { args: string } }];
 }
-type RpcReply = { id?: number; result: unknown } | { error: { code: number; message: string } };
+type RpcReply = { id?: number; result: unknown } | { error: unknown };
 
 const accountIndex = (request: RpcRequest) =>
   accountConfig.findIndex((account) => account.lockScript.args === request.params[0].script.args);
@@ -281,7 +281,7 @@ describe('accounts --network and --with-balance', () => {
     url.port = closed.port;
     mockRpcUrls.testnet = url.href;
     await run('--network', 'testnet', '--with-balance');
-    expect(stderr).toContain('Failed to query account balances on TESTNET: connection failed (ECONNREFUSED)');
+    expect(stderr).toContain('Failed to query account balances on TESTNET: connection refused');
     expect(stdout + stderr).not.toContain(secret);
     expect(stdout + stderr).not.toContain(url.port);
     expect(stdout).not.toContain('spendable_ckb');
@@ -292,6 +292,24 @@ describe('accounts --network and --with-balance', () => {
     await run('--network', 'testnet', '--with-balance');
     expect(stderr).toContain('Failed to query account balances on TESTNET: request failed');
     expect(stdout + stderr).not.toContain(secret);
+  });
+
+  it.each([
+    ['a cause with a code', { code: 'secret', message: 'secret', cause: { code: 'secret' } }],
+    ['a cause with a known code', { name: 'secret', cause: { code: 'ECONNREFUSED', message: 'secret' } }],
+    ['the name of a local error', { name: 'TimeoutError', message: 'secret' }],
+    ['a string', 'secret'],
+  ])('does not repeat or trust the fields of an RPC error with %s', async (_name, error) => {
+    reply = (request) => (accountIndex(request) === 7 ? { error } : capacity(1));
+    const result = await runJson('--network', 'testnet', '--with-balance');
+    expect(result.accounts[7].balanceError).toBe('RPC error');
+    expect(stdout + stderr).not.toContain('secret');
+
+    reply = () => ({ error });
+    await run('--network', 'testnet', '--with-balance');
+    expect(process.exitCode).toBe(1);
+    expect(stderr).toMatch(/Failed to query account balances on TESTNET: RPC error$/m);
+    expect(stdout + stderr).not.toContain('secret');
   });
 
   it('rejects an unknown network', async () => {

@@ -25,26 +25,55 @@ export function shouldShowPrivateKeys(options: AccountsOptions, usesMainnetAddre
   return !usesMainnetAddresses;
 }
 
-// Its message is safe to show, unlike the messages of other errors (see describeBalanceError).
+// Balance errors end up in logs and exported results. Other error messages can contain the RPC
+// URL, which may hold an API key, or text sent by the server. This one only holds our own text.
 class BalanceQueryError extends Error {}
+
+const CONNECTION_ERRORS: Record<string, string> = {
+  ECONNREFUSED: 'connection refused',
+  ECONNRESET: 'connection closed',
+  UND_ERR_SOCKET: 'connection closed',
+  ENOTFOUND: 'host not found',
+  EAI_AGAIN: 'host not found',
+  ETIMEDOUT: 'request timed out',
+  UND_ERR_CONNECT_TIMEOUT: 'request timed out',
+};
+
+function toBalanceQueryError(error: unknown): BalanceQueryError {
+  const { name, cause } = error as Error & { cause?: NodeJS.ErrnoException };
+  if (name === 'TimeoutError') return new BalanceQueryError('request timed out');
+  return new BalanceQueryError(
+    CONNECTION_ERRORS[cause?.code ?? ''] ?? 'request failed; check the RPC URL in the settings',
+  );
+}
 
 function createClient(rpcUrl: string, usesMainnetAddresses: boolean): ccc.Client {
   // ccc's own HTTP transport leaves its abort timer running when a request fails, which keeps
   // the CLI open until the timeout. The raw response goes back to ccc, which checks its id.
   const transport = {
     request: async (payload: unknown) => {
-      const response = await fetch(rpcUrl, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(BALANCE_QUERY_TIMEOUT_MS),
-      });
-      const body = await response.text();
+      let response: Response;
+      let body: string;
+      try {
+        response = await fetch(rpcUrl, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(BALANCE_QUERY_TIMEOUT_MS),
+        });
+        body = await response.text();
+      } catch (error) {
+        throw toBalanceQueryError(error);
+      }
       if (!response.ok) throw new BalanceQueryError(`HTTP status ${response.status}`);
       const message = JSON.parse(body);
+      if (message?.error != null) {
+        const { code } = message.error;
+        throw new BalanceQueryError(Number.isInteger(code) ? `RPC error ${code}` : 'RPC error');
+      }
       // ccc would read an empty quantity as 0. Balance queries only call get_cells_capacity.
       const capacity = message?.result?.capacity;
-      if (message?.error == null && !(typeof capacity === 'string' && /^0x[0-9a-f]+$/i.test(capacity))) {
+      if (typeof capacity !== 'string' || !/^0x[0-9a-f]+$/i.test(capacity)) {
         throw new BalanceQueryError('no valid capacity in the RPC response; the indexer may not be ready');
       }
       return message;
@@ -54,25 +83,13 @@ function createClient(rpcUrl: string, usesMainnetAddresses: boolean): ccc.Client
   return usesMainnetAddresses ? new ccc.ClientPublicMainnet(config) : new ccc.ClientPublicTestnet(config);
 }
 
-// Error messages can contain the RPC URL, which may hold credentials or an API key, or raw
-// response data. Balance errors end up in logs and exported results, so only name the cause.
-function describeBalanceError(error: unknown): string {
-  if (error instanceof BalanceQueryError) return error.message;
-  const { name, code, cause } = Object(error) as { name?: unknown; code?: unknown; cause?: { code?: unknown } };
-  if (name === 'TimeoutError') return 'request timed out';
-  if (typeof cause?.code === 'string') return `connection failed (${cause.code})`;
-  if (name === 'TypeError') return 'request failed; check the RPC URL in the settings';
-  if (typeof code === 'number') return `RPC error ${code}`;
-  return 'invalid RPC response';
-}
-
 type AccountBalance = { spendableCkb: string } | { balanceError: string };
 
 async function queryBalance(client: ccc.Client, script: ccc.Script): Promise<AccountBalance> {
   try {
     return { spendableCkb: ccc.fixedPointToString(await client.getBalanceSingle(script)) };
   } catch (error) {
-    return { balanceError: describeBalanceError(error) };
+    return { balanceError: error instanceof BalanceQueryError ? error.message : 'invalid RPC response' };
   }
 }
 
