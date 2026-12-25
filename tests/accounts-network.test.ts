@@ -35,7 +35,7 @@ interface RpcRequest {
   method: string;
   params: [{ script: { args: string } }];
 }
-type RpcReply = { result: unknown } | { error: { code: number; message: string } };
+type RpcReply = { id?: number; result: unknown } | { error: { code: number; message: string } };
 
 const accountIndex = (request: RpcRequest) =>
   accountConfig.findIndex((account) => account.lockScript.args === request.params[0].script.args);
@@ -216,8 +216,13 @@ describe('accounts --network and --with-balance', () => {
   });
 
   it.each([
-    ['an RPC error', rpcError, 'rate limited'],
-    ['an empty indexer reply', { result: null }, 'returned no data'],
+    ['an RPC error', rpcError, 'RPC error -32000'],
+    ['an empty indexer reply', { result: null }, 'no valid capacity'],
+    ['a missing capacity', { result: {} }, 'no valid capacity'],
+    ['an empty capacity', { result: { capacity: '' } }, 'no valid capacity'],
+    ['a capacity without digits', { result: { capacity: '0x' } }, 'no valid capacity'],
+    ['a capacity that is not hex', { result: { capacity: 100 } }, 'no valid capacity'],
+    ['a reply to another request', { id: 999, ...capacity(5) }, 'invalid RPC response'],
   ])('reports %s for one account as unavailable, not as 0', async (_name, failure, reason) => {
     reply = (request) => (accountIndex(request) === 7 ? failure : capacity(1));
 
@@ -234,8 +239,12 @@ describe('accounts --network and --with-balance', () => {
     expect(process.exitCode).toBeUndefined();
   });
 
-  it('fails without a result when no balance can be read', async () => {
-    reply = () => rpcError;
+  it.each([
+    ['RPC errors', rpcError, 'RPC error -32000'],
+    ['malformed capacities', { result: { capacity: '' } }, 'no valid capacity'],
+    ['mismatched ids', { id: 999, ...capacity(5) }, 'invalid RPC response'],
+  ])('fails without a result when all queries return %s', async (_name, failure, reason) => {
+    reply = () => failure;
     await run('--network', 'testnet', '--with-balance', '--json');
 
     expect(process.exitCode).toBe(1);
@@ -243,17 +252,46 @@ describe('accounts --network and --with-balance', () => {
     expect(JSON.parse(stderr.trim().split('\n').at(-1)!)).toEqual({
       ok: false,
       code: 'COMMAND_FAILED',
-      message: expect.stringMatching(/Failed to query account balances on TESTNET: .*rate limited/),
+      message: expect.stringContaining(`Failed to query account balances on TESTNET: ${reason}`),
     });
   });
 
-  it('fails when the RPC is unreachable', async () => {
-    mockRpcUrls.devnet = 'http://127.0.0.1:1';
-    await run('--with-balance');
+  it('names the cause but never the endpoint or the raw reply', async () => {
+    const secret = 'secret-api-key';
+    const url = new URL(mockRpcUrls.testnet);
+    url.pathname = `/${secret}`;
+    url.search = `?token=${secret}`;
+    mockRpcUrls.testnet = url.href;
+    const failure = { error: { code: -32000, message: `denied for ${url.href}` } };
 
+    reply = (request) => (accountIndex(request) === 7 ? failure : capacity(1));
+    const result = await runJson('--network', 'testnet', '--with-balance');
+    expect(result.accounts[7].balanceError).toBe('RPC error -32000');
+    expect(stdout + stderr).not.toContain(secret);
+
+    reply = () => failure;
+    await run('--network', 'testnet', '--with-balance');
     expect(process.exitCode).toBe(1);
-    expect(stderr).toContain('Failed to query account balances on DEVNET: connect ECONNREFUSED');
+    expect(stderr).toContain('Failed to query account balances on TESTNET: RPC error -32000');
+    expect(stdout + stderr).not.toContain(secret);
+
+    // Nothing listens on this port any more. The connection error itself names the host and port.
+    const closed = new URL(await startRpc('closed'));
+    await new Promise((resolve) => servers.pop()!.close(resolve));
+    url.port = closed.port;
+    mockRpcUrls.testnet = url.href;
+    await run('--network', 'testnet', '--with-balance');
+    expect(stderr).toContain('Failed to query account balances on TESTNET: connection failed (ECONNREFUSED)');
+    expect(stdout + stderr).not.toContain(secret);
+    expect(stdout + stderr).not.toContain(url.port);
     expect(stdout).not.toContain('spendable_ckb');
+
+    // fetch refuses a URL with credentials, and its error repeats the URL.
+    url.password = secret;
+    mockRpcUrls.testnet = url.href;
+    await run('--network', 'testnet', '--with-balance');
+    expect(stderr).toContain('Failed to query account balances on TESTNET: request failed');
+    expect(stdout + stderr).not.toContain(secret);
   });
 
   it('rejects an unknown network', async () => {
@@ -290,7 +328,7 @@ describe('accounts --network and --with-balance', () => {
       reply = (request) => (accountIndex(request) === 7 ? rpcError : capacity(1));
       await run();
       expect(process.exitCode).toBe(1);
-      expect(stderr).toContain('rate limited');
+      expect(stderr).toContain('RPC error -32000');
     });
 
     it('refuses --with-balance while the indexer is behind', async () => {

@@ -4,7 +4,6 @@ import { readSettings } from '../cfg/setting';
 import { readForkState } from '../devnet/fork';
 import { warnIfForkIndexerIsBehind } from '../devnet/readiness';
 import { Network } from '../type/base';
-import { callJsonRpc } from '../util/json-rpc';
 import { logger } from '../util/logger';
 
 const BALANCE_QUERY_CONCURRENCY = 10;
@@ -26,18 +25,45 @@ export function shouldShowPrivateKeys(options: AccountsOptions, usesMainnetAddre
   return !usesMainnetAddresses;
 }
 
+// Its message is safe to show, unlike the messages of other errors (see describeBalanceError).
+class BalanceQueryError extends Error {}
+
 function createClient(rpcUrl: string, usesMainnetAddresses: boolean): ccc.Client {
-  // ccc's HTTP transport leaves its abort timer running when a request fails, which would keep
-  // the CLI open until the timeout. Send ccc's requests through our own JSON-RPC caller instead.
+  // ccc's own HTTP transport leaves its abort timer running when a request fails, which keeps
+  // the CLI open until the timeout. The raw response goes back to ccc, which checks its id.
   const transport = {
-    request: async ({ id, method, params }: { id: number; method: string; params: unknown }) => {
-      const result = await callJsonRpc(rpcUrl, method, params as unknown[], BALANCE_QUERY_TIMEOUT_MS);
-      if (result == null) throw new Error(`JSON-RPC ${method} returned no data; the indexer may not be ready`);
-      return { id, result };
+    request: async (payload: unknown) => {
+      const response = await fetch(rpcUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(BALANCE_QUERY_TIMEOUT_MS),
+      });
+      const body = await response.text();
+      if (!response.ok) throw new BalanceQueryError(`HTTP status ${response.status}`);
+      const message = JSON.parse(body);
+      // ccc would read an empty quantity as 0. Balance queries only call get_cells_capacity.
+      const capacity = message?.result?.capacity;
+      if (message?.error == null && !(typeof capacity === 'string' && /^0x[0-9a-f]+$/i.test(capacity))) {
+        throw new BalanceQueryError('no valid capacity in the RPC response; the indexer may not be ready');
+      }
+      return message;
     },
   };
   const config = { url: rpcUrl, fallbacks: [], transport };
   return usesMainnetAddresses ? new ccc.ClientPublicMainnet(config) : new ccc.ClientPublicTestnet(config);
+}
+
+// Error messages can contain the RPC URL, which may hold credentials or an API key, or raw
+// response data. Balance errors end up in logs and exported results, so only name the cause.
+function describeBalanceError(error: unknown): string {
+  if (error instanceof BalanceQueryError) return error.message;
+  const { name, code, cause } = Object(error) as { name?: unknown; code?: unknown; cause?: { code?: unknown } };
+  if (name === 'TimeoutError') return 'request timed out';
+  if (typeof cause?.code === 'string') return `connection failed (${cause.code})`;
+  if (name === 'TypeError') return 'request failed; check the RPC URL in the settings';
+  if (typeof code === 'number') return `RPC error ${code}`;
+  return 'invalid RPC response';
 }
 
 type AccountBalance = { spendableCkb: string } | { balanceError: string };
@@ -46,9 +72,7 @@ async function queryBalance(client: ccc.Client, script: ccc.Script): Promise<Acc
   try {
     return { spendableCkb: ccc.fixedPointToString(await client.getBalanceSingle(script)) };
   } catch (error) {
-    // A refused connection to a host with several addresses has a code but an empty message.
-    const { message, code } = error as NodeJS.ErrnoException;
-    return { balanceError: message || code || String(error) };
+    return { balanceError: describeBalanceError(error) };
   }
 }
 
