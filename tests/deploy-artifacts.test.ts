@@ -115,6 +115,7 @@ describe('selectDeployArtifacts', () => {
   });
 
   it('handles broken symlinks gracefully with a skip reason instead of aborting the batch', () => {
+    if (process.platform === 'win32') return; // symlink creation may require privileges on Windows
     writeElf(path.join(tmpDir, 'good-contract'));
     fs.symlinkSync(path.join(tmpDir, 'does-not-exist'), path.join(tmpDir, 'broken-link'));
 
