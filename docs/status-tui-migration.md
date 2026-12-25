@@ -4,7 +4,7 @@
 
 The migration is **not complete**. Keep `src/cmd/status.ts`, `src/tools/ckb-tui.ts`
 and their tests until a pinned, distributable ckb-cli containing TUI passes the
-real terminal checks below. Installing today's `tool:ckb-cli` does not enable TUI.
+real terminal checks below. Installing today's `ckb-cli` catalog pin does not enable TUI.
 No runtime download/build, second status binary, npm wrapper, permission expansion
 or network-context change is introduced by this follow-up.
 
@@ -149,7 +149,7 @@ Package a regular executable plus notices per target; inspect archive members an
 hash **finished archive bytes** with SHA-256. Publish immutable HTTPS assets, then
 download and rehash each before filling a descriptor. Preserve the same ckb-cli
 identity/command and persistent storage. A local linked build can be used for TTY
-investigation, but cannot satisfy a publicly installable `tool:ckb-cli` migration.
+investigation, but cannot satisfy a publicly installable `ckb-cli` catalog migration.
 
 ## Implementation and acceptance after an artifact exists
 
@@ -157,25 +157,39 @@ investigation, but cannot satisfy a publicly installable `tool:ckb-cli` migratio
    `offckb ckb-cli --local-only tui` uses the supplied read-only devnet gateway and
    persistent `CKB_CLI_HOME`. Inspect and test endpoint overrides: the CLI's global
    `--url` and TUI `--rpc-url` must not let the status alias silently select a
-   different chain. Do not grant arbitrary sandbox networking.
+   different chain. Binary tools have no OS network sandbox; keep RPC filtering in
+   the host read-RPC broker and do not broaden its allowlist or add extra network
+   permissions for this migration.
 2. Delegate installed `offckb status` through the existing plugin lifecycle,
    preserving its TTY check and child exit behavior. For absent installations,
-   print `offckb plugin install tool:ckb-cli --allow devnet-read`; on Windows append
-   `--trust`. Do not print that as a way to obtain TUI while v2.0.0 is pinned.
-   Test absent/stale/invalid registrations, exact argv, non-TTY and nonzero exits.
+   print `offckb plugin install ckb-cli --allow devnet-read` on all platforms,
+   including Windows. Do not append `--trust`: binary tools always run natively
+   with the current user's permissions (mode `trusted`), and the binary install
+   path ignores that flag (it only opts JavaScript plugins out of the OS
+   sandbox). Do not print that command as a way to obtain TUI while v2.0.0 is
+   pinned. Test absent/stale/invalid registrations, exact argv, non-TTY and
+   nonzero exits.
 3. Initial migration is devnet-only. Explicitly reject status `--network testnet`
    and `--network mainnet` before plugin execution with an actionable explanation;
    do not map them to devnet. Until migration, the legacy status continues to use
    the requested network's existing proxy and readiness check.
-4. Omit TCP endpoints in sandbox mode. Explain that pushed latest/rejected
-   transactions and live logs are unavailable; HTTP dashboards remain available.
-   No trusted TCP binding is proposed: context currently supplies no endpoint.
-5. Run the actual selected TUI in a PTY on macOS sandbox-exec and Linux bubblewrap,
-   with trusted mode as control. Assert stdin/stdout TTY, raw-mode entry, navigation,
-   refresh and cell search, `q` exit, Ctrl-C, external SIGTERM, restored terminal
-   flags, propagated exit codes and absence of surviving child processes. Repeat
-   with RPC startup failure and slow/large responses. Windows supports explicit
-   trusted execution only and needs native console validation.
+4. Omit TCP endpoints in the migrated status invocation. Explain that pushed
+   latest/rejected transactions and live logs are unavailable; HTTP dashboards
+   remain available. No TCP binding is proposed: context currently supplies no
+   TCP endpoint for this tool (`ckb-cli` has no `serve` grant); binary tools run
+   natively rather than in an OS sandbox.
+5. Run the actual selected TUI in a PTY under its real execution model: binary
+   tools always run natively with the current user's OS permissions (mode
+   `trusted`, context `sandbox.backend: "none"`), with no macOS sandbox-exec or
+   Linux bubblewrap isolation and no separate sandbox run or trusted control on
+   any platform. Assert stdin/stdout TTY, raw-mode entry, navigation, refresh and
+   cell search, `q` exit, Ctrl-C, external SIGTERM, restored terminal flags,
+   propagated exit codes and absence of surviving child processes. Repeat with
+   RPC startup failure and slow/large responses. Run these checks natively on
+   macOS and Linux and on Windows (native console validation there; on Windows
+   shutdown uses `taskkill /T /F` on the child tree rather than POSIX signals,
+   so signal expectations and surviving-process checks must match
+   `docs/plugins.md`).
 6. Run broker/plugin/explorer regressions, typecheck, lint, build and production
    smoke. Then remove the replaced ckb-tui installer/config/tests, update status
    documentation and add the migration changeset. Preserve JS/npm/GitHub plugin,
