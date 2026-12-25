@@ -175,9 +175,9 @@ investigation, but cannot satisfy a publicly installable `ckb-cli` catalog migra
    the requested network's existing proxy and readiness check.
 4. Omit TCP endpoints in the migrated status invocation. Explain that pushed
    latest/rejected transactions and live logs are unavailable; HTTP dashboards
-   remain available. No TCP binding is proposed: context currently supplies no
-   TCP endpoint for this tool (`ckb-cli` has no `serve` grant); binary tools run
-   natively rather than in an OS sandbox.
+   remain available. No TCP binding is proposed: the current plugin context and
+   `ckb-cli` descriptor bindings do not expose the node's TCP subscription
+   endpoint; binary tools run natively rather than in an OS sandbox.
 5. Run the actual selected TUI in a PTY under its real execution model: binary
    tools always run natively with the current user's OS permissions (mode
    `trusted`, context `sandbox.backend: "none"`), with no macOS sandbox-exec or
