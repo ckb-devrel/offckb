@@ -505,12 +505,14 @@ async function pollFaucetClaim(
   let consecutive404 = 0;
 
   const buildTimeoutError = () => {
-    const where = webClaimUrl ?? PUDGE_EXPLORER_BASE_URL;
+    const where = webClaimUrl
+      ? `Check ${webClaimUrl} and ${PUDGE_EXPLORER_BASE_URL} manually.`
+      : `Check ${PUDGE_EXPLORER_BASE_URL} manually (local mock mode: simulated claims do not settle on-chain).`;
     const txInfo = lastTxHash ? `, tx_hash=${lastTxHash}` : '';
     return new Error(
       `faucet claim confirmation timed out after ${timeoutSeconds}s ` +
         `(claimId=${claimId}, requestId=${requestId}, status=${lastStatus ?? 'unknown'}, batch_status=${lastBatchStatus ?? 'null'}${txInfo}). ` +
-        `The queued claim may still pay out — do NOT submit a duplicate claim. Check ${where} and ${PUDGE_EXPLORER_BASE_URL} manually.`,
+        `The queued claim may still pay out — do NOT submit a duplicate claim. ${where}`,
     );
   };
 
