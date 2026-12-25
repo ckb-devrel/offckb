@@ -9,20 +9,25 @@ import { fileURLToPath } from 'node:url';
 
 const project = fileURLToPath(new URL('../', import.meta.url));
 const cli = path.join(project, 'build/index.js');
-const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'offckb binary smoke ')));
+const HARNESS_FAILURE_EXIT = 90;
 const archiveIndex = process.argv.indexOf('--ckb-cli-archive');
-const archive = archiveIndex === -1 ? undefined : path.resolve(process.argv[archiveIndex + 1]);
-const realCkbCli = archive !== undefined || process.argv.includes('--ckb-cli');
+const archiveArg = archiveIndex === -1 ? undefined : process.argv[archiveIndex + 1];
+const archive = archiveArg ? path.resolve(archiveArg) : undefined;
+const realCkbCli = archiveIndex !== -1 || process.argv.includes('--ckb-cli');
+if (archiveIndex !== -1 && !archive) {
+  throw new Error('--ckb-cli-archive requires a path to a local archive file');
+}
 const ckbCliAsset = archive
   ? JSON.parse(fs.readFileSync(path.join(project, 'tools/ckb-cli.json'), 'utf8')).platforms[
       `${process.platform}-${process.arch}`
     ]
   : undefined;
-if (archive && (!ckbCliAsset || !fs.statSync(archive).isFile())) {
+if (archive && (!ckbCliAsset || !fs.existsSync(archive) || !fs.statSync(archive).isFile())) {
   throw new Error(
     `--ckb-cli-archive needs a local archive file and a ckb-cli asset for ${process.platform}-${process.arch}`,
   );
 }
+const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'offckb binary smoke ')));
 const env = {
   ...process.env,
   OFFCKB_PLUGIN_HOME: path.join(root, 'plugins'),
@@ -54,8 +59,10 @@ const worker =
   (archive
     ? `require(${JSON.stringify(cli)}).runCli(process.argv).then(()=>{` +
       `const expected=Number(process.env.OFFCKB_SMOKE_EXPECT_DOWNLOADS||0);` +
-      `if(archiveDownloads!==expected){console.error('Expected '+expected+' local archive download(s), observed '+archiveDownloads);process.exitCode=1;}` +
-      `},error=>{console.error(error);process.exitCode=1;});`
+      `if(archiveDownloads!==expected){` +
+      `fs.writeSync(2,'Harness download-count assertion failed: expected '+expected+', observed '+archiveDownloads+'\\n');` +
+      `process.exit(${HARNESS_FAILURE_EXIT});}}` +
+      `,error=>{console.error(error);process.exitCode=1;});`
     : `require(${JSON.stringify(cli)}).runCli(process.argv);`);
 async function invoke(args, expected = 0, expectedDownloads = 0) {
   const child = spawn(process.execPath, ['-e', worker, '--', ...args], {
@@ -77,6 +84,9 @@ async function invoke(args, expected = 0, expectedDownloads = 0) {
       child.once('error', reject);
       child.once('close', resolve);
     });
+    if (code === HARNESS_FAILURE_EXIT) {
+      throw new Error(`Smoke harness assertion failed (exit ${HARNESS_FAILURE_EXIT}):\n${stderr}`);
+    }
     assert.equal(code, expected, stderr + '\n' + stdout + '\nUpstream methods: ' + JSON.stringify(calls));
     return { stdout, stderr };
   } finally {
