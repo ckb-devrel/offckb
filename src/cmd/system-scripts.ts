@@ -3,6 +3,7 @@ import { Network, NetworkOption } from '../type/base';
 import { MAINNET_SYSTEM_SCRIPTS, TESTNET_SYSTEM_SCRIPTS } from '../scripts/public';
 import { logger } from '../util/logger';
 import { resolveDevnetSystemScripts, toCCCKnownScripts } from '../scripts/private';
+import { genSystemScriptsJsonFile, writeJsonFile } from '../scripts/gen';
 
 export enum PrintStyle {
   system = 'system',
@@ -13,38 +14,66 @@ export interface PrintProps extends NetworkOption {
   style?: PrintStyle;
 }
 
-export async function printSystemScripts({ style = PrintStyle.system, network = Network.devnet }: PrintProps) {
-  let systemScripts: SystemScriptsRecord | null;
+export interface ExportProps {
+  output: string;
+  style?: PrintStyle;
+  network?: Network;
+}
+
+interface ResolvedSystemScripts {
+  scripts: SystemScriptsRecord;
+  label: string;
+  addressPrefix: 'ckb' | 'ckt';
+}
+
+function resolveSystemScripts(network: Network): ResolvedSystemScripts {
+  if (network === Network.mainnet) {
+    return { scripts: MAINNET_SYSTEM_SCRIPTS, label: 'MAINNET', addressPrefix: 'ckb' };
+  }
+  if (network === Network.testnet) {
+    return { scripts: TESTNET_SYSTEM_SCRIPTS, label: 'TESTNET', addressPrefix: 'ckt' };
+  }
+
+  const resolved = resolveDevnetSystemScripts();
+  if (resolved == null) {
+    throw new Error('Unable to resolve the devnet system scripts.');
+  }
   // Display label and address prefix follow the chain the devnet actually
   // runs: a fork carries the source chain's genesis, scripts and prefix.
-  let label = network.toUpperCase();
-  let addressPrefix: 'ckb' | 'ckt' = network === Network.mainnet ? 'ckb' : 'ckt';
-  if (network === Network.mainnet) {
-    systemScripts = MAINNET_SYSTEM_SCRIPTS;
-  } else if (network === Network.testnet) {
-    systemScripts = TESTNET_SYSTEM_SCRIPTS;
-  } else {
-    const resolved = resolveDevnetSystemScripts();
-    systemScripts = resolved?.scripts ?? null;
-    if (resolved?.forkedFrom) {
-      label = `DEVNET (fork of ${resolved.forkedFrom.toUpperCase()})`;
-      addressPrefix = resolved.forkedFrom === 'mainnet' ? 'ckb' : 'ckt';
-    }
+  return {
+    scripts: resolved.scripts,
+    label: resolved.forkedFrom ? `DEVNET (fork of ${resolved.forkedFrom.toUpperCase()})` : 'DEVNET',
+    addressPrefix: resolved.forkedFrom === 'mainnet' ? 'ckb' : 'ckt',
+  };
+}
+
+function toExportData({ scripts, addressPrefix }: ResolvedSystemScripts, style: PrintStyle) {
+  switch (style) {
+    case PrintStyle.lumos:
+      return toLumosConfig(scripts, addressPrefix);
+    case PrintStyle.ccc:
+      return toCCCKnownScripts(scripts);
+    case PrintStyle.system:
+      return scripts;
   }
+}
 
-  if (!systemScripts) return logger.info(`SystemScripts is null, ${network}`);
-
+export async function printSystemScripts({ style = PrintStyle.system, network = Network.devnet }: PrintProps) {
+  const resolved = resolveSystemScripts(network);
   if (style === PrintStyle.system) {
-    return printInSystemStyle(systemScripts, label);
+    return printInSystemStyle(resolved.scripts, resolved.label);
   }
+  // No title here: stdout must stay valid JSON so it can be piped or redirected.
+  logger.info(JSON.stringify(toExportData(resolved, style), null, 2));
+}
 
-  if (style === PrintStyle.lumos) {
-    return printInLumosConfigStyle(systemScripts, label, addressPrefix);
+export async function exportSystemScripts({ output, style, network }: ExportProps) {
+  // A bare `--output` keeps the all-networks file that project templates import.
+  if (style == null && network == null) {
+    return genSystemScriptsJsonFile(output);
   }
-
-  if (style === PrintStyle.ccc) {
-    return printInCCCStyle(systemScripts, label);
-  }
+  const resolved = resolveSystemScripts(network ?? Network.devnet);
+  writeJsonFile(output, toExportData(resolved, style ?? PrintStyle.system));
 }
 
 export function printInSystemStyle(systemScripts: SystemScriptsRecord, label: string) {
@@ -60,18 +89,6 @@ export function printInSystemStyle(systemScripts: SystemScriptsRecord, label: st
     logger.info(`  hash_type: ${script.script.hashType}`);
     logger.info(`  cellDeps: ${JSON.stringify(script.script.cellDeps, null, 2)}\n`);
   }
-}
-
-export function printInLumosConfigStyle(scripts: SystemScriptsRecord, label: string, addressPrefix: 'ckb' | 'ckt') {
-  const config = toLumosConfig(scripts, addressPrefix);
-  logger.info(`*** CKB ${label} System Scripts As LumosConfig ***\n`);
-  logger.info(JSON.stringify(config, null, 2));
-}
-
-export function printInCCCStyle(scripts: SystemScriptsRecord, label: string) {
-  const knownsScripts = toCCCKnownScripts(scripts);
-  logger.info(`*** CKB ${label} System Scripts As CCC KnownScripts ***\n`);
-  logger.info(JSON.stringify(knownsScripts, null, 2));
 }
 
 export function toLumosConfig(scripts: SystemScriptsRecord, addressPrefix: 'ckb' | 'ckt' = 'ckt') {
