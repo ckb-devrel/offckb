@@ -22,9 +22,25 @@ export function resolveMainnetForkOverride<T extends MainnetForkOverrideOptions>
   return options;
 }
 
+function normalizePrivkeyForComparison(key: string): string {
+  return '0x' + key.trim().toLowerCase().replace(/^0x/, '');
+}
+
 const BUILT_IN_DEV_KEYS = new Set(
-  [...accountConfig.map((account) => account.privkey), ckbDevnetMinerAccount.privkey].map((key) => key.toLowerCase()),
+  [...accountConfig.map((account) => account.privkey), ckbDevnetMinerAccount.privkey].map(
+    normalizePrivkeyForComparison,
+  ),
 );
+
+/**
+ * Returns true when the resolved private key itself is one of OffCKB's publicly
+ * known built-in development keys, regardless of how it was supplied
+ * (default, --privkey, --privkey-file, or OFFCKB_PRIVATE_KEY).
+ */
+export function isBuiltInDevKey(privateKey: string): boolean {
+  if (!privateKey) return false;
+  return BUILT_IN_DEV_KEYS.has(normalizePrivkeyForComparison(privateKey));
+}
 
 export function warnIfMainnetForkSigning(network: Network, privateKey: string): void {
   if (!readMainnetForkState(network)) return;

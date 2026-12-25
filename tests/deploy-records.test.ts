@@ -1,0 +1,219 @@
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import toml from '@iarna/toml';
+import { ccc } from '@ckb-ccc/core';
+import { generateDeploymentTomlInPath, readDeploymentTomlInPath, DeploymentOptions } from '../src/deploy/toml';
+import {
+  deploymentRecipeToJson,
+  deploymentRecipeFromJson,
+  readDeploymentMigrationFile,
+  generateDeploymentMigrationFileInPath,
+} from '../src/deploy/migration';
+import { computeDataOccupiedCapacityShannons, computeMinCellCapacityShannons } from '../src/deploy/capacity';
+import { deployBinary } from '../src/deploy';
+import { getScriptInfoFrom } from '../src/scripts/util';
+import { Network } from '../src/type/base';
+import { logger } from '../src/util/logger';
+
+jest.mock('../src/util/logger', () => ({
+  logger: { info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() },
+}));
+
+const LOCK_SCRIPT = {
+  codeHash: ('0x' + '11'.repeat(32)) as `0x${string}`,
+  hashType: 'type' as const,
+  args: ('0x' + '22'.repeat(20)) as `0x${string}`,
+};
+
+const TYPE_ID_SCRIPT = {
+  codeHash: ('0x' + '33'.repeat(32)) as `0x${string}`,
+  hashType: 'type' as const,
+  args: ('0x' + '44'.repeat(32)) as `0x${string}`,
+};
+
+describe('deployment.toml relative paths', () => {
+  let projectRoot: string;
+
+  beforeEach(() => {
+    projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'offckb project root '));
+  });
+
+  afterEach(() => {
+    fs.rmSync(projectRoot, { recursive: true, force: true });
+  });
+
+  it('writes paths relative to project root without machine absolute path and resolves them on read (with spaces)', () => {
+    const binFilePath = path.join(projectRoot, 'build', 'release dir', 'my contract.bc');
+    fs.mkdirSync(path.dirname(binFilePath), { recursive: true });
+    fs.writeFileSync(binFilePath, Buffer.from([1, 2, 3]));
+    const tomlPath = path.join(projectRoot, 'deployment', 'devnet', 'my contract.bc', 'deployment.toml');
+
+    const options: DeploymentOptions = {
+      name: 'my contract.bc',
+      binFilePath,
+      enableTypeId: true,
+      lockScript: LOCK_SCRIPT,
+    };
+    generateDeploymentTomlInPath(options, tomlPath, projectRoot);
+
+    const rawToml = fs.readFileSync(tomlPath, 'utf8');
+    expect(rawToml).not.toContain(projectRoot);
+    expect(rawToml).not.toContain('/Users/');
+    const parsed = toml.parse(rawToml) as unknown as { cells: { location: { file: string } }[] };
+    expect(parsed.cells[0].location.file).toBe('build/release dir/my contract.bc');
+
+    // Read from a different cwd/baseDir-independent explicit projectRoot
+    const readBack = readDeploymentTomlInPath(tomlPath, projectRoot);
+    expect(readBack.cells[0].location.file).toBe(path.resolve(projectRoot, 'build/release dir/my contract.bc'));
+    expect(readBack.cells[0].enableTypeId).toBe(true);
+
+    // Relative binFilePath input is also stored relative to baseDir
+    generateDeploymentTomlInPath({ ...options, binFilePath: 'build/rel.bc' }, tomlPath, projectRoot);
+    expect(readDeploymentTomlInPath(tomlPath, projectRoot).cells[0].location.file).toBe(
+      path.join(projectRoot, 'build/rel.bc'),
+    );
+  });
+
+  it('remains backward compatible with legacy absolute paths in deployment.toml', () => {
+    const legacyAbs = path.join(projectRoot, 'legacy abs', 'old-contract');
+    const tomlPath = path.join(projectRoot, 'deployment.toml');
+    generateDeploymentTomlInPath(
+      { name: 'old-contract', binFilePath: legacyAbs, enableTypeId: false, lockScript: LOCK_SCRIPT },
+      tomlPath,
+      projectRoot,
+    );
+
+    // Write a legacy record directly with an absolute path outside the project root
+    const outsideAbs = path.join(os.tmpdir(), `legacy outside ${Date.now()}`, 'wots-c-lock');
+    fs.writeFileSync(
+      tomlPath,
+      toml.stringify({
+        cells: [{ name: 'wots-c-lock', enable_type_id: false, location: { file: outsideAbs } }],
+        lock: { code_hash: LOCK_SCRIPT.codeHash, args: LOCK_SCRIPT.args, hash_type: LOCK_SCRIPT.hashType },
+      } as never),
+    );
+
+    const readBack = readDeploymentTomlInPath(tomlPath, projectRoot);
+    expect(readBack.cells[0].location.file).toBe(outsideAbs);
+  });
+});
+
+describe('full Cell capacity calculations and migration metadata', () => {
+  it('computes data-only vs full minimum Cell capacity (61 CKB secp256k1 lock, 126 CKB with Type ID)', () => {
+    const dataBytes = BigInt(47380);
+    expect(computeDataOccupiedCapacityShannons(dataBytes)).toBe(BigInt(47380) * BigInt(100000000));
+
+    // 61 CKB structural overhead without type script (8 + 53 + 0)
+    const plainMin = computeMinCellCapacityShannons(LOCK_SCRIPT, undefined, dataBytes);
+    expect(plainMin).toBe((dataBytes + BigInt(61)) * BigInt(100000000));
+
+    // 126 CKB structural overhead with 32-byte args Type ID script (8 + 53 + 65)
+    const typeIdMin = computeMinCellCapacityShannons(LOCK_SCRIPT, TYPE_ID_SCRIPT, dataBytes);
+    expect(typeIdMin).toBe((dataBytes + BigInt(126)) * BigInt(100000000));
+    expect(typeIdMin - computeDataOccupiedCapacityShannons(dataBytes)).toBe(BigInt(126) * BigInt(100000000));
+  });
+
+  it('round-trips new migration fields and stays compatible with legacy migration JSON', () => {
+    const legacyRecipe = deploymentRecipeFromJson({
+      cell_recipes: [
+        {
+          name: 'c.bc',
+          tx_hash: '0x' + 'ab'.repeat(32),
+          index: 0,
+          occupied_capacity: 12300000000,
+          data_hash: '0x' + 'cd'.repeat(32),
+        },
+      ],
+      dep_group_recipes: [],
+    });
+    expect(legacyRecipe.cellRecipes[0].minCellCapacity).toBeUndefined();
+    expect(legacyRecipe.cellRecipes[0].cellCapacity).toBeUndefined();
+
+    const withFull = deploymentRecipeFromJson({
+      cell_recipes: [
+        {
+          name: 'c.bc',
+          tx_hash: '0x' + 'ab'.repeat(32),
+          index: 0,
+          occupied_capacity: 4738000000000,
+          min_cell_capacity: 4874000000000,
+          cell_capacity: 5000000000000,
+          data_hash: '0x' + 'cd'.repeat(32),
+          type_id: '0x' + 'ef'.repeat(32),
+        },
+      ],
+      dep_group_recipes: [],
+    });
+    expect(BigInt(withFull.cellRecipes[0].minCellCapacity!)).toBe(BigInt(4874000000000));
+    const json = deploymentRecipeToJson(withFull);
+    expect(json.cell_recipes[0].min_cell_capacity).toBe(4874000000000);
+    expect(json.cell_recipes[0].cell_capacity).toBe(5000000000000);
+    expect(json.cell_recipes[0].occupied_capacity).toBe(4738000000000);
+
+    // Round-trip through actual files
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'offckb-mig-'));
+    try {
+      const filePath = path.join(tmp, '2026-01-01-000000.json');
+      generateDeploymentMigrationFileInPath(withFull, filePath);
+      const loaded = readDeploymentMigrationFile(filePath);
+      expect(loaded.cellRecipes[0]).toEqual(withFull.cellRecipes[0]);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('deployBinary exposes exact full min capacity, output capacity, dataHash in recipe and scripts.json info', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'offckb deploy bin '));
+    try {
+      const binPath = path.join(tmp, 'wots-c-lock');
+      const bin = Buffer.alloc(47380, 0x7f);
+      fs.writeFileSync(binPath, bin);
+
+      const dataHex = ccc.hexFrom(bin);
+      const expectedMinShannons = (BigInt(bin.length) + BigInt(126)) * BigInt(100000000);
+      const actualOutputShannons = expectedMinShannons + BigInt(50) * BigInt(100000000);
+      const tx = ccc.Transaction.from({
+        outputs: [
+          {
+            lock: LOCK_SCRIPT,
+            type: TYPE_ID_SCRIPT,
+            capacity: actualOutputShannons,
+          },
+        ],
+        outputsData: [dataHex],
+      });
+      const typeScript = tx.outputs[0].type!;
+      const typeHash = ccc.Script.from(typeScript).hash();
+
+      const mockCkb = {
+        network: Network.testnet,
+        feeRate: 1000,
+        deployNewTypeIDScript: jest.fn().mockResolvedValue({
+          txHash: '0x' + '12'.repeat(32),
+          tx,
+          scriptOutputCellIndex: 0,
+          isTypeId: true,
+          typeId: typeScript,
+        }),
+        waitForTxConfirm: jest.fn().mockResolvedValue(undefined),
+      };
+
+      const result = await deployBinary(tmp, binPath, '0x' + '99'.repeat(32), true, mockCkb as never);
+      const cell = result.deploymentRecipe.cellRecipes[0];
+      expect(BigInt(cell.occupiedCapacity)).toBe(BigInt(bin.length) * BigInt(100000000)); // data-only legacy
+      expect(BigInt(cell.minCellCapacity!)).toBe(expectedMinShannons); // full min incl. 126 CKB overhead
+      expect(BigInt(cell.cellCapacity!)).toBe(actualOutputShannons); // actual output capacity
+      expect(cell.typeId).toBe(typeHash);
+
+      // deployment.toml written by saveArtifacts should store relative path relative to cwd; verify toml separately here
+      const { name, scriptsInfo } = getScriptInfoFrom(result.deploymentRecipe);
+      expect(name).toBe('wots-c-lock');
+      expect(scriptsInfo.codeHash).toBe(typeHash); // unchanged type-id semantics
+      expect(scriptsInfo.hashType).toBe('type');
+      expect(scriptsInfo.dataHash).toBe(ccc.hashCkb(dataHex)); // exposed dataHash
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});

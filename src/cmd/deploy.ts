@@ -1,15 +1,18 @@
 import { NetworkOption, Network } from '../type/base';
 import path from 'path';
+import fs from 'fs';
 import { deployerAccount } from '../cfg/account';
-import { isAbsolutePath, getBinaryFilesFromPath, getBinaryFileSizeInBytes } from '../util/fs';
+import { isAbsolutePath } from '../util/fs';
 import { validateNetworkOpt } from '../util/validator';
 import { deployBinaries, saveArtifacts } from '../deploy';
+import { MAX_DEPLOY_ARTIFACT_BYTES, selectDeployArtifacts } from '../deploy/artifacts';
+import { computeMinCellCapacityShannons, formatShannonsInCkb } from '../deploy/capacity';
 import { CKB } from '../sdk/ckb';
 import { confirm } from '@inquirer/prompts';
 import { logger } from '../util/logger';
 import { resolvePrivateKey } from '../util/private-key';
 import { warnIfForkIndexerIsBehind } from '../devnet/readiness';
-import { validateMainnetForkSigning } from '../util/fork-safety';
+import { isBuiltInDevKey, validateMainnetForkSigning } from '../util/fork-safety';
 
 export interface DeployOptions extends NetworkOption {
   target?: string;
@@ -19,6 +22,12 @@ export interface DeployOptions extends NetworkOption {
   typeId?: boolean;
   yes?: boolean;
   allowExternalKeyOnMainnetFork?: boolean;
+  only?: string[];
+  exclude?: string[];
+}
+
+function isInteractiveTerminal(): boolean {
+  return Boolean(process.stdin.isTTY && process.stdout.isTTY) && !process.env.CI;
 }
 
 export async function deploy(
@@ -29,6 +38,33 @@ export async function deploy(
 
   // we use deployerAccount to deploy contract by default
   const privateKey = resolvePrivateKey(opt, deployerAccount.privkey);
+  const usingBuiltInKey = isBuiltInDevKey(privateKey);
+
+  const enableTypeId = opt.typeId ?? false;
+
+  // Mainnet is rejected by validateNetworkOpt above; keep an explicit guard as defense-in-depth.
+  if (network === Network.mainnet && usingBuiltInKey) {
+    throw new Error('Refusing to deploy on Mainnet with a built-in public development private key.');
+  }
+
+  if (network === Network.testnet && usingBuiltInKey) {
+    logger.warn([
+      '⚠️  TESTNET BUILT-IN DEV KEY RISK:',
+      '   The private key is a publicly known OffCKB built-in development key, even if passed via --privkey/--privkey-file.',
+      enableTypeId
+        ? '   ANYONE can spend your deployed code cells or upgrade your Type ID script with this key!'
+        : '   ANYONE can spend cells controlled by this key (and any future Type ID cells using it).',
+      '   Use a dedicated testnet key (--privkey or --privkey-file) for real testnet deployments.',
+      '   Pass --yes to explicitly confirm this risk in non-interactive or automated environments.',
+    ]);
+    if (!opt.yes && !isInteractiveTerminal()) {
+      throw new Error(
+        'Refusing to deploy to Testnet with a built-in public development key in non-interactive mode. ' +
+          'Pass --yes to explicitly confirm this risk, or supply a dedicated testnet key via --privkey/--privkey-file.',
+      );
+    }
+  }
+
   const rejectInputsAtOrBeforeBlock = validateMainnetForkSigning(
     network,
     privateKey,
@@ -36,40 +72,65 @@ export async function deploy(
   );
   await warnIfForkIndexerIsBehind(network);
   const ckb = new CKB({ network });
-  const enableTypeId = opt.typeId ?? false;
-  const targetFolder = opt.target!;
-  const output = opt.output!;
+  const targetFolder = opt.target ?? './';
+  const output = opt.output ?? './deployment';
 
   const outputFolder = isAbsolutePath(output) ? output : path.resolve(process.cwd(), output);
   const binFilesOrFolder = isAbsolutePath(targetFolder) ? targetFolder : path.resolve(process.cwd(), targetFolder);
-  let binPaths = getBinaryFilesFromPath(binFilesOrFolder);
-
-  // ignore the binary file which is too large(> 500kb) to upload on chain
-  binPaths = binPaths.filter((binPath) => {
-    const size = getBinaryFileSizeInBytes(binPath);
-    if (size > 500 * 1024) {
-      logger.warn(`[warning]: ignore deploying the binary file ${binPath} since its size is too large: ${size} bytes`);
-      return false;
-    }
-    return true;
+  const { selected: binPaths, skipped } = selectDeployArtifacts(binFilesOrFolder, {
+    only: opt.only,
+    exclude: opt.exclude,
   });
 
-  // ask user to confirm the deployment
-  const contractsList = binPaths.map((binPath) => `   📄 ${path.basename(binPath)}`);
+  if (skipped.length > 0) {
+    logger.info(`⏭️ Skipped ${skipped.length} file(s):`);
+    for (const item of skipped) {
+      const line = `   - ${path.basename(item.path)}: ${item.reason}`;
+      if (item.sizeBytes != null && item.sizeBytes > MAX_DEPLOY_ARTIFACT_BYTES) {
+        logger.warn(line);
+      } else {
+        logger.info(line);
+      }
+    }
+  }
+
+  if (binPaths.length === 0) {
+    logger.warn('No deployable contract artifacts selected. Nothing to deploy.');
+    return;
+  }
+
+  // Estimate minimum full Cell capacity using standard secp256k1 lock (20-byte args = 61 CKB overhead)
+  // plus Type ID script (32-byte args = 65 CKB extra overhead) when --type-id is enabled.
+  const previewLock = { args: '0x' + '00'.repeat(20) };
+  const previewType = enableTypeId ? { args: '0x' + '00'.repeat(32) } : undefined;
+  const estimatedMinCapacities = binPaths.map((binPath) =>
+    computeMinCellCapacityShannons(previewLock, previewType, BigInt(fs.statSync(binPath).size)),
+  );
+  const totalEstimatedMinCapacity = estimatedMinCapacities.reduce((sum, value) => sum + value, BigInt(0));
+
+  const contractsList = binPaths.map(
+    (binPath, i) =>
+      `   📄 ${path.basename(binPath)} (min cell capacity ~${formatShannonsInCkb(estimatedMinCapacities[i])})`,
+  );
   logger.info([
     `🚀 Preparing to deploy ${binPaths.length} contract(s):`,
     ...contractsList,
     '',
+    `   📊 Total estimated minimum Cell capacity (incl. lock/type structure): ${formatShannonsInCkb(totalEstimatedMinCapacity)}`,
+    `   ℹ️  Actual output capacity, transaction fees and required input capacity exceed data-only sizes.`,
     `   📁 Deployment artifacts will be saved to: ${outputFolder}`,
     `   🌐 Network: ${network}`,
-    `   🔑 Using ${opt.privkey || opt.privkeyFile || process.env.OFFCKB_PRIVATE_KEY ? 'custom' : 'default'} private key`,
+    `   🔑 Using ${usingBuiltInKey ? 'built-in public dev' : 'custom'} private key`,
     `   🔄 Type ID: ${enableTypeId ? 'enabled (upgradable)' : 'disabled (immutable)'}`,
   ]);
 
-  // Skip confirmation if -y flag is provided
+  // ask user to confirm the deployment
   if (!opt.yes) {
     const res = await confirm({
-      message: 'Are you sure you want to deploy these contracts?',
+      message:
+        network === Network.testnet && usingBuiltInKey
+          ? 'Deploy to Testnet with a public built-in key (anyone can spend/upgrade these cells)?'
+          : 'Are you sure you want to deploy these contracts?',
     });
 
     if (!res) {

@@ -256,6 +256,32 @@ offckb deploy --network <devnet/testnet> --target <path-to-your-contract-binary-
 ```
 
 - Deployment info is written to the `output-folder-path` you specify.
+- `deployment.toml` stores each artifact `location.file` as a path **relative to the project root directory** (the current working directory where `offckb deploy` runs), using forward slashes, so records can be shared across team machines and CI. When reading an existing `deployment.toml`, relative paths are resolved against that project root while legacy absolute `file` paths continue to be read as-is.
+
+**Artifact selection and `--only` / `--exclude` options**
+
+- **Single file `--target`** (e.g. `--target build/release/my-contract`): the explicitly specified file is selected directly without applying the directory-scan type filter.
+- **Directory `--target`** (e.g. `--target build/release`): by default only **ELF binaries** (detected by ELF magic bytes, not just file size or byte > 127) and **`.bc` bytecode** files (used by the built-in JavaScript templates) are selected. Debug and non-contract entries such as `*.debug` (both small and 21 MB+ ones), `*.dSYM`, `*.pdb`, subdirectories (including `.dSYM` bundles) and non-ELF/non-`.bc` files are skipped and **logged with their skip reasons**.
+- **500 KiB size limit**: selected binaries larger than 500 KiB (`512000` bytes) are skipped with a prominent warning instead of being silently deployed or silently dropped.
+- `--only <patterns>` and `--exclude <patterns>` fine-tune selection (repeatable or comma-separated, e.g. `--only 'my-*' --exclude '*.bc'`):
+  - Patterns are matched against both the **file basename** and the **path relative to the target directory** (using `/` separators).
+  - Plain patterns without wildcards match exactly (e.g. `my-contract` or `subdir/my-contract.bc`); `*`, `?`, `[...]` and `**` globs are supported (`*` matches within a path segment, `**` across segments, e.g. `--only '**/*.bc'`).
+  - `--only` **replaces** the default include filter, so an explicit `--only` pattern can opt back in files skipped by default filtering; the 500 KiB size limit and `--exclude` still apply.
+  - `--exclude` filters out matching files from the selected set (including explicit `--only` matches).
+  - On an explicit single-file `--target`, default type/debug filters are bypassed, while explicitly passed `--only` / `--exclude` patterns still apply.
+
+**Built-in dev key warning on Testnet**
+
+- OffCKB checks whether the **resolved private key itself** (from default, `--privkey`, `--privkey-file` or `OFFCKB_PRIVATE_KEY`) belongs to the built-in public development key set — not just how the flag was passed.
+- On `--network testnet`, deploying with a built-in public key prints a prominent security warning: anyone can spend cells or upgrade the Type ID contract controlled by that key. In a **non-interactive environment** (non-TTY or `CI` set), this requires passing `--yes` to explicitly confirm the risk; interactive runs prompt for confirmation unless `--yes` is given. Use a dedicated testnet key via `--privkey` or `--privkey-file` for testnet deployments you intend to keep. Mainnet deployment and existing Mainnet-fork signing rejections are unchanged.
+
+**Migration capacity fields and `scripts.json`**
+
+- `migrations/*.json` `cell_recipes` keep the legacy `occupied_capacity` field (data bytes only, in shannons, **excluding** cell structure overhead). New deployments also record:
+  - `min_cell_capacity`: minimum full Cell capacity in shannons including the capacity field (8 bytes), lock script, optional type script and data (e.g. a secp256k1 lock needs 61 CKB overhead, and adding a Type ID script brings overhead to **126 CKB** before contract data bytes).
+  - `cell_capacity`: actual capacity assigned to the deployed output Cell (shannons).
+  - Pre-deployment preview and post-deployment logs show the minimum full Cell capacity, actual output Cell capacity and estimated transaction fee so you can budget testnet faucet CKB accurately.
+- `scripts.json` entries include `codeHash` and `hashType` as before, plus an optional `dataHash` (the underlying code Cell's data hash, useful when combining `--type-id` deployments with `data2` verification).
 
 **Upgradable Scripts with `--type-id`**
 Pass the `--type-id` option if you want your Scripts to be upgradable:

@@ -1,6 +1,6 @@
 import fs from 'fs';
 import toml, { JsonMap } from '@iarna/toml';
-import { dirname } from 'path';
+import path, { dirname } from 'path';
 import { HashType } from '@ckb-ccc/core';
 import { HexString } from '../type/base';
 import { logger } from '../util/logger';
@@ -31,14 +31,29 @@ export interface DeploymentToml {
   };
 }
 
-export function generateDeploymentTomlInPath(options: DeploymentOptions, outputFilePath: string) {
+export function generateDeploymentTomlInPath(
+  options: DeploymentOptions,
+  outputFilePath: string,
+  baseDir: string = process.cwd(),
+) {
+  const absBinFilePath = path.isAbsolute(options.binFilePath)
+    ? path.normalize(options.binFilePath)
+    : path.resolve(baseDir, options.binFilePath);
+  const relativeBinFilePath = path.relative(baseDir, absBinFilePath);
+  // Store project-root-relative paths (with forward slashes) so deployment.toml
+  // never leaks machine-specific absolute paths like /Users/<name>/...
+  const storedBinFilePath =
+    relativeBinFilePath && !path.isAbsolute(relativeBinFilePath)
+      ? relativeBinFilePath.split(path.sep).join('/')
+      : absBinFilePath;
+
   const data: DeploymentToml = {
     cells: [
       {
         name: options.name,
         enable_type_id: options.enableTypeId,
         location: {
-          file: options.binFilePath,
+          file: storedBinFilePath,
         },
       },
     ],
@@ -59,16 +74,22 @@ export function generateDeploymentTomlInPath(options: DeploymentOptions, outputF
   }
 }
 
-export function readDeploymentTomlInPath(filePath: string) {
+/**
+ * Reads deployment.toml. Legacy absolute `file` paths are returned as-is (normalized);
+ * relative `file` paths are resolved against `baseDir` (the project root, default cwd).
+ */
+export function readDeploymentTomlInPath(filePath: string, baseDir: string = process.cwd()) {
   const file = fs.readFileSync(filePath, 'utf-8');
   const data = toml.parse(file) as unknown as DeploymentToml;
+  const rawFile = data.cells[0].location.file as string;
+  const resolvedFile = path.isAbsolute(rawFile) ? path.normalize(rawFile) : path.resolve(baseDir, rawFile);
   return {
     cells: [
       {
         name: data.cells[0].name as string,
         enableTypeId: data.cells[0].enable_type_id,
         location: {
-          file: data.cells[0].location.file as string,
+          file: resolvedFile,
         },
       },
     ],

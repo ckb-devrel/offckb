@@ -1,0 +1,137 @@
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import {
+  MAX_DEPLOY_ARTIFACT_BYTES,
+  selectDeployArtifacts,
+  isElfFile,
+  matchesArtifactPattern,
+} from '../src/deploy/artifacts';
+
+function writeElf(filePath: string, extraSizeBytes = 0): void {
+  const header = Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00]);
+  const body = Buffer.alloc(Math.max(0, 128 + extraSizeBytes - header.length), 0xab);
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, Buffer.concat([header, body]));
+}
+
+describe('selectDeployArtifacts', () => {
+  let tmpDir: string;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'offckb-artifacts-'));
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('defaults to ELF and .bc files, skipping small and large .debug, .dSYM, .pdb and non-contract files with reasons', () => {
+    writeElf(path.join(tmpDir, 'wots-c-lock')); // ~128 B stripped ELF, no extension
+    writeElf(path.join(tmpDir, 'small.elf')); // small ELF with extension
+    fs.writeFileSync(path.join(tmpDir, 'counter.bc'), Buffer.from('0102030405', 'hex')); // tiny .bc bytecode
+    fs.writeFileSync(path.join(tmpDir, 'ascii-only.bc'), '00010203'); // .bc without bytes > 127
+
+    fs.writeFileSync(path.join(tmpDir, 'tiny.debug'), 'debug'); // small .debug under 500 KiB
+    writeElf(path.join(tmpDir, 'wots-c-lock.debug'), 600 * 1024); // 21MB-like oversized .debug (also ELF header)
+    fs.writeFileSync(path.join(tmpDir, 'symbols.pdb'), Buffer.from([0x89, 0x50, 0x00]));
+    fs.mkdirSync(path.join(tmpDir, 'wots-c-lock.dSYM'));
+    writeElf(path.join(tmpDir, 'wots-c-lock.dSYM', 'Contents'));
+    fs.writeFileSync(path.join(tmpDir, 'README.md'), 'plain text notes');
+    fs.writeFileSync(path.join(tmpDir, 'random.bin'), Buffer.from('68656c6c6f', 'hex')); // all ASCII bytes, not ELF/.bc
+    fs.mkdirSync(path.join(tmpDir, 'nested-dir'));
+
+    const { selected, skipped } = selectDeployArtifacts(tmpDir);
+    expect(selected.map((p) => path.basename(p)).sort()).toEqual([
+      'ascii-only.bc',
+      'counter.bc',
+      'small.elf',
+      'wots-c-lock',
+    ]);
+
+    const reasonFor = (name: string) => skipped.find((s) => path.basename(s.path) === name)?.reason;
+    expect(reasonFor('tiny.debug')).toMatch(/\*\.debug/);
+    expect(reasonFor('wots-c-lock.debug')).toMatch(/\*\.debug/); // filtered by kind, before size limit
+    expect(reasonFor('symbols.pdb')).toMatch(/\*\.pdb/);
+    expect(reasonFor('wots-c-lock.dSYM')).toMatch(/directory/);
+    expect(reasonFor('README.md')).toMatch(/not an ELF binary or \.bc/);
+    expect(reasonFor('random.bin')).toMatch(/not an ELF binary or \.bc/);
+    expect(reasonFor('nested-dir')).toMatch(/directory/);
+  });
+
+  it('skips >500 KiB ELF/.bc artifacts with sizeBytes flagged for a prominent warning instead of silently dropping', () => {
+    writeElf(path.join(tmpDir, 'huge-contract'), MAX_DEPLOY_ARTIFACT_BYTES + 100);
+    writeElf(path.join(tmpDir, 'small-contract'));
+
+    const { selected, skipped } = selectDeployArtifacts(tmpDir);
+    expect(selected.map((p) => path.basename(p))).toEqual(['small-contract']);
+    expect(skipped).toHaveLength(1);
+    expect(skipped[0].path).toBe(path.join(tmpDir, 'huge-contract'));
+    expect(skipped[0].reason).toMatch(/exceeds/);
+    expect(skipped[0].sizeBytes).toBeGreaterThan(MAX_DEPLOY_ARTIFACT_BYTES);
+  });
+
+  it('supports --only globs/exact names overriding default filter and --exclude filtering matches', () => {
+    writeElf(path.join(tmpDir, 'alpha'));
+    writeElf(path.join(tmpDir, 'beta'));
+    fs.writeFileSync(path.join(tmpDir, 'gamma.bc'), Buffer.from([1, 2, 3]));
+    fs.writeFileSync(path.join(tmpDir, 'notes.txt'), 'plain text');
+
+    // Plain --only matches exact names and overrides default ELF/.bc filter for notes.txt
+    const onlyTxt = selectDeployArtifacts(tmpDir, { only: ['notes.txt'] });
+    expect(onlyTxt.selected.map((p) => path.basename(p))).toEqual(['notes.txt']);
+    expect(onlyTxt.skipped.find((s) => path.basename(s.path) === 'alpha')?.reason).toMatch(/--only/);
+
+    // Glob --only plus comma/repeat syntax
+    const onlyGlob = selectDeployArtifacts(tmpDir, { only: ['alp*, gamma.bc'] });
+    expect(onlyGlob.selected.map((p) => path.basename(p)).sort()).toEqual(['alpha', 'gamma.bc']);
+
+    // --exclude removes matching files even from --only matches
+    const excluded = selectDeployArtifacts(tmpDir, { only: ['alpha', 'beta', 'gamma.bc'], exclude: ['*.bc', 'beta'] });
+    expect(excluded.selected.map((p) => path.basename(p))).toEqual(['alpha']);
+    expect(excluded.skipped.find((s) => path.basename(s.path) === 'beta')?.reason).toMatch(/--exclude/);
+    expect(excluded.skipped.find((s) => path.basename(s.path) === 'gamma.bc')?.reason).toMatch(/--exclude/);
+
+    // --only can explicitly opt in a small .debug file
+    fs.writeFileSync(path.join(tmpDir, 'alpha.debug'), 'tiny debug');
+    const optInDebug = selectDeployArtifacts(tmpDir, { only: ['alpha.debug'] });
+    expect(optInDebug.selected.map((p) => path.basename(p))).toEqual(['alpha.debug']);
+  });
+
+  it('does not apply default directory filters to an explicit single file, but honors explicit --only/--exclude', () => {
+    const debugFile = path.join(tmpDir, 'my-contract.debug');
+    fs.writeFileSync(debugFile, 'not even high bytes'); // non-binary small .debug file
+
+    expect(selectDeployArtifacts(debugFile).selected).toEqual([debugFile]);
+    expect(selectDeployArtifacts(debugFile, { exclude: ['*.debug'] }).selected).toEqual([]);
+    expect(selectDeployArtifacts(debugFile, { only: ['other-*'] }).selected).toEqual([]);
+    expect(selectDeployArtifacts(debugFile, { only: ['my-*'] }).selected).toEqual([debugFile]);
+
+    // Oversized explicit file still hits the 500 KiB guard
+    writeElf(path.join(tmpDir, 'huge-explicit'), MAX_DEPLOY_ARTIFACT_BYTES + 1);
+    const huge = selectDeployArtifacts(path.join(tmpDir, 'huge-explicit'));
+    expect(huge.selected).toEqual([]);
+    expect(huge.skipped[0].reason).toMatch(/exceeds/);
+  });
+
+  it('supports ** and ? globs and relative paths in matchesArtifactPattern, and isElfFile checks magic bytes', () => {
+    const nested = path.join(tmpDir, 'sub dir');
+    fs.mkdirSync(nested);
+    const elfPath = path.join(nested, 'my-contract');
+    writeElf(elfPath);
+    const bcPath = path.join(nested, 'script.bc');
+    fs.writeFileSync(bcPath, 'abc'); // pure ASCII bytes
+
+    expect(isElfFile(elfPath)).toBe(true);
+    expect(isElfFile(bcPath)).toBe(false);
+    expect(matchesArtifactPattern('sub dir/*.bc', bcPath, tmpDir)).toBe(true);
+    expect(matchesArtifactPattern('**/*.bc', bcPath, tmpDir)).toBe(true);
+    expect(matchesArtifactPattern('my-contrac?', elfPath, tmpDir)).toBe(true);
+    expect(matchesArtifactPattern('my-contrac', elfPath, tmpDir)).toBe(false);
+
+    const topBc = path.join(tmpDir, 'top.bc');
+    fs.writeFileSync(topBc, 'def');
+    const { selected } = selectDeployArtifacts(tmpDir, { only: ['**/*.bc'] });
+    expect(selected).toEqual([topBc]);
+  });
+});

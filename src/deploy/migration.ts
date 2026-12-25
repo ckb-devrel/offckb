@@ -8,7 +8,12 @@ export interface CellRecipe {
   name: string;
   txHash: string;
   index: HexNumber;
+  /** Legacy data-only occupied capacity (data bytes * 10^8 shannons), kept for compatibility. */
   occupiedCapacity: HexNumber;
+  /** Full minimum Cell capacity including capacity field, lock script, optional type script and data. */
+  minCellCapacity?: HexNumber;
+  /** Actual capacity assigned to the deployed output Cell, in shannons. */
+  cellCapacity?: HexNumber;
   dataHash: string;
   typeId?: string;
 }
@@ -31,7 +36,9 @@ export interface MigrationJson {
     name: string;
     tx_hash: string;
     index: number;
-    occupied_capacity: number; // CKB blocksize limit is 500k, so it should be impossible to have a cell occupied data larger than Number.MAX_SAFE_INTEGER which is 9007,1992,5474,0991
+    occupied_capacity: number; // data-only shannons; CKB blocksize limit keeps it below Number.MAX_SAFE_INTEGER
+    min_cell_capacity?: number; // full Cell minimum capacity in shannons (data + capacity/lock/type structure)
+    cell_capacity?: number; // actual output Cell capacity in shannons
     data_hash: string;
     type_id?: string;
   }[];
@@ -138,6 +145,8 @@ export function deploymentRecipeToJson(recipe: DeploymentRecipe): MigrationJson 
         tx_hash: val.txHash,
         index: +val.index,
         occupied_capacity: +BigInt(val.occupiedCapacity).toString(10),
+        min_cell_capacity: val.minCellCapacity != null ? +BigInt(val.minCellCapacity).toString(10) : undefined,
+        cell_capacity: val.cellCapacity != null ? +BigInt(val.cellCapacity).toString(10) : undefined,
         data_hash: val.dataHash,
         type_id: val.typeId,
       };
@@ -167,7 +176,9 @@ export function deploymentRecipeFromJson(json: MigrationJson): DeploymentRecipe 
         name: val.name,
         txHash: val.tx_hash,
         index: '0x' + val.index.toString(16),
-        occupiedCapacity: '0x' + val.occupied_capacity.toString(16),
+        occupiedCapacity: '0x' + BigInt(val.occupied_capacity).toString(16),
+        minCellCapacity: val.min_cell_capacity != null ? '0x' + BigInt(val.min_cell_capacity).toString(16) : undefined,
+        cellCapacity: val.cell_capacity != null ? '0x' + BigInt(val.cell_capacity).toString(16) : undefined,
         dataHash: val.data_hash,
         typeId: val.type_id,
       };

@@ -16,6 +16,7 @@ import { MyScriptsRecord } from '../scripts/type';
 import { getScriptInfoFrom } from '../scripts/util';
 import { generateScriptInfoJsonFile } from './script';
 import { logger } from '../util/logger';
+import { computeDataOccupiedCapacityShannons, computeMinCellCapacityShannons, formatShannonsInCkb } from './capacity';
 
 export type DeployBinaryReturnType = ReturnType<typeof deployBinary>;
 export type UnwrapPromise<T> = T extends Promise<infer U> ? U : T;
@@ -124,8 +125,24 @@ export async function deployBinary(
   const index = result.scriptOutputCellIndex;
   const tx = result.tx;
   const dataByteLen = BigInt(tx.outputsData[+index].slice(2).length / 2);
-  const dataShannonLen = dataByteLen * BigInt('100000000');
+  const dataShannonLen = computeDataOccupiedCapacityShannons(dataByteLen);
   const occupiedCapacity = '0x' + dataShannonLen.toString(16);
+  const outputCell = tx.outputs[+index];
+  const minCellCapacityShannons = computeMinCellCapacityShannons(outputCell.lock, outputCell.type, dataByteLen);
+  const minCellCapacity = '0x' + minCellCapacityShannons.toString(16);
+  const cellCapacityShannons = BigInt(outputCell.capacity);
+  const cellCapacity = '0x' + cellCapacityShannons.toString(16);
+  const estimatedFeeShannons = typeof tx.estimateFee === 'function' ? BigInt(tx.estimateFee(ckb.feeRate)) : undefined;
+
+  logger.info([
+    `📊 Deployment capacity and fee summary for ${contractName}:`,
+    `   - Data-only occupied capacity: ${formatShannonsInCkb(dataShannonLen)} (legacy field, excludes Cell structure)`,
+    `   - Full Cell minimum capacity (data + capacity/lock${enableTypeId ? '/type' : ''} script): ${formatShannonsInCkb(minCellCapacityShannons)}`,
+    `   - Actual output Cell capacity: ${formatShannonsInCkb(cellCapacityShannons)}`,
+    ...(estimatedFeeShannons != null
+      ? [`   - Estimated transaction fee: ${formatShannonsInCkb(estimatedFeeShannons)}`]
+      : []),
+  ]);
 
   if (enableTypeId && typeIdScript == null) {
     throw new Error('type id script is null while enableTypeId is true.');
@@ -147,6 +164,8 @@ export async function deployBinary(
           txHash,
           index: '0x' + index.toString(16),
           occupiedCapacity,
+          minCellCapacity,
+          cellCapacity,
           dataHash: ccc.hashCkb(tx.outputsData[+index]),
           typeId: typeIdScriptHash,
         },
