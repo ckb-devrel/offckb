@@ -13,6 +13,16 @@ const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'offckb binar
 const archiveIndex = process.argv.indexOf('--ckb-cli-archive');
 const archive = archiveIndex === -1 ? undefined : path.resolve(process.argv[archiveIndex + 1]);
 const realCkbCli = archive !== undefined || process.argv.includes('--ckb-cli');
+const ckbCliAsset = archive
+  ? JSON.parse(fs.readFileSync(path.join(project, 'tools/ckb-cli.json'), 'utf8')).platforms[
+      `${process.platform}-${process.arch}`
+    ]
+  : undefined;
+if (archive && (!ckbCliAsset || !fs.statSync(archive).isFile())) {
+  throw new Error(
+    `--ckb-cli-archive needs a local archive file and a ckb-cli asset for ${process.platform}-${process.arch}`,
+  );
+}
 const env = {
   ...process.env,
   OFFCKB_PLUGIN_HOME: path.join(root, 'plugins'),
@@ -23,16 +33,34 @@ const env = {
   LOCALAPPDATA: path.join(root, 'localappdata'),
   OFFCKB_TEST_SECRET: 'must-not-inherit',
 };
+const archiveTransport = archive
+  ? `const {Readable}=require('stream'),{Response}=require('node-fetch');` +
+    `const bundle=require(${JSON.stringify(cli)});` +
+    `const archiveBytes=fs.readFileSync(${JSON.stringify(archive)});` +
+    `let archiveDownloads=0;` +
+    `bundle.Request.transport=async(url)=>{` +
+    `if(url!==${JSON.stringify(ckbCliAsset.url)})throw new Error('Unexpected outbound tool download: '+url);` +
+    `archiveDownloads++;return new Response(Readable.from(archiveBytes),{status:200});};` +
+    `const realFetch=global.fetch;` +
+    `global.fetch=(input,options)=>{const target=typeof input==='string'?input:input instanceof URL?input.href:input.url;` +
+    `if(!target.startsWith('http://127.0.0.1:'))throw new Error('Unexpected external fetch: '+target);` +
+    `return realFetch(input,options);};`
+  : '';
 const worker =
   `require('os').homedir=()=>${JSON.stringify(root)};` +
+  `const fs=require('fs');` +
+  archiveTransport +
+  `process.argv=[process.execPath,${JSON.stringify(cli)},...process.argv.slice(1)];` +
   (archive
-    ? `const realFetch=global.fetch;global.fetch=async(input,options)=>options?.method==='POST'?realFetch(input,options):new Response(require('fs').readFileSync(${JSON.stringify(archive)}));`
-    : '') +
-  `process.argv=[process.execPath,${JSON.stringify(cli)},...process.argv.slice(1)];require(${JSON.stringify(cli)}).runCli(process.argv);`;
-async function invoke(args, expected = 0) {
+    ? `require(${JSON.stringify(cli)}).runCli(process.argv).then(()=>{` +
+      `const expected=Number(process.env.OFFCKB_SMOKE_EXPECT_DOWNLOADS||0);` +
+      `if(archiveDownloads!==expected){console.error('Expected '+expected+' local archive download(s), observed '+archiveDownloads);process.exitCode=1;}` +
+      `},error=>{console.error(error);process.exitCode=1;});`
+    : `require(${JSON.stringify(cli)}).runCli(process.argv);`);
+async function invoke(args, expected = 0, expectedDownloads = 0) {
   const child = spawn(process.execPath, ['-e', worker, '--', ...args], {
     cwd: project,
-    env,
+    env: { ...env, OFFCKB_SMOKE_EXPECT_DOWNLOADS: String(expectedDownloads) },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let stdout = '',
@@ -75,7 +103,7 @@ try {
   fs.mkdirSync(path.dirname(config), { recursive: true });
   fs.writeFileSync(config, JSON.stringify({ devnet: { rpcUrl: `http://127.0.0.1:${upstream.address().port}` } }));
   if (realCkbCli) {
-    await invoke(['plugin', 'install', 'ckb-cli', '--allow', 'devnet-read']);
+    await invoke(['plugin', 'install', 'ckb-cli', '--allow', 'devnet-read'], 0, archive ? 1 : 0);
     assert.match((await invoke(['ckb-cli', '--help'])).stdout, /ckb-cli 2\.0\.0/i);
     const result = await invoke(['ckb-cli', '--local-only', '--output-format', 'json', 'rpc', 'get_tip_block_number']);
     assert.equal(JSON.parse(result.stdout), 42);
