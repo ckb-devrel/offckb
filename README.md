@@ -84,7 +84,7 @@ Commands:
   system-scripts [options]                      Print/Output system scripts of the CKB blockchain
   clean                                         Clean the devnet data, need to stop running the chain first
   accounts                                      Print account list info
-  deposit [options] [toAddress] [amountInCKB]   Deposit CKB tokens to address, only devnet and testnet
+  deposit [options] [toAddress] [amountInCKB]   Deposit CKB (devnet/testnet) or testnet faucet cWBTC to address
   transfer [options] [toAddress] [amountInCKB]  Transfer CKB tokens to address, only devnet and testnet
   transfer-all [options] [toAddress]            Transfer All CKB tokens to address, only devnet and testnet
   balance [options] [toAddress]                 Check account balance, only devnet and testnet
@@ -511,6 +511,94 @@ The complete lifecycle and configuration contract is in [Fiber devnet design](do
   - `offckb udt issue <amount>` takes the amount in the token's base unit (no 10^8 conversion): `3000` issues 0.00003 sUDT at 8 decimals, so issue generously before funding a channel.
   - Both sides of a UDT channel must hold the UDT. The accepting node needs its own UDT cells — otherwise `accept_channel` fails with "can not find enough UDT owner cells" — so issue the UDT to both node accounts first.
   - UDT channels are not auto-accepted (CKB channels are). After `open_channel` the peer stays in `NegotiatingFunding` until you call `accept_channel` on the peer node, and its `funding_amount` must be `0x0` — a nonzero amount fails with "invalid funding tx".
+
+## Testnet faucet (`deposit --network testnet`)
+
+`offckb deposit` claims directly to your target testnet address through the unified Pudge dual-asset faucet (default `https://faucet-new.nervos.org`) — the same public HTTP API and web queue as the browser claim page, with **no special API key or quota bypass**. Unlike the old relay flow, it never creates a throwaway relay address, prints private keys, or sweeps funds with `transferAll`.
+
+```sh
+# CKB (default 10,000 CKB claim tier)
+offckb deposit <ckt1-address> --network testnet
+offckb deposit <ckt1-address> 100000 --network testnet   # tiers: 10000, 100000, 300000
+
+# cWBTC (fixed 100 cWBTC per claim, xUDT with 8 decimals)
+offckb deposit <ckt1-address> --network testnet --asset cwbtc
+
+# Check balance and transfer cWBTC afterwards (amounts below are raw base units: 100 cWBTC = 10000000000)
+offckb --json balance <ckt1-address> --network testnet
+offckb transfer <ckt1-address> 10000000000 --network testnet --udt-kind xudt \
+  --udt-type-args 0x9a1086531ed6dc69e0bd44cef5278e03faf3015b31aff60b08fb87663ce8507100000000
+```
+
+`offckb deposit --help` options:
+
+- `--network <network>`: `devnet` (default, local miner transfer; unchanged) or `testnet` (new faucet). `mainnet` is rejected.
+- `--asset <asset>`: `ckb` (default) or `cwbtc`. `--asset cwbtc` on `devnet` fails locally and points you to `offckb udt issue`.
+- `[amountInCKB]` positional amount: on testnet `ckb` it defaults to `10000` and must be `10000`, `100000`, or `300000` (whole CKB, not shannons). On `cwbtc` it defaults to `100` and must equal `100` (whole cWBTC). Invalid values fail locally before any HTTP request.
+- `--faucet-url <url>`: faucet base URL override. Precedence: `--faucet-url` → `OFFCKB_FAUCET_URL` environment variable (empty/whitespace env is treated as unset) → default `https://faucet-new.nervos.org`. Trailing slashes are stripped; non-HTTP(S) URLs and URLs containing a query string or fragment are rejected. Useful for pointing at a local faucet such as `http://127.0.0.1:3000`.
+- `--timeout <seconds>`: overall hard deadline for preflight, submission (including retries and backoff), and confirmation polling. Default `300` seconds.
+
+How testnet confirmation works:
+
+1. Local checks validate `toAddress` (must be a valid `ckt1...` testnet address — mainnet `ckb1...` is rejected; the key does not need to belong to offckb), asset, amount tier, timeout, and base URL.
+2. Preflight `GET /api/config` checks faucet reachability and confirms the requested asset is enabled.
+3. `POST /api/claims` submits `{ asset, address: toAddress, amount, request_id }` (UUIDv4 generated once per run) with `X-Faucet-Client: offckb` and `User-Agent: offckb/<version>` headers. These attribution headers are sent for diagnostics/badges only — quotas are identical to web users. Ambiguous failures (network/timeout or transient `5xx`) may retry up to 2 times with backoff using the **exact same `request_id` and body**; `400`, `409`, `429`, and JSON `503 asset_unavailable` are never retried.
+4. offckb polls `GET /api/claims/{id}` every 2s and only succeeds once the faucet reports `status: "confirmed"` (and `batch_status !== "rejected"`). A `tx_hash` seen during `batched`/`broadcast` is the queued batch transaction and is not yet paid out. On timeout, the claim is **not** re-submitted — the CLI reports `claimId`, `requestId`, and last status so you can check manually.
+
+Quotas and cooldowns (identical to the web claim page):
+
+| Asset   | Claim amounts                        | Per-address limit                               | Per-IP limit                            | Global limit                                |
+| ------- | ------------------------------------ | ----------------------------------------------- | --------------------------------------- | ------------------------------------------- |
+| `ckb`   | `10,000` / `100,000` / `300,000` CKB | `300,000` CKB per natural month (Asia/Shanghai) | `600,000` CKB per rolling 24h           | None in app config (edge rate limits apply) |
+| `cwbtc` | Fixed `100` cWBTC                    | 10-minute cooldown; 3 claims per rolling 24h    | 60s cooldown; 30 claims per rolling 24h | 200 claims per rolling 24h                  |
+
+- Address identity is the lock script (legacy and full address encodings of the same lock share quota), and IP quotas are shared with browser claims from your network. On `429 quota_exceeded`, offckb surfaces the faucet's reason and web page link instead of retrying or rotating addresses.
+- Claims normally confirm in ~30–45s once batched, but can stay `queued` longer if the faucet's hot wallet needs replenishment. Quota is occupied at intake (`queued`) and is not refunded if a later batch fails.
+- Web claim pages: current `https://faucet-new.nervos.org/?asset=ckb` and `https://faucet-new.nervos.org/?asset=cwbtc` (planned main domain after cutover: `https://faucet.nervos.org/?asset=cwbtc`).
+
+cWBTC details (Pudge testnet xUDT, 8 decimals):
+
+- `type.code_hash`: `0x25c29dc317811a6f6f3985a7a9ebc4838bd388d19d0feeecf0bcd60f6c0975bb` (`hash_type: "type"`)
+- `type.args` (`--udt-type-args`): `0x9a1086531ed6dc69e0bd44cef5278e03faf3015b31aff60b08fb87663ce8507100000000`
+- `offckb balance` reports `udt[].balance` in **raw base units** (e.g. `"10000000000"` = `100` cWBTC). `offckb transfer` and `offckb udt` also take raw base units (no `10^8` conversion). cWBTC claims currently require a standard sighash lock address (secp256k1 accounts from `offckb accounts` all satisfy this). Spending UDT requires spare CKB for fees and cell capacity, so claim CKB too on fresh addresses.
+
+**`--json` result fields & migration notes**
+
+On testnet, `logger.result` (emitted as `{ "ok": true, ... }` on stdout with `--json`) is now:
+
+```json
+{
+  "ok": true,
+  "command": "deposit",
+  "network": "testnet",
+  "source": "pudge-faucet",
+  "asset": "ckb",
+  "toAddress": "ckt1...",
+  "amount": "10000",
+  "amountBase": "10000",
+  "claimId": 123,
+  "requestId": "...",
+  "txHash": "0x...",
+  "status": "confirmed",
+  "mode": "pudge-real"
+}
+```
+
+- `asset` is `ckb` or `cwbtc`. `amount` is display units as a string (`"10000"` CKB or `"100"` cWBTC). **`amountBase` depends on `asset`**, following the faucet convention: for `ckb` it is CKB units (`"10000"`, not shannons); for `cwbtc` it is 8-decimal base units (`"10000000000"`).
+- For `cwbtc`, the result also includes `udtKind: "xudt"`, `udtTypeArgs`, and `decimals: 8`.
+- `txHash` is now the faucet's direct payout transaction hash (previously it was the relay sweep transaction hash). `source` changed from `'fixed-testnet-faucet-claim'` to `'pudge-faucet'`, and the old `requestedAmount`/`faucetClaimAmount` fields were replaced by `amount`/`amountBase`/`asset` (a minor release change). `claimId`, `requestId`, `status`, and `mode` are new.
+- When a local faucet runs in mock mode (`config.mode !== "pudge-real"` or `explorer` is null), `mode` in the result is `"mock"`, logs label the result as simulated, and no live explorer transaction link is printed.
+
+Manual real-network smoke test (consumes real shared testnet faucet quota on your IP — run deliberately, never in CI):
+
+```sh
+pnpm build
+node build/index.js --json deposit <ckt1-address> --network testnet
+node build/index.js --json deposit <ckt1-address> --network testnet --asset cwbtc
+node build/index.js --json balance <ckt1-address> --network testnet
+# Verify udt[] contains args "0x9a1086531ed6dc69e0bd44cef5278e03faf3015b31aff60b08fb87663ce8507100000000"
+# with balance "10000000000" (or more). Verify txHash at https://pudge.explorer.nervos.org/transaction/<txHash>.
+```
 
 ## Config Setting
 

@@ -1,14 +1,12 @@
 import { Network } from '../src/type/base';
+import { CWBTC_TYPE_ARGS, DEFAULT_FAUCET_BASE_URL } from '../src/cmd/deposit';
 
-const mockBuildAddress = jest.fn().mockResolvedValue('ckt1random');
-const mockWaitForTxConfirm = jest.fn().mockResolvedValue(undefined);
-const mockTransferAll = jest.fn().mockResolvedValue('0xtransferhash');
+const mockTransferAll = jest.fn();
+const mockBuildAddress = jest.fn();
+const mockWaitForTxConfirm = jest.fn();
 const mockTransfer = jest.fn().mockResolvedValue('0xdevnethash');
 const mockValidateMainnetForkSigning = jest.fn();
-const mockRequestSend = jest.fn().mockResolvedValue({
-  status: 200,
-  json: async () => ({ data: { attributes: { txHash: '0xclaimhash' } } }),
-});
+const mockFetch = jest.fn();
 
 jest.mock('../src/sdk/ckb', () => ({
   CKB: jest.fn().mockImplementation(() => ({
@@ -18,9 +16,11 @@ jest.mock('../src/sdk/ckb', () => ({
     transfer: mockTransfer,
   })),
 }));
-jest.mock('../src/util/request', () => ({ Request: { send: (...args: unknown[]) => mockRequestSend(...args) } }));
+jest.mock('../src/util/request', () => ({
+  Request: { fetch: (...args: unknown[]) => mockFetch(...args) },
+}));
 jest.mock('../src/util/logger', () => ({
-  logger: { info: jest.fn(), error: jest.fn(), result: jest.fn() },
+  logger: { info: jest.fn(), warn: jest.fn(), error: jest.fn(), result: jest.fn() },
 }));
 jest.mock('../src/devnet/readiness', () => ({ warnIfForkIndexerIsBehind: jest.fn() }));
 jest.mock('../src/util/fork-safety', () => ({
@@ -30,39 +30,527 @@ jest.mock('../src/util/fork-safety', () => ({
 import { deposit } from '../src/cmd/deposit';
 import { logger } from '../src/util/logger';
 
+const ADDR = 'ckt1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqvwg2cen8extgq8s5puft8vf40px3f599cytcyd8';
+const MAINNET_ADDR =
+  'ckb1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqdpmvhw70ef70hklpkg62s8wtrst3zf7jshsjzqx';
+const TX_HASH = '0x' + 'ab'.repeat(32);
+const CONFIG_OK = {
+  mode: 'pudge-real',
+  network: 'ckb_testnet',
+  explorer: 'https://testnet.explorer.nervos.org',
+  assets: ['ckb', 'cwbtc'],
+};
+
+function fakeResponse(status: number, body: unknown) {
+  const text = typeof body === 'string' ? body : JSON.stringify(body);
+  return { status, statusText: `status ${status}`, text: async () => text };
+}
+
+function confirmedClaim(overrides: Record<string, unknown> = {}) {
+  return {
+    id: 123,
+    asset: 'ckb',
+    address: ADDR,
+    status: 'confirmed',
+    batch_status: 'confirmed',
+    tx_hash: TX_HASH,
+    rejection_reason: null,
+    ...overrides,
+  };
+}
+
+interface MockRouteOptions {
+  config?: unknown;
+  configStatus?: number;
+  postResponses?: Array<ReturnType<typeof fakeResponse> | Error>;
+  polls?: Array<ReturnType<typeof fakeResponse>>;
+}
+
+function setupMockFetch(opts: MockRouteOptions = {}) {
+  const postQueue = [...(opts.postResponses ?? [fakeResponse(200, { id: 123, status: 'queued', deduped: false })])];
+  const pollQueue = [...(opts.polls ?? [fakeResponse(200, confirmedClaim())])];
+
+  mockFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
+    if (url.endsWith('/api/config')) {
+      return fakeResponse(opts.configStatus ?? 200, opts.config ?? CONFIG_OK);
+    }
+    if (init?.method === 'POST') {
+      const next = postQueue.length > 1 ? postQueue.shift()! : postQueue[0];
+      if (next instanceof Error) throw next;
+      return next;
+    }
+    const next = pollQueue.length > 1 ? pollQueue.shift()! : pollQueue[0];
+    return next;
+  });
+}
+
+function callsTo(fragment: string, method?: string) {
+  return mockFetch.mock.calls.filter(([url, init]) => {
+    if (!(url as string).includes(fragment)) return false;
+    if (!method) return true;
+    return ((init as { method?: string })?.method ?? 'GET') === method;
+  });
+}
+
 describe('deposit command', () => {
-  beforeEach(() => jest.clearAllMocks());
+  const originalEnv = process.env.OFFCKB_FAUCET_URL;
 
-  it('returns and reports the Testnet faucet transfer hash', async () => {
-    await expect(deposit('ckt1receiver', '10000', { network: Network.testnet })).resolves.toBe('0xtransferhash');
+  beforeEach(() => {
+    jest.clearAllMocks();
+    delete process.env.OFFCKB_FAUCET_URL;
+    mockTransfer.mockResolvedValue('0xdevnethash');
+    setupMockFetch();
+  });
 
-    expect(mockWaitForTxConfirm).toHaveBeenCalledWith('0xclaimhash');
-    expect(mockTransferAll).toHaveBeenCalledWith(
-      expect.objectContaining({ toAddress: 'ckt1receiver', privateKey: expect.stringMatching(/^0x[0-9a-f]{64}$/) }),
+  afterEach(() => {
+    jest.useRealTimers();
+    if (originalEnv === undefined) delete process.env.OFFCKB_FAUCET_URL;
+    else process.env.OFFCKB_FAUCET_URL = originalEnv;
+  });
+
+  describe('local validation (no HTTP)', () => {
+    it.each(['5000', '10001', '0', 'abc', '1.5', '10000000000'])(
+      'rejects invalid CKB tier %s locally without HTTP',
+      async (bad) => {
+        await expect(deposit(ADDR, bad, { network: Network.testnet })).rejects.toThrow(
+          /fixed CKB claim tiers: 10000, 100000, 300000/,
+        );
+        expect(mockFetch).not.toHaveBeenCalled();
+      },
     );
-    expect(logger.result).toHaveBeenCalledWith({
-      command: 'deposit',
-      network: Network.testnet,
-      source: 'fixed-testnet-faucet-claim',
-      requestedAmount: '10000',
-      faucetClaimAmount: '10000',
-      toAddress: 'ckt1receiver',
-      txHash: '0xtransferhash',
+
+    it('rejects non-100 cWBTC amounts and devnet cWBTC claims locally', async () => {
+      for (const bad of ['50', '99', '101', '1.5', '0']) {
+        await expect(deposit(ADDR, bad, { network: Network.testnet, asset: 'cwbtc' })).rejects.toThrow(
+          /fixed 100 cWBTC/,
+        );
+      }
+      await expect(deposit(ADDR, undefined, { network: Network.devnet, asset: 'cwbtc' })).rejects.toThrow(
+        /offckb udt issue/,
+      );
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it('rejects mainnet, malformed, and missing addresses locally without HTTP', async () => {
+      for (const bad of [MAINNET_ADDR, 'ckt1badchecksum', 'not-an-address', '']) {
+        await expect(deposit(bad, undefined, { network: Network.testnet })).rejects.toThrow(/address/i);
+      }
+      await expect(deposit(undefined as unknown as string, undefined, { network: Network.testnet })).rejects.toThrow(
+        /address/i,
+      );
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it('rejects invalid faucet base URLs locally (query, hash, protocol, empty flag)', async () => {
+      for (const badUrl of [
+        'https://faucet.example.com/?asset=cwbtc',
+        'https://faucet.example.com/#top',
+        'ftp://faucet.example.com',
+        'not-a-url',
+      ]) {
+        await expect(deposit(ADDR, undefined, { network: Network.testnet, faucetUrl: badUrl })).rejects.toThrow(
+          /faucet/i,
+        );
+      }
+      await expect(deposit(ADDR, undefined, { network: Network.testnet, faucetUrl: '   ' })).rejects.toThrow(
+        /faucet-url/i,
+      );
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it('rejects invalid timeout values locally without HTTP', async () => {
+      for (const badTimeout of [0, -5, 'abc', Infinity, NaN]) {
+        await expect(deposit(ADDR, undefined, { network: Network.testnet, timeout: badTimeout })).rejects.toThrow(
+          /--timeout/,
+        );
+      }
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it('rejects mainnet network via validateNetworkOpt unchanged', async () => {
+      await expect(deposit(ADDR, undefined, { network: Network.mainnet })).rejects.toThrow(/Mainnet/i);
+      expect(mockFetch).not.toHaveBeenCalled();
     });
   });
 
-  it('enforces the Mainnet fork boundary for devnet deposits', async () => {
-    mockValidateMainnetForkSigning.mockReturnValue(100n);
+  describe('CKB and cWBTC claims', () => {
+    it('defaults CKB to 10000 and posts directly to toAddress with required headers and result payload', async () => {
+      await expect(deposit(ADDR, undefined, { network: Network.testnet })).resolves.toBe(TX_HASH);
 
-    await expect(deposit('ckt1receiver', '42', { network: Network.devnet })).resolves.toBe('0xdevnethash');
+      const postCalls = callsTo('/api/claims', 'POST');
+      expect(postCalls).toHaveLength(1);
+      const [postUrl, postInit] = postCalls[0] as [string, { headers: Record<string, string>; body: string }];
+      expect(postUrl).toBe(`${DEFAULT_FAUCET_BASE_URL}/api/claims`);
+      expect(postInit.headers['Content-Type']).toBe('application/json');
+      expect(postInit.headers.Accept).toBe('application/json');
+      expect(postInit.headers['X-Faucet-Client']).toBe('offckb');
+      expect(postInit.headers['User-Agent']).toMatch(/^offckb\/.+/);
 
-    expect(mockValidateMainnetForkSigning).toHaveBeenCalledWith(Network.devnet, expect.any(String));
-    expect(mockTransfer).toHaveBeenCalledWith(
-      expect.objectContaining({
+      const body = JSON.parse(postInit.body) as Record<string, unknown>;
+      expect(body).toEqual({
+        asset: 'ckb',
+        address: ADDR,
+        amount: 10000,
+        request_id: expect.any(String),
+      });
+      expect((body.request_id as string).length).toBeGreaterThan(0);
+
+      // All faucet HTTP calls (config, POST, poll) carry attribution headers.
+      for (const [, init] of mockFetch.mock.calls) {
+        const headers = (init as { headers: Record<string, string> }).headers;
+        expect(headers['X-Faucet-Client']).toBe('offckb');
+        expect(headers['User-Agent']).toMatch(/^offckb\/.+/);
+      }
+
+      expect(logger.result).toHaveBeenCalledTimes(1);
+      expect(logger.result).toHaveBeenCalledWith(
+        expect.objectContaining({
+          command: 'deposit',
+          network: Network.testnet,
+          source: 'pudge-faucet',
+          asset: 'ckb',
+          toAddress: ADDR,
+          amount: '10000',
+          amountBase: '10000',
+          claimId: 123,
+          requestId: body.request_id,
+          txHash: TX_HASH,
+          status: 'confirmed',
+        }),
+      );
+    });
+
+    it.each(['100000', '300000'])('sends explicit CKB tier %s as an integer', async (tier) => {
+      await expect(deposit(ADDR, tier, { network: Network.testnet })).resolves.toBe(TX_HASH);
+      const [, init] = callsTo('/api/claims', 'POST')[0] as [string, { body: string }];
+      expect(JSON.parse(init.body).amount).toBe(Number(tier));
+    });
+
+    it('claims fixed 100 cWBTC (default and explicit) and includes xUDT metadata in result and tips', async () => {
+      for (const amount of [undefined, '100']) {
+        jest.clearAllMocks();
+        setupMockFetch();
+        await expect(
+          deposit(ADDR, amount, { network: Network.testnet, asset: 'cwbtc', pollIntervalMs: 5 }),
+        ).resolves.toBe(TX_HASH);
+
+        const [, init] = callsTo('/api/claims', 'POST')[0] as [string, { body: string }];
+        expect(JSON.parse(init.body)).toMatchObject({ asset: 'cwbtc', address: ADDR, amount: 100 });
+        expect(logger.result).toHaveBeenCalledTimes(1);
+        expect(logger.result).toHaveBeenCalledWith(
+          expect.objectContaining({
+            asset: 'cwbtc',
+            amount: '100',
+            amountBase: '10000000000',
+            udtKind: 'xudt',
+            udtTypeArgs: CWBTC_TYPE_ARGS,
+            decimals: 8,
+          }),
+        );
+      }
+    });
+
+    it('performs no relay, no transferAll, no random key generation, and logs no private keys', async () => {
+      await expect(deposit(ADDR, undefined, { network: Network.testnet, pollIntervalMs: 5 })).resolves.toBe(TX_HASH);
+      expect(mockTransferAll).not.toHaveBeenCalled();
+      expect(mockBuildAddress).not.toHaveBeenCalled();
+      expect(mockTransfer).not.toHaveBeenCalled();
+      for (const call of (logger.info as jest.Mock).mock.calls) {
+        expect(call.join(' ')).not.toMatch(/private key/i);
+      }
+    });
+  });
+
+  describe('polling lifecycle', () => {
+    it('waits through queued -> batched (with tx_hash) -> broadcast until confirmed', async () => {
+      setupMockFetch({
+        polls: [
+          fakeResponse(200, { status: 'queued', batch_status: null, tx_hash: null }),
+          fakeResponse(200, { status: 'batched', batch_status: 'batched', tx_hash: TX_HASH }),
+          fakeResponse(200, { status: 'broadcast', batch_status: 'broadcast', tx_hash: TX_HASH }),
+          fakeResponse(200, confirmedClaim()),
+        ],
+      });
+
+      let settled = false;
+      const p = deposit(ADDR, undefined, { network: Network.testnet, pollIntervalMs: 30 }).then((hash) => {
+        settled = true;
+        return hash;
+      });
+
+      await new Promise((r) => setTimeout(r, 20));
+      expect(settled).toBe(false); // batched/broadcast must not resolve as deposit success
+      await expect(p).resolves.toBe(TX_HASH);
+      expect(settled).toBe(true);
+      expect(callsTo('/api/claims/123').length).toBeGreaterThanOrEqual(4);
+      expect(logger.result).toHaveBeenCalledTimes(1);
+    });
+
+    it('rejects on failed status and on batch_status rejected with rejection_reason', async () => {
+      setupMockFetch({
+        polls: [fakeResponse(200, { status: 'failed', batch_status: 'confirmed', rejection_reason: null })],
+      });
+      await expect(deposit(ADDR, undefined, { network: Network.testnet, pollIntervalMs: 5 })).rejects.toThrow(
+        /status=failed/,
+      );
+      expect(logger.result).not.toHaveBeenCalled();
+
+      setupMockFetch({
+        polls: [
+          fakeResponse(200, {
+            status: 'failed',
+            batch_status: 'rejected',
+            rejection_reason: 'tx rejected by script',
+          }),
+        ],
+      });
+      await expect(deposit(ADDR, undefined, { network: Network.testnet, pollIntervalMs: 5 })).rejects.toThrow(
+        /rejection_reason: tx rejected by script.*batch_status=rejected|batch_status=rejected.*rejection_reason: tx rejected by script/,
+      );
+    });
+
+    it('tolerates transient poll errors and treats 3 consecutive 404s as fatal', async () => {
+      setupMockFetch({
+        polls: [
+          fakeResponse(404, { error: 'not_found', detail: 'no claim with id 123' }),
+          fakeResponse(502, '<html>bad gateway</html>'),
+          fakeResponse(200, confirmedClaim()),
+        ],
+      });
+      await expect(deposit(ADDR, undefined, { network: Network.testnet, pollIntervalMs: 5 })).resolves.toBe(TX_HASH);
+
+      setupMockFetch({ polls: [fakeResponse(404, '<html>404</html>')] });
+      mockFetch.mockClear();
+      await expect(deposit(ADDR, undefined, { network: Network.testnet, pollIntervalMs: 5 })).rejects.toThrow(/404/);
+      expect(callsTo('/api/claims/123').length).toBe(3);
+    });
+  });
+
+  describe('timeouts and overall deadline', () => {
+    it('times out on stuck queued claim with claimId/requestId/status and never re-POSTs', async () => {
+      jest.useFakeTimers();
+      setupMockFetch({ polls: [fakeResponse(200, { status: 'queued', batch_status: null, tx_hash: null })] });
+
+      let caught: Error | undefined;
+      const p = deposit(ADDR, undefined, { network: Network.testnet, timeout: 10 }).catch((e: Error) => {
+        caught = e;
+      });
+
+      await jest.advanceTimersByTimeAsync(0);
+      await jest.advanceTimersByTimeAsync(10_500);
+      await p;
+
+      expect(caught).toBeDefined();
+      expect(caught!.message).toContain('claimId=123');
+      expect(caught!.message).toContain('requestId=');
+      expect(caught!.message).toContain('status=queued');
+      expect(callsTo('/api/claims', 'POST')).toHaveLength(1);
+    });
+
+    it('enforces overall deadline when a pending GET request ignores abort signals', async () => {
+      jest.useFakeTimers();
+      mockFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
+        if (url.endsWith('/api/config')) return fakeResponse(200, CONFIG_OK);
+        if (init?.method === 'POST') return fakeResponse(200, { id: 7, status: 'queued', deduped: false });
+        return new Promise(() => {}); // never settles
+      });
+
+      let caught: Error | undefined;
+      const p = deposit(ADDR, undefined, { network: Network.testnet, timeout: 5, pollIntervalMs: 100 }).catch(
+        (e: Error) => {
+          caught = e;
+        },
+      );
+
+      await jest.advanceTimersByTimeAsync(0);
+      expect(caught).toBeUndefined();
+      await jest.advanceTimersByTimeAsync(5100);
+      await p;
+
+      expect(caught).toBeDefined();
+      expect(caught!.message).toContain('claimId=7');
+      expect(callsTo('/api/claims', 'POST')).toHaveLength(1);
+    });
+
+    it('enforces overall deadline when a pending POST ignores abort signals', async () => {
+      jest.useFakeTimers();
+      mockFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
+        if (url.endsWith('/api/config')) return fakeResponse(200, CONFIG_OK);
+        return new Promise(() => {}); // POST hangs forever
+      });
+
+      let caught: Error | undefined;
+      const p = deposit(ADDR, undefined, { network: Network.testnet, timeout: 3 }).catch((e: Error) => {
+        caught = e;
+      });
+
+      await jest.advanceTimersByTimeAsync(0);
+      await jest.advanceTimersByTimeAsync(3500);
+      await p;
+
+      expect(caught).toBeDefined();
+      expect(caught!.message).toMatch(/timed out submitting faucet claim/);
+      expect(caught!.message).toContain('request_id=');
+      expect(callsTo('/api/claims', 'POST')).toHaveLength(1);
+    });
+  });
+
+  describe('idempotent POST retries and non-retryable errors', () => {
+    it('retries network failures with identical request_id and body, then polls that claim id', async () => {
+      jest.useFakeTimers();
+      setupMockFetch({
+        postResponses: [new Error('socket hang up'), fakeResponse(200, { id: 7, status: 'queued', deduped: true })],
+        polls: [fakeResponse(200, confirmedClaim({ id: 7 }))],
+      });
+
+      const p = deposit(ADDR, undefined, { network: Network.testnet, pollIntervalMs: 50 });
+      const assertion = expect(p).resolves.toBe(TX_HASH);
+
+      await jest.advanceTimersByTimeAsync(0);
+      expect(callsTo('/api/claims', 'POST')).toHaveLength(1);
+      await jest.advanceTimersByTimeAsync(1100); // first backoff = 1s
+      await assertion;
+
+      const postCalls = callsTo('/api/claims', 'POST');
+      expect(postCalls).toHaveLength(2);
+      expect((postCalls[0][1] as { body: string }).body).toBe((postCalls[1][1] as { body: string }).body);
+      expect(callsTo('/api/claims/7')).toHaveLength(1);
+    });
+
+    it('retries 503 with non-JSON body and 502 HTML, but gives up after 3 attempts cleanly', async () => {
+      jest.useFakeTimers();
+      setupMockFetch({
+        postResponses: [
+          fakeResponse(503, '<html>nginx unavailable</html>'),
+          fakeResponse(502, '<html>bad gateway</html>'),
+          fakeResponse(502, '<html>still bad gateway</html>'),
+        ],
+      });
+
+      let caught: Error | undefined;
+      const p = deposit(ADDR, undefined, { network: Network.testnet }).catch((e: Error) => {
+        caught = e;
+      });
+      await jest.advanceTimersByTimeAsync(0);
+      await jest.advanceTimersByTimeAsync(5000); // 1s + 3s backoffs
+      await p;
+
+      expect(caught).toBeDefined();
+      expect(caught!.message).toContain('502');
+      expect(caught!.message).not.toContain('Unexpected token');
+      expect(callsTo('/api/claims', 'POST')).toHaveLength(3);
+    });
+
+    it('does not retry 400, 409, 429 (JSON or HTML), or 503 asset_unavailable; surfaces detail and 429 web link', async () => {
+      // 429 JSON quota_exceeded
+      setupMockFetch({
+        postResponses: [
+          fakeResponse(429, {
+            error: 'quota_exceeded',
+            detail: 'quota exceeded: cwbtc per-IP cooldown is 60 seconds',
+          }),
+        ],
+      });
+      await expect(deposit(ADDR, undefined, { network: Network.testnet, asset: 'cwbtc' })).rejects.toThrow(
+        /quota exceeded: cwbtc per-IP cooldown is 60 seconds/,
+      );
+      expect(callsTo('/api/claims', 'POST')).toHaveLength(1);
+
+      // 429 HTML
+      mockFetch.mockClear();
+      setupMockFetch({ postResponses: [fakeResponse(429, '<html>Too Many Requests</html>')] });
+      await expect(deposit(ADDR, undefined, { network: Network.testnet })).rejects.toThrow(/HTTP 429/);
+      expect(callsTo('/api/claims', 'POST')).toHaveLength(1);
+
+      // 503 JSON asset_unavailable
+      mockFetch.mockClear();
+      setupMockFetch({
+        postResponses: [fakeResponse(503, { error: 'asset_unavailable', detail: 'cWBTC claims are not accepted' })],
+      });
+      await expect(deposit(ADDR, undefined, { network: Network.testnet, asset: 'cwbtc' })).rejects.toThrow(
+        /cWBTC claims are not accepted/,
+      );
+      expect(callsTo('/api/claims', 'POST')).toHaveLength(1);
+
+      // 400 and 409
+      for (const status of [400, 409]) {
+        mockFetch.mockClear();
+        setupMockFetch({
+          postResponses: [fakeResponse(status, { error: 'invalid_request', detail: `err ${status}` })],
+        });
+        await expect(deposit(ADDR, undefined, { network: Network.testnet })).rejects.toThrow(
+          new RegExp(`err ${status}`),
+        );
+        expect(callsTo('/api/claims', 'POST')).toHaveLength(1);
+      }
+    });
+  });
+
+  describe('preflight, mock mode, and base URL resolution', () => {
+    it('fails fast before POST when asset is missing from /api/config or config is unreachable', async () => {
+      setupMockFetch({ config: { ...CONFIG_OK, assets: ['ckb'] } });
+      await expect(deposit(ADDR, undefined, { network: Network.testnet, asset: 'cwbtc' })).rejects.toThrow(
+        /does not support asset "cwbtc"/,
+      );
+      expect(callsTo('/api/claims', 'POST')).toHaveLength(0);
+
+      mockFetch.mockReset();
+      mockFetch.mockRejectedValue(new Error('ECONNREFUSED'));
+      await expect(deposit(ADDR, undefined, { network: Network.testnet })).rejects.toThrow(/faucet unreachable/);
+      expect(callsTo('/api/claims', 'POST')).toHaveLength(0);
+    });
+
+    it('labels mock mode clearly and never logs a live explorer transaction link', async () => {
+      setupMockFetch({ config: { mode: 'mock', explorer: null, assets: ['ckb', 'cwbtc'] } });
+      await expect(deposit(ADDR, undefined, { network: Network.testnet })).resolves.toBe(TX_HASH);
+
+      expect(logger.result).toHaveBeenCalledWith(expect.objectContaining({ mode: 'mock' }));
+      const logs = (logger.info as jest.Mock).mock.calls.map((args) => args.join(' ')).join('\n');
+      expect(logs).toMatch(/Simulated/);
+      expect(logs).not.toContain('pudge.explorer.nervos.org/transaction/');
+      expect(logs).not.toContain('testnet.explorer.nervos.org/transaction/');
+    });
+
+    it('resolves base URL precedence: --faucet-url > OFFCKB_FAUCET_URL > default; strips trailing slashes; empty env ignored', async () => {
+      process.env.OFFCKB_FAUCET_URL = 'http://127.0.0.1:3000/env/';
+      await deposit(ADDR, undefined, { network: Network.testnet });
+      expect(callsTo('http://127.0.0.1:3000/env/api/config')).toHaveLength(1);
+      expect(callsTo('http://127.0.0.1:3000/env/api/claims', 'POST')).toHaveLength(1);
+
+      mockFetch.mockClear();
+      await deposit(ADDR, undefined, { network: Network.testnet, faucetUrl: 'http://127.0.0.1:4000/base///' });
+      expect(callsTo('http://127.0.0.1:4000/base/api/claims', 'POST')).toHaveLength(1);
+      expect(callsTo('http://127.0.0.1:3000')).toHaveLength(0);
+
+      mockFetch.mockClear();
+      process.env.OFFCKB_FAUCET_URL = '   ';
+      await deposit(ADDR, undefined, { network: Network.testnet });
+      expect(callsTo(`${DEFAULT_FAUCET_BASE_URL}/api/claims`, 'POST')).toHaveLength(1);
+    });
+  });
+
+  describe('devnet miner deposits', () => {
+    it('keeps devnet miner transfer path unchanged (and does not touch faucet HTTP)', async () => {
+      mockValidateMainnetForkSigning.mockReturnValue(100n);
+
+      await expect(deposit('ckt1receiver', '42', { network: Network.devnet })).resolves.toBe('0xdevnethash');
+
+      expect(mockValidateMainnetForkSigning).toHaveBeenCalledWith(Network.devnet, expect.any(String));
+      expect(mockTransfer).toHaveBeenCalledWith(
+        expect.objectContaining({
+          toAddress: 'ckt1receiver',
+          amountInCKB: '42',
+          rejectInputsAtOrBeforeBlock: 100n,
+        }),
+      );
+      expect(mockFetch).not.toHaveBeenCalled();
+      expect(logger.result).toHaveBeenCalledWith({
+        command: 'deposit',
+        network: Network.devnet,
+        amount: '42',
         toAddress: 'ckt1receiver',
-        amountInCKB: '42',
-        rejectInputsAtOrBeforeBlock: 100n,
-      }),
-    );
+        txHash: '0xdevnethash',
+      });
+    });
   });
 });

@@ -1,50 +1,99 @@
+import { randomUUID } from 'node:crypto';
+import { ccc, ClientPublicTestnet } from '@ckb-ccc/core';
 import { CKB } from '../sdk/ckb';
 import { ckbDevnetMinerAccount } from '../cfg/account';
 import { NetworkOption, Network } from '../type/base';
 import { buildTestnetTxLink } from '../util/link';
 import { validateNetworkOpt } from '../util/validator';
 import { Request } from '../util/request';
-import { RequestInit } from 'node-fetch';
 import { logger } from '../util/logger';
 import { warnIfForkIndexerIsBehind } from '../devnet/readiness';
 import { validateMainnetForkSigning } from '../util/fork-safety';
 
-export interface DepositOptions extends NetworkOption {}
+export type FaucetAsset = 'ckb' | 'cwbtc';
 
-const TESTNET_FAUCET_CLAIM_AMOUNT = '10000';
+export interface DepositOptions extends NetworkOption {
+  asset?: FaucetAsset;
+  faucetUrl?: string;
+  timeout?: number | string;
+  proxyRpc?: boolean;
+  /** Faucet status polling interval in milliseconds (default 2000). Mainly useful for tests. */
+  pollIntervalMs?: number;
+}
+
+export const DEFAULT_FAUCET_BASE_URL = 'https://faucet-new.nervos.org';
+const CKB_FAUCET_AMOUNTS = ['10000', '100000', '300000'] as const;
+const CWBTC_FAUCET_AMOUNT = 100;
+const CWBTC_AMOUNT_BASE = '10000000000'; // 100 cWBTC at 8 decimals
+export const CWBTC_TYPE_ARGS = '0x9a1086531ed6dc69e0bd44cef5278e03faf3015b31aff60b08fb87663ce8507100000000';
+
+const DEFAULT_TIMEOUT_SECONDS = 300;
+const DEFAULT_POLL_INTERVAL_MS = 2000;
+const CONFIG_REQUEST_TIMEOUT_MS = 10_000;
+const POST_REQUEST_TIMEOUT_MS = 30_000;
+const GET_REQUEST_TIMEOUT_MS = 15_000;
+const POST_RETRY_BACKOFF_MS = [1000, 3000]; // up to 2 retries (3 attempts total) on ambiguous POST failures
+const MAX_CONSECUTIVE_404S = 3;
+const PUDGE_EXPLORER_BASE_URL = 'https://testnet.explorer.nervos.org';
+
+const OFFCKB_VERSION = require('../../package.json').version as string;
+
+class OverallDeadlineError extends Error {}
+class FaucetTerminalError extends Error {}
+
+interface FaucetConfig {
+  mode?: string;
+  network?: string;
+  explorer?: string | null;
+  assets?: string[];
+}
+
+interface FaucetClaimStatus {
+  id: number;
+  status: string;
+  batch_status?: string | null;
+  tx_hash?: string | null;
+  rejection_reason?: string | null;
+}
+
+interface FaucetResponse {
+  status: number;
+  statusText: string;
+  text: string;
+  json: Record<string, unknown> | undefined;
+}
 
 export async function deposit(
   toAddress: string,
-  amountInCKB: string,
+  amountInCKB?: string,
   opt: DepositOptions = { network: Network.devnet },
 ) {
   const network = opt.network;
   validateNetworkOpt(network);
 
-  const ckb = new CKB({ network });
+  const asset = opt.asset ?? 'ckb';
+  validateFaucetAsset(asset);
 
   if (network === 'testnet') {
-    const txHash = await depositFromTestnetFaucet(toAddress, ckb);
-    logger.result({
-      command: 'deposit',
-      network,
-      source: 'fixed-testnet-faucet-claim',
-      requestedAmount: amountInCKB,
-      faucetClaimAmount: TESTNET_FAUCET_CLAIM_AMOUNT,
-      toAddress,
-      txHash,
-    });
-    return txHash;
+    return depositFromTestnetFaucet(toAddress, amountInCKB, opt, asset);
+  }
+
+  if (asset === 'cwbtc') {
+    throw new Error(
+      'cWBTC faucet claims are only available on Pudge testnet (--network testnet --asset cwbtc). ' +
+        'On devnet, issue local test tokens with `offckb udt issue <amount> --network devnet` instead (see `offckb udt issue --help`).',
+    );
   }
 
   // deposit from devnet miner
+  const ckb = new CKB({ network, isEnableProxyRpc: opt.proxyRpc ?? true });
   const privateKey = ckbDevnetMinerAccount.privkey;
   const rejectInputsAtOrBeforeBlock = validateMainnetForkSigning(network, privateKey);
   await warnIfForkIndexerIsBehind(network);
   const txHash = await ckb.transfer({
     toAddress,
     privateKey,
-    amountInCKB,
+    amountInCKB: amountInCKB as string,
     rejectInputsAtOrBeforeBlock,
   });
   logger.info('tx hash: ', txHash);
@@ -52,79 +101,486 @@ export async function deposit(
   return txHash;
 }
 
-async function depositFromTestnetFaucet(ckbAddress: string, ckb: CKB) {
-  logger.info('testnet faucet only supports fixed-amount claim: 10,000 CKB');
+function validateFaucetAsset(asset: string): asserts asset is FaucetAsset {
+  if (asset !== 'ckb' && asset !== 'cwbtc') {
+    throw new Error(`invalid faucet asset "${asset}", must be "ckb" or "cwbtc"`);
+  }
+}
 
-  const randomAccountPrivateKey = '0x' + generateHex(64);
-  const randomAccountAddress = await ckb.buildSecp256k1Address(randomAccountPrivateKey);
-
-  logger.info(
-    `use random account to claim from faucet: \n\nprivate key: ${randomAccountPrivateKey}\n\n address: ${randomAccountAddress}`,
-  );
-  try {
-    const claimResponse = await sendClaimRequest(randomAccountAddress);
-
-    logger.info('Wait for claim transaction confirmed to transfer all from random account to your account..');
-    logger.info('You can transfer by yourself if it ends up fails..');
-    if (claimResponse.txHash != null) {
-      await ckb.waitForTxConfirm(claimResponse.txHash);
-    } else {
-      await ckb.waitForBlocksBy(4); // wait 4 blocks
+function resolveFaucetBaseUrl(opt: DepositOptions): string {
+  let raw: string;
+  if (opt.faucetUrl !== undefined) {
+    raw = opt.faucetUrl.trim();
+    if (!raw) {
+      throw new Error('--faucet-url must not be empty');
     }
-  } catch (error) {
-    logger.error('claim request failed.', error);
-    throw new Error('claim request failed.');
+  } else {
+    const envUrl = process.env.OFFCKB_FAUCET_URL?.trim();
+    raw = envUrl ? envUrl : DEFAULT_FAUCET_BASE_URL;
   }
 
-  const txHash = await ckb.transferAll({ privateKey: randomAccountPrivateKey, toAddress: ckbAddress });
-  logger.info(`Done, check ${buildTestnetTxLink(txHash)} for details.`);
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error(`invalid faucet URL "${raw}": must be a valid http:// or https:// URL`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`invalid faucet URL "${raw}": protocol must be http: or https:`);
+  }
+  if (parsed.search || parsed.hash) {
+    throw new Error(`invalid faucet base URL "${raw}": query strings and fragments are not supported`);
+  }
+  const pathname = parsed.pathname.replace(/\/+$/, '');
+  return `${parsed.origin}${pathname}`;
+}
+
+function resolveTimeoutMs(opt: DepositOptions): number {
+  const seconds = opt.timeout === undefined ? DEFAULT_TIMEOUT_SECONDS : Number(opt.timeout);
+  if (!Number.isFinite(seconds) || seconds <= 0) {
+    throw new Error(`invalid --timeout value "${opt.timeout}": must be a positive number of seconds`);
+  }
+  return seconds * 1000;
+}
+
+function resolvePollIntervalMs(opt: DepositOptions): number {
+  const ms = opt.pollIntervalMs === undefined ? DEFAULT_POLL_INTERVAL_MS : Number(opt.pollIntervalMs);
+  if (!Number.isFinite(ms) || ms <= 0) {
+    throw new Error(`invalid pollIntervalMs value "${opt.pollIntervalMs}": must be a positive number`);
+  }
+  return ms;
+}
+
+async function validateTestnetAddress(toAddress: string | undefined): Promise<string> {
+  const trimmed = (toAddress ?? '').trim();
+  if (!trimmed) {
+    throw new Error('a recipient testnet address (ckt1...) is required for testnet deposits');
+  }
+  try {
+    await ccc.Address.fromString(trimmed, new ClientPublicTestnet());
+  } catch (error) {
+    throw new Error(
+      `invalid testnet recipient address "${trimmed}": ${(error as Error).message}. Expected a Pudge testnet address (ckt1...).`,
+    );
+  }
+  return trimmed;
+}
+
+function validateFaucetAmount(
+  asset: FaucetAsset,
+  amountInput?: string,
+): { amount: number; amountDisplay: string; amountBase: string } {
+  if (asset === 'ckb') {
+    const value = amountInput === undefined ? CKB_FAUCET_AMOUNTS[0] : String(amountInput);
+    if (!(CKB_FAUCET_AMOUNTS as readonly string[]).includes(value)) {
+      throw new Error(`testnet faucet supports fixed CKB claim tiers: 10000, 100000, 300000 (got "${value}")`);
+    }
+    const amount = Number(value);
+    return { amount, amountDisplay: value, amountBase: value };
+  }
+
+  const value = amountInput === undefined ? '100' : String(amountInput);
+  if (!/^\d+$/.test(value) || Number(value) !== CWBTC_FAUCET_AMOUNT) {
+    throw new Error(`testnet cWBTC faucet only dispenses fixed 100 cWBTC claims (got "${value}")`);
+  }
+  return { amount: CWBTC_FAUCET_AMOUNT, amountDisplay: '100', amountBase: CWBTC_AMOUNT_BASE };
+}
+
+async function depositFromTestnetFaucet(
+  rawToAddress: string,
+  amountInput: string | undefined,
+  opt: DepositOptions,
+  asset: FaucetAsset,
+): Promise<string> {
+  const baseUrl = resolveFaucetBaseUrl(opt);
+  const timeoutMs = resolveTimeoutMs(opt);
+  const pollIntervalMs = resolvePollIntervalMs(opt);
+  const toAddress = await validateTestnetAddress(rawToAddress);
+  const { amount, amountDisplay, amountBase } = validateFaucetAmount(asset, amountInput);
+
+  const deadline = Date.now() + timeoutMs;
+  const webClaimUrl = `${baseUrl}/?asset=${asset}`;
+  const assetLabel = asset === 'ckb' ? 'CKB' : 'cWBTC';
+
+  logger.info(
+    `Claiming ${amountDisplay} ${assetLabel} directly to ${toAddress} from ${baseUrl} (subject to standard faucet quotas).`,
+  );
+
+  const config = await fetchFaucetConfig(baseUrl, asset, deadline);
+  const isMock = config.mode !== 'pudge-real' || config.explorer == null;
+
+  const requestId = randomUUID();
+  const body = JSON.stringify({ asset, address: toAddress, amount, request_id: requestId });
+  const claimId = await submitFaucetClaim(baseUrl, body, requestId, asset, webClaimUrl, deadline);
+
+  logger.info(`Faucet accepted claim #${claimId} (queued); waiting for payout confirmation...`);
+
+  const result = await pollFaucetClaim(
+    baseUrl,
+    claimId,
+    requestId,
+    asset,
+    pollIntervalMs,
+    deadline,
+    timeoutMs / 1000,
+    isMock ? undefined : webClaimUrl,
+  );
+
+  const txHash = result.tx_hash as string;
+
+  logger.result({
+    command: 'deposit',
+    network: Network.testnet,
+    source: 'pudge-faucet',
+    asset,
+    toAddress,
+    amount: amountDisplay,
+    amountBase,
+    claimId,
+    requestId,
+    txHash,
+    status: 'confirmed',
+    mode: isMock ? 'mock' : 'pudge-real',
+    ...(asset === 'cwbtc'
+      ? {
+          udtKind: 'xudt',
+          udtTypeArgs: CWBTC_TYPE_ARGS,
+          decimals: 8,
+        }
+      : {}),
+  });
+
+  if (isMock) {
+    logger.info(
+      `Simulated ${assetLabel} claim confirmed by mock faucet (mode=${config.mode ?? 'mock'}, no on-chain payout). Simulated tx_hash: ${txHash}`,
+    );
+  } else {
+    logger.info(`Done, check ${buildTestnetTxLink(txHash)} for details.`);
+  }
+
+  if (asset === 'cwbtc') {
+    logger.info(
+      `cWBTC is an 8-decimal xUDT (type args: ${CWBTC_TYPE_ARGS}). Your claim is ${amountBase} base units (100 cWBTC).`,
+    );
+    logger.info(`Check balance: offckb balance ${toAddress} --network testnet (udt[].balance is in raw base units).`);
+    logger.info(
+      `Transfer cWBTC (amount in base units): offckb transfer <toAddress> ${CWBTC_AMOUNT_BASE} --network testnet --udt-kind xudt --udt-type-args ${CWBTC_TYPE_ARGS}`,
+    );
+    logger.info(
+      'Tip: transferring UDT needs spare CKB for fees and cell capacity — claim some CKB as well on fresh accounts.',
+    );
+  }
+
   return txHash;
 }
 
-async function sendClaimRequest(toAddress: string) {
-  const url = 'https://faucet-api.nervos.org/claim_events'; // Replace 'YOUR_API_ENDPOINT' with the actual API endpoint
-
-  const headers = {
-    'User-Agent': 'node-fetch-requests/v2',
-    'Accept-Encoding': 'gzip, deflate',
-    Accept: '*/*',
-    Connection: 'keep-alive',
+function faucetHeaders(): Record<string, string> {
+  return {
     'Content-Type': 'application/json',
-  };
-
-  const body = JSON.stringify({
-    claim_event: {
-      address_hash: toAddress,
-      amount: TESTNET_FAUCET_CLAIM_AMOUNT, // unit: CKB
-    },
-  });
-
-  const config: RequestInit = {
-    method: 'post',
-    headers: headers,
-    body,
-  };
-
-  const response = await Request.send(url, config);
-  logger.info('send claim request, status: ', response.status); // Handle the response data here
-  const jsonResponse = await response.json();
-  return jsonResponse.data.attributes as {
-    addressHash: string;
-    status: 'pending' | 'commit';
-    txHash: string | null;
-    txStatus: 'pending' | 'commit';
-    id: number;
-    timestamp: number;
-    fee: string;
-    capacity: string; // unit: CKB
+    Accept: 'application/json',
+    'X-Faucet-Client': 'offckb',
+    'User-Agent': `offckb/${OFFCKB_VERSION}`,
   };
 }
 
-function generateHex(length: number) {
-  const characters = 'abcdef0123456789';
-  let result = '';
-  for (let i = 0; i < length; i++) {
-    result += characters[Math.floor(Math.random() * characters.length)];
+function tryParseJson(text: string): Record<string, unknown> | undefined {
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined;
+  } catch {
+    return undefined;
   }
-  return result;
+}
+
+function truncateBody(text: string, max = 300): string {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  return clean.length > max ? `${clean.slice(0, max)}...` : clean;
+}
+
+/**
+ * Races `run` (including its body reads) against a timer that aborts its signal.
+ * Even if an underlying fetch or body stream ignores the signal, the caller never
+ * waits past the granted budget. The timer is always cleared on settle.
+ */
+async function runWithBudget<T>(
+  run: (signal: AbortSignal) => Promise<T>,
+  budgetMs: number,
+  isOverallBudget: boolean,
+  label: string,
+): Promise<T> {
+  if (budgetMs <= 0) {
+    throw new OverallDeadlineError(`overall timeout reached before ${label}`);
+  }
+
+  const controller = new AbortController();
+  let timer: NodeJS.Timeout | undefined;
+
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      if (isOverallBudget) {
+        reject(new OverallDeadlineError(`overall timeout reached during ${label}`));
+      } else {
+        reject(new Error(`${label} timed out`));
+      }
+    }, budgetMs);
+  });
+
+  try {
+    return await Promise.race([run(controller.signal), timeoutPromise]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+async function fetchFaucetResponse(
+  url: string,
+  method: 'GET' | 'POST',
+  capMs: number,
+  deadline: number,
+  body?: string,
+): Promise<FaucetResponse> {
+  const remainingMs = deadline - Date.now();
+  if (remainingMs <= 0) {
+    throw new OverallDeadlineError(`overall timeout reached before ${method} ${url}`);
+  }
+  const budgetMs = Math.min(capMs, remainingMs);
+  const isOverallBudget = remainingMs <= capMs;
+
+  const result = await runWithBudget(
+    async (signal) => {
+      const res = await Request.fetch(url, {
+        method,
+        headers: faucetHeaders(),
+        ...(body !== undefined ? { body } : {}),
+        signal,
+      });
+      const text = await res.text();
+      return { status: res.status, statusText: res.statusText, text };
+    },
+    budgetMs,
+    isOverallBudget,
+    `${method} ${url}`,
+  );
+
+  return { ...result, json: tryParseJson(result.text) };
+}
+
+function isRetryablePostStatus(res: FaucetResponse): boolean {
+  if (res.status === 500 || res.status === 502 || res.status === 504) return true;
+  // 503 is only retried when it is a non-JSON gateway/edge page; JSON 503 asset_unavailable is not.
+  if (res.status === 503) return res.json === undefined;
+  return false;
+}
+
+function formatHttpError(res: FaucetResponse): string {
+  const code = typeof res.json?.error === 'string' ? (res.json.error as string) : undefined;
+  const detail = typeof res.json?.detail === 'string' ? (res.json.detail as string) : undefined;
+  const reason = detail || truncateBody(res.text) || res.statusText || 'unknown error';
+  return `HTTP ${res.status}${code ? ` (${code})` : ''}: ${reason}`;
+}
+
+async function fetchFaucetConfig(baseUrl: string, asset: FaucetAsset, deadline: number): Promise<FaucetConfig> {
+  let res: FaucetResponse;
+  try {
+    res = await fetchFaucetResponse(`${baseUrl}/api/config`, 'GET', CONFIG_REQUEST_TIMEOUT_MS, deadline);
+  } catch (error) {
+    if (error instanceof OverallDeadlineError || Date.now() >= deadline) {
+      throw new Error(`faucet unreachable at ${baseUrl}: GET /api/config timed out`);
+    }
+    throw new Error(`faucet unreachable at ${baseUrl} (GET /api/config failed: ${(error as Error).message})`);
+  }
+
+  if (res.status !== 200 || !res.json) {
+    throw new Error(`faucet unreachable at ${baseUrl}: GET /api/config returned ${formatHttpError(res)}`);
+  }
+
+  const config = res.json as FaucetConfig;
+  if (Array.isArray(config.assets) && !config.assets.includes(asset)) {
+    throw new Error(
+      `faucet at ${baseUrl} does not support asset "${asset}" (available assets: ${config.assets.join(', ') || 'none'})`,
+    );
+  }
+  return config;
+}
+
+async function sleepWithBudget(ms: number, deadline: number): Promise<void> {
+  const remainingMs = deadline - Date.now();
+  if (remainingMs <= 0) throw new OverallDeadlineError('overall timeout reached during backoff');
+  const sleepMs = Math.min(ms, remainingMs);
+  const isOverallBudget = remainingMs <= ms;
+  await new Promise<void>((resolve, reject) => {
+    setTimeout(() => {
+      if (isOverallBudget || Date.now() >= deadline) {
+        reject(new OverallDeadlineError('overall timeout reached during backoff'));
+      } else {
+        resolve();
+      }
+    }, sleepMs);
+  });
+}
+
+async function submitFaucetClaim(
+  baseUrl: string,
+  body: string,
+  requestId: string,
+  asset: FaucetAsset,
+  webClaimUrl: string,
+  deadline: number,
+): Promise<number> {
+  let lastFailure = 'unknown error';
+
+  for (let attempt = 0; attempt <= POST_RETRY_BACKOFF_MS.length; attempt++) {
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `timed out submitting faucet claim (request_id=${requestId}) before the overall deadline; ` +
+          `the request may not have been sent. Check ${webClaimUrl} before retrying.`,
+      );
+    }
+
+    try {
+      const res = await fetchFaucetResponse(`${baseUrl}/api/claims`, 'POST', POST_REQUEST_TIMEOUT_MS, deadline, body);
+      if (res.status === 200) {
+        const id = res.json?.id;
+        if (typeof id === 'number' && Number.isInteger(id)) {
+          return id;
+        }
+        throw new FaucetTerminalError(
+          `unexpected faucet POST /api/claims response (HTTP 200, missing integer id): ${truncateBody(res.text)}`,
+        );
+      }
+
+      lastFailure = formatHttpError(res);
+      if (!isRetryablePostStatus(res)) {
+        const quotaHint = res.status === 429 ? ` Shared quota/cooldown details and web claims: ${webClaimUrl}` : '';
+        throw new FaucetTerminalError(`faucet claim request failed (${asset}): ${lastFailure}.${quotaHint}`);
+      }
+    } catch (error) {
+      if (error instanceof OverallDeadlineError || Date.now() >= deadline) {
+        throw new Error(
+          `timed out submitting faucet claim (request_id=${requestId}) after waiting for the faucet response. ` +
+            `The claim may still be processed by the server; do NOT submit a new request immediately. Check ${webClaimUrl} manually.`,
+        );
+      }
+      if (error instanceof FaucetTerminalError) {
+        throw error;
+      }
+      lastFailure = (error as Error).message;
+    }
+
+    if (attempt < POST_RETRY_BACKOFF_MS.length) {
+      const backoff = POST_RETRY_BACKOFF_MS[attempt];
+      logger.info(
+        `Faucet claim POST attempt ${attempt + 1} failed transiently (${lastFailure}); retrying in ${backoff}ms with same request_id...`,
+      );
+      try {
+        await sleepWithBudget(backoff, deadline);
+      } catch {
+        throw new Error(
+          `timed out submitting faucet claim (request_id=${requestId}) during retry backoff. ` +
+            `Check ${webClaimUrl} manually before retrying.`,
+        );
+      }
+    }
+  }
+
+  throw new Error(
+    `faucet claim request failed after ${POST_RETRY_BACKOFF_MS.length + 1} attempts (${asset}): ${lastFailure}`,
+  );
+}
+
+async function pollFaucetClaim(
+  baseUrl: string,
+  claimId: number,
+  requestId: string,
+  asset: FaucetAsset,
+  pollIntervalMs: number,
+  deadline: number,
+  timeoutSeconds: number,
+  webClaimUrl: string | undefined,
+): Promise<FaucetClaimStatus> {
+  let lastStatus: string | undefined;
+  let lastBatchStatus: string | null | undefined;
+  let lastTxHash: string | undefined;
+  let consecutive404 = 0;
+
+  const buildTimeoutError = () => {
+    const where = webClaimUrl ?? PUDGE_EXPLORER_BASE_URL;
+    const txInfo = lastTxHash ? `, tx_hash=${lastTxHash}` : '';
+    return new Error(
+      `faucet claim confirmation timed out after ${timeoutSeconds}s ` +
+        `(claimId=${claimId}, requestId=${requestId}, status=${lastStatus ?? 'unknown'}, batch_status=${lastBatchStatus ?? 'null'}${txInfo}). ` +
+        `The queued claim may still pay out — do NOT submit a duplicate claim. Check ${where} and ${PUDGE_EXPLORER_BASE_URL} manually.`,
+    );
+  };
+
+  while (true) {
+    if (Date.now() >= deadline) throw buildTimeoutError();
+
+    try {
+      const res = await fetchFaucetResponse(
+        `${baseUrl}/api/claims/${claimId}`,
+        'GET',
+        GET_REQUEST_TIMEOUT_MS,
+        deadline,
+      );
+      if (res.status === 404) {
+        consecutive404 += 1;
+        if (consecutive404 >= MAX_CONSECUTIVE_404S) {
+          throw new FaucetTerminalError(
+            `faucet claim #${claimId} not found after ${consecutive404} consecutive HTTP 404 responses (requestId=${requestId}). ` +
+              `Check ${webClaimUrl ?? baseUrl} or the faucet logs.`,
+          );
+        }
+      } else if (res.status === 200) {
+        consecutive404 = 0;
+        const data = res.json as unknown as FaucetClaimStatus | undefined;
+        if (!data || typeof data.status !== 'string') {
+          logger.info(`Ignoring malformed faucet status response for claim #${claimId}; retrying...`);
+        } else {
+          if (data.status !== lastStatus || (data.batch_status ?? null) !== (lastBatchStatus ?? null)) {
+            logger.info(`Claim #${claimId} status: ${data.status}, batch_status: ${data.batch_status ?? 'null'}`);
+          }
+          lastStatus = data.status;
+          lastBatchStatus = data.batch_status ?? null;
+          if (typeof data.tx_hash === 'string') lastTxHash = data.tx_hash;
+
+          const isTerminal =
+            data.batch_status === 'rejected' || data.status === 'confirmed' || data.status === 'failed';
+          const isSuccess = isTerminal && data.batch_status !== 'rejected' && data.status === 'confirmed';
+
+          if (isSuccess) {
+            if (typeof data.tx_hash !== 'string' || !data.tx_hash.startsWith('0x')) {
+              throw new FaucetTerminalError(
+                `faucet reported claim #${claimId} confirmed without a valid tx_hash (got ${JSON.stringify(data.tx_hash)})`,
+              );
+            }
+            return data;
+          }
+          if (isTerminal) {
+            const reason = data.rejection_reason ? `, rejection_reason: ${data.rejection_reason}` : '';
+            throw new FaucetTerminalError(
+              `faucet claim #${claimId} failed (status=${data.status}, batch_status=${data.batch_status ?? 'null'}${reason}, requestId=${requestId})`,
+            );
+          }
+        }
+      } else {
+        consecutive404 = 0;
+        logger.info(`Transient faucet status check error (HTTP ${res.status}) for claim #${claimId}; will retry...`);
+      }
+    } catch (error) {
+      if (error instanceof OverallDeadlineError || Date.now() >= deadline) throw buildTimeoutError();
+      if (error instanceof FaucetTerminalError) throw error;
+      consecutive404 = 0;
+      logger.info(`Transient faucet status check error for claim #${claimId}: ${(error as Error).message}`);
+    }
+
+    try {
+      await sleepWithBudget(pollIntervalMs, deadline);
+    } catch {
+      throw buildTimeoutError();
+    }
+  }
 }
