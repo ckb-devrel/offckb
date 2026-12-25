@@ -3,6 +3,7 @@ import { ckbDevnetMinerAccount } from '../cfg/account';
 import { readSettings } from '../cfg/setting';
 import { ForkState, readForkState } from '../devnet/fork';
 import { Network } from '../type/base';
+import { normalizePrivKey } from './validator';
 import { logger } from './logger';
 
 export interface MainnetForkOverrideOptions {
@@ -22,24 +23,31 @@ export function resolveMainnetForkOverride<T extends MainnetForkOverrideOptions>
   return options;
 }
 
-function normalizePrivkeyForComparison(key: string): string {
-  return '0x' + key.trim().toLowerCase().replace(/^0x/, '');
+function normalizePrivkeyForComparison(key: string): string | null {
+  try {
+    // Use the exact same normalization as CKB signer construction (strips quotes,
+    // whitespace and 0x prefix, validates 32-byte hex) so quoted keys cannot bypass checks.
+    return normalizePrivKey(key).toLowerCase();
+  } catch {
+    return null;
+  }
 }
 
 const BUILT_IN_DEV_KEYS = new Set(
-  [...accountConfig.map((account) => account.privkey), ckbDevnetMinerAccount.privkey].map(
-    normalizePrivkeyForComparison,
+  [...accountConfig.map((account) => account.privkey), ckbDevnetMinerAccount.privkey].map((key) =>
+    normalizePrivKey(key).toLowerCase(),
   ),
 );
 
 /**
  * Returns true when the resolved private key itself is one of OffCKB's publicly
  * known built-in development keys, regardless of how it was supplied
- * (default, --privkey, --privkey-file, or OFFCKB_PRIVATE_KEY).
+ * (default, --privkey, --privkey-file, or OFFCKB_PRIVATE_KEY) or quote wrapping.
  */
 export function isBuiltInDevKey(privateKey: string): boolean {
   if (!privateKey) return false;
-  return BUILT_IN_DEV_KEYS.has(normalizePrivkeyForComparison(privateKey));
+  const normalized = normalizePrivkeyForComparison(privateKey);
+  return normalized != null && BUILT_IN_DEV_KEYS.has(normalized);
 }
 
 export function warnIfMainnetForkSigning(network: Network, privateKey: string): void {
@@ -62,7 +70,7 @@ export function validateMainnetForkSigning(
   if (!fork) return undefined;
 
   logMainnetForkSigningWarning(privateKey);
-  if (!BUILT_IN_DEV_KEYS.has(privateKey.trim().toLowerCase()) && !allowExternalKeyOnMainnetFork) {
+  if (!isBuiltInDevKey(privateKey) && !allowExternalKeyOnMainnetFork) {
     throw new Error(
       'Refusing to sign with a non-built-in private key on a Mainnet fork. ' +
         'Use --allow-external-key-on-mainnet-fork only after verifying that no copied Mainnet input will be selected.',
@@ -95,7 +103,7 @@ function logMainnetForkSigningWarning(privateKey: string): void {
     'A transaction spending cells copied from Mainnet can also be valid on Mainnet.',
     'Use only built-in dev keys and fork-mined cells unless you explicitly accept that risk.',
   ]);
-  if (!BUILT_IN_DEV_KEYS.has(privateKey.trim().toLowerCase())) {
+  if (!isBuiltInDevKey(privateKey)) {
     logger.warn('A non-built-in private key is being used on a Mainnet fork. Verify every input before signing.');
   }
 }

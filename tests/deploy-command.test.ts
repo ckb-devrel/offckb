@@ -22,7 +22,7 @@ jest.mock('../src/deploy', () => ({
   deployBinaries: (...args: unknown[]) => mockDeployBinaries(...args),
 }));
 jest.mock('../src/util/logger', () => ({
-  logger: { info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() },
+  logger: { info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn(), isJsonMode: jest.fn(() => false) },
 }));
 
 import { deploy } from '../src/cmd/deploy';
@@ -63,9 +63,33 @@ describe('deploy command Phase 0 guardrails and filtering', () => {
 
   it('isBuiltInDevKey matches by actual key value regardless of case/0x formatting', () => {
     expect(isBuiltInDevKey(BUILTIN_KEY)).toBe(true);
-    expect(isBuiltInDevKey('  ' + BUILTIN_KEY.toUpperCase().replace('0X', '') + '  ')).toBe(true);
+    expect(isBuiltInDevKey('"' + BUILTIN_KEY + '"')).toBe(true);
+    expect(isBuiltInDevKey("  '" + BUILTIN_KEY.toUpperCase().replace('0X', '0x') + "'  ")).toBe(true);
     expect(isBuiltInDevKey(accountConfig[1].privkey)).toBe(true);
     expect(isBuiltInDevKey(CUSTOM_KEY)).toBe(false);
+    expect(isBuiltInDevKey('not-a-key')).toBe(false);
+  });
+
+  it('cannot bypass testnet built-in key guard with quoted --privkey or privkey-file or --json mode', async () => {
+    const quotedKey = '"' + BUILTIN_KEY + '"';
+    await expect(deploy({ network: Network.testnet, target: './', privkey: quotedKey, yes: false })).rejects.toThrow(
+      /--yes/,
+    );
+
+    const keyFile = path.join(tmpDir, 'key.txt');
+    fs.writeFileSync(keyFile, "'" + BUILTIN_KEY + "'\n");
+    await expect(deploy({ network: Network.testnet, target: './', privkeyFile: keyFile, yes: false })).rejects.toThrow(
+      /--yes/,
+    );
+
+    // Even in a TTY, --json mode is treated as non-interactive
+    setTty(true);
+    (logger.isJsonMode as jest.Mock).mockReturnValueOnce(true);
+    await expect(deploy({ network: Network.testnet, target: './', privkey: BUILTIN_KEY, yes: false })).rejects.toThrow(
+      /--yes/,
+    );
+    expect(mockDeployBinaries).not.toHaveBeenCalled();
+    expect(mockConfirm).not.toHaveBeenCalled();
   });
 
   it('warns and blocks testnet deployment with a built-in key passed via --privkey in non-interactive mode without --yes', async () => {

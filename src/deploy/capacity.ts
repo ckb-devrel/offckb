@@ -30,5 +30,8 @@ export function computeMinCellCapacityShannons(
 }
 
 export function formatShannonsInCkb(shannons: bigint): string {
-  return (Number(shannons) / Number(SHANNONS_PER_CKB)).toFixed(8).replace(/\.?0+$/, '') + ' CKB';
+  const whole = shannons / SHANNONS_PER_CKB;
+  const frac = shannons % SHANNONS_PER_CKB;
+  const fracStr = frac.toString().padStart(8, '0').replace(/0+$/, '');
+  return (fracStr ? `${whole}.${fracStr}` : whole.toString()) + ' CKB';
 }

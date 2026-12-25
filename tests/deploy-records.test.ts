@@ -137,8 +137,8 @@ describe('full Cell capacity calculations and migration metadata', () => {
           tx_hash: '0x' + 'ab'.repeat(32),
           index: 0,
           occupied_capacity: 4738000000000,
-          min_cell_capacity: 4874000000000,
-          cell_capacity: 5000000000000,
+          min_cell_capacity: '4874000000000',
+          cell_capacity: '5000000000000',
           data_hash: '0x' + 'cd'.repeat(32),
           type_id: '0x' + 'ef'.repeat(32),
         },
@@ -147,8 +147,8 @@ describe('full Cell capacity calculations and migration metadata', () => {
     });
     expect(BigInt(withFull.cellRecipes[0].minCellCapacity!)).toBe(BigInt(4874000000000));
     const json = deploymentRecipeToJson(withFull);
-    expect(json.cell_recipes[0].min_cell_capacity).toBe(4874000000000);
-    expect(json.cell_recipes[0].cell_capacity).toBe(5000000000000);
+    expect(json.cell_recipes[0].min_cell_capacity).toBe('4874000000000');
+    expect(json.cell_recipes[0].cell_capacity).toBe('5000000000000');
     expect(json.cell_recipes[0].occupied_capacity).toBe(4738000000000);
 
     // Round-trip through actual files
@@ -158,6 +158,15 @@ describe('full Cell capacity calculations and migration metadata', () => {
       generateDeploymentMigrationFileInPath(withFull, filePath);
       const loaded = readDeploymentMigrationFile(filePath);
       expect(loaded.cellRecipes[0]).toEqual(withFull.cellRecipes[0]);
+
+      // Values above Number.MAX_SAFE_INTEGER stay exact via decimal-string JSON fields
+      const hugeShannons = '9007199254740993';
+      const hugeRecipe = withFull;
+      hugeRecipe.cellRecipes[0].cellCapacity = '0x' + BigInt(hugeShannons).toString(16);
+      expect(deploymentRecipeToJson(hugeRecipe).cell_recipes[0].cell_capacity).toBe(hugeShannons);
+      expect(BigInt(deploymentRecipeFromJson(deploymentRecipeToJson(hugeRecipe)).cellRecipes[0].cellCapacity!)).toBe(
+        BigInt(hugeShannons),
+      );
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

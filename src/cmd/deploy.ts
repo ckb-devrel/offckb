@@ -27,7 +27,8 @@ export interface DeployOptions extends NetworkOption {
 }
 
 function isInteractiveTerminal(): boolean {
-  return Boolean(process.stdin.isTTY && process.stdout.isTTY) && !process.env.CI;
+  const isJsonMode = typeof logger.isJsonMode === 'function' && logger.isJsonMode();
+  return Boolean(process.stdin.isTTY && process.stdout.isTTY) && !process.env.CI && !isJsonMode;
 }
 
 export async function deploy(

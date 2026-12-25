@@ -43,9 +43,16 @@ export function isBytecodeFile(filePath: string): boolean {
  * when the entry is a supported ELF binary or .bc bytecode file.
  */
 export function defaultArtifactSkipReason(entryPath: string): string | null {
-  const stats = fs.statSync(entryPath);
-  if (stats.isDirectory()) {
-    return 'directory (e.g. *.dSYM bundle or subfolder); only top-level files are scanned';
+  let stats: fs.Stats;
+  try {
+    stats = fs.statSync(entryPath);
+  } catch {
+    return 'broken symlink or unreadable entry';
+  }
+  if (!stats.isFile()) {
+    return stats.isDirectory()
+      ? 'directory (e.g. *.dSYM bundle or subfolder); only top-level files are scanned'
+      : 'not a regular file (e.g. FIFO or socket)';
   }
   const lowerName = path.basename(entryPath).toLowerCase();
   if (lowerName.endsWith('.debug')) return 'debug symbol file (*.debug)';
@@ -139,7 +146,7 @@ export function selectDeployArtifacts(
   const onlyPatterns = normalizePatterns(options.only);
   const excludePatterns = normalizePatterns(options.exclude);
 
-  const targetStat = fs.lstatSync(targetPath);
+  const targetStat = fs.statSync(targetPath);
   const isDirScan = targetStat.isDirectory();
   const baseDir = isDirScan ? targetPath : path.dirname(targetPath);
   const candidates = isDirScan
@@ -153,13 +160,21 @@ export function selectDeployArtifacts(
   const skipped: SkippedArtifact[] = [];
 
   for (const candidate of candidates) {
-    const stats = fs.statSync(candidate);
+    let stats: fs.Stats;
+    try {
+      stats = fs.statSync(candidate);
+    } catch {
+      skipped.push({ path: candidate, reason: 'broken symlink or unreadable entry' });
+      continue;
+    }
     const sizeBytes = stats.size;
-    const isDirEntry = stats.isDirectory();
     const defaultReason = isDirScan ? defaultArtifactSkipReason(candidate) : null;
 
-    if (isDirEntry) {
-      skipped.push({ path: candidate, reason: defaultReason ?? 'not a regular file' });
+    if (!stats.isFile()) {
+      skipped.push({
+        path: candidate,
+        reason: defaultReason ?? 'not a regular file',
+      });
       continue;
     }
     if (onlyPatterns.length > 0 && !matchesAnyPattern(candidate, baseDir, onlyPatterns)) {

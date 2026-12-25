@@ -273,14 +273,14 @@ offckb deploy --network <devnet/testnet> --target <path-to-your-contract-binary-
 **Built-in dev key warning on Testnet**
 
 - OffCKB checks whether the **resolved private key itself** (from default, `--privkey`, `--privkey-file` or `OFFCKB_PRIVATE_KEY`) belongs to the built-in public development key set — not just how the flag was passed.
-- On `--network testnet`, deploying with a built-in public key prints a prominent security warning: anyone can spend cells or upgrade the Type ID contract controlled by that key. In a **non-interactive environment** (non-TTY or `CI` set), this requires passing `--yes` to explicitly confirm the risk; interactive runs prompt for confirmation unless `--yes` is given. Use a dedicated testnet key via `--privkey` or `--privkey-file` for testnet deployments you intend to keep. Mainnet deployment and existing Mainnet-fork signing rejections are unchanged.
+- On `--network testnet`, deploying with a built-in public key prints a prominent security warning: anyone can spend cells or upgrade the Type ID contract controlled by that key. In a **non-interactive environment** (non-TTY, `--json`, or `CI` set), this requires passing `--yes` to explicitly confirm the risk; interactive runs prompt for confirmation unless `--yes` is given. Use a dedicated testnet key via `--privkey` or `--privkey-file` for testnet deployments you intend to keep. Mainnet deployment and existing Mainnet-fork signing rejections are unchanged.
 
 **Migration capacity fields and `scripts.json`**
 
 - `migrations/*.json` `cell_recipes` keep the legacy `occupied_capacity` field (data bytes only, in shannons, **excluding** cell structure overhead). New deployments also record:
-  - `min_cell_capacity`: minimum full Cell capacity in shannons including the capacity field (8 bytes), lock script, optional type script and data (e.g. a secp256k1 lock needs 61 CKB overhead, and adding a Type ID script brings overhead to **126 CKB** before contract data bytes).
-  - `cell_capacity`: actual capacity assigned to the deployed output Cell (shannons).
-  - Pre-deployment preview and post-deployment logs show the minimum full Cell capacity, actual output Cell capacity and estimated transaction fee so you can budget testnet faucet CKB accurately.
+  - `min_cell_capacity`: minimum full Cell capacity in shannons as a decimal string, including the capacity field (8 bytes), lock script, optional type script and data (e.g. a secp256k1 lock needs 61 CKB overhead, and adding a Type ID script brings overhead to **126 CKB** before contract data bytes).
+  - `cell_capacity`: actual capacity assigned to the deployed output Cell (shannons, decimal string).
+  - Pre-deployment preview shows the estimated minimum full Cell capacity per contract and in total (assuming standard secp256k1 lock + optional Type ID). Post-deployment logs show the exact minimum full Cell capacity, actual output Cell capacity and estimated transaction fee from the built transaction, so you can budget testnet faucet CKB accurately.
 - `scripts.json` entries include `codeHash` and `hashType` as before, plus an optional `dataHash` (the underlying code Cell's data hash, useful when combining `--type-id` deployments with `data2` verification).
 
 **Upgradable Scripts with `--type-id`**

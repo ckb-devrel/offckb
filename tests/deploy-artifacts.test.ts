@@ -114,6 +114,16 @@ describe('selectDeployArtifacts', () => {
     expect(huge.skipped[0].reason).toMatch(/exceeds/);
   });
 
+  it('handles broken symlinks gracefully with a skip reason instead of aborting the batch', () => {
+    writeElf(path.join(tmpDir, 'good-contract'));
+    fs.symlinkSync(path.join(tmpDir, 'does-not-exist'), path.join(tmpDir, 'broken-link'));
+
+    const { selected, skipped } = selectDeployArtifacts(tmpDir);
+    expect(selected).toEqual([path.join(tmpDir, 'good-contract')]);
+    expect(skipped).toHaveLength(1);
+    expect(skipped[0].reason).toMatch(/broken symlink/);
+  });
+
   it('supports ** and ? globs and relative paths in matchesArtifactPattern, and isElfFile checks magic bytes', () => {
     const nested = path.join(tmpDir, 'sub dir');
     fs.mkdirSync(nested);
