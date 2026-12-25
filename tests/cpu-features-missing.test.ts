@@ -17,6 +17,11 @@ try {
   bunPath = undefined;
 }
 
+const requireBun = process.env.OFFCKB_REQUIRE_BUN_TESTS === '1';
+if (requireBun && !bunPath) {
+  throw new Error('OFFCKB_REQUIRE_BUN_TESTS=1 requires bun on PATH, but bun was not found');
+}
+
 function cleanEnv(): NodeJS.ProcessEnv {
   const env = { ...process.env };
   delete env.NODE_OPTIONS;
