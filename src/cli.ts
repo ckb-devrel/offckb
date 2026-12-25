@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { Command, CommanderError, InvalidArgumentError, Option, Argument } from 'commander';
 import { startNode, stopNode } from './cmd/node';
-import { accounts } from './cmd/accounts';
+import { accounts, AccountsOptions } from './cmd/accounts';
 import { clean } from './cmd/clean';
 import { setUTF8EncodingForWindows } from './util/encoding';
 import { DepositOptions, deposit } from './cmd/deposit';
@@ -321,13 +321,24 @@ program
 program
   .command('accounts')
   .description('Print account list info')
-  .addOption(new Option('--show-private-keys', 'Include built-in dev private keys (default, except on a Mainnet fork)'))
+  .addOption(
+    new Option('--network <network>', 'Specify the network to encode addresses for and read balances from')
+      .choices(['devnet', 'testnet', 'mainnet'])
+      .default('devnet'),
+  )
+  .option('--with-balance', 'Query the spendable CKB balance of each account')
+  .addOption(
+    new Option(
+      '--show-private-keys',
+      'Include built-in dev private keys (default, except on Mainnet or a Mainnet fork)',
+    ),
+  )
   .addOption(
     new Option('--hide-private-keys', 'Omit private keys, e.g. when output is captured in logs').conflicts(
       'showPrivateKeys',
     ),
   )
-  .action(async (options) => {
+  .action(async (options: AccountsOptions) => {
     await accounts(options);
   });
 

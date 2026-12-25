@@ -4,34 +4,80 @@ import { readSettings } from '../cfg/setting';
 import { readForkState } from '../devnet/fork';
 import { warnIfForkIndexerIsBehind } from '../devnet/readiness';
 import { Network } from '../type/base';
+import { callJsonRpc } from '../util/json-rpc';
 import { logger } from '../util/logger';
 
+const BALANCE_QUERY_CONCURRENCY = 10;
+const BALANCE_QUERY_TIMEOUT_MS = 10000;
+
 export interface AccountsOptions {
+  network?: Network;
+  withBalance?: boolean;
   showPrivateKeys?: boolean;
   hidePrivateKeys?: boolean;
 }
 
 // The built-in dev keys are public test keys (see account/keys), so print them by default
-// on a local devnet. A Mainnet fork re-encodes the same locks as real `ckb1` addresses, so
-// keep the keys behind an explicit --show-private-keys there.
-export function shouldShowPrivateKeys(options: AccountsOptions, isMainnetFork: boolean): boolean {
+// on a local devnet and on Testnet. Mainnet and Mainnet forks encode the same locks as real
+// `ckb1` addresses, so keep the keys behind an explicit --show-private-keys there.
+export function shouldShowPrivateKeys(options: AccountsOptions, usesMainnetAddresses: boolean): boolean {
   if (options.hidePrivateKeys) return false;
   if (options.showPrivateKeys) return true;
-  return !isMainnetFork;
+  return !usesMainnetAddresses;
+}
+
+function createClient(rpcUrl: string, usesMainnetAddresses: boolean): ccc.Client {
+  // ccc's HTTP transport leaves its abort timer running when a request fails, which would keep
+  // the CLI open until the timeout. Send ccc's requests through our own JSON-RPC caller instead.
+  const transport = {
+    request: async ({ id, method, params }: { id: number; method: string; params: unknown }) => {
+      const result = await callJsonRpc(rpcUrl, method, params as unknown[], BALANCE_QUERY_TIMEOUT_MS);
+      if (result == null) throw new Error(`JSON-RPC ${method} returned no data; the indexer may not be ready`);
+      return { id, result };
+    },
+  };
+  const config = { url: rpcUrl, fallbacks: [], transport };
+  return usesMainnetAddresses ? new ccc.ClientPublicMainnet(config) : new ccc.ClientPublicTestnet(config);
+}
+
+type AccountBalance = { spendableCkb: string } | { balanceError: string };
+
+async function queryBalance(client: ccc.Client, script: ccc.Script): Promise<AccountBalance> {
+  try {
+    return { spendableCkb: ccc.fixedPointToString(await client.getBalanceSingle(script)) };
+  } catch (error) {
+    // A refused connection to a host with several addresses has a code but an empty message.
+    const { message, code } = error as NodeJS.ErrnoException;
+    return { balanceError: message || code || String(error) };
+  }
+}
+
+async function queryBalances(client: ccc.Client, scripts: ccc.Script[]): Promise<AccountBalance[]> {
+  const balances: AccountBalance[] = [];
+  for (let start = 0; start < scripts.length; start += BALANCE_QUERY_CONCURRENCY) {
+    const batch = scripts.slice(start, start + BALANCE_QUERY_CONCURRENCY);
+    balances.push(...(await Promise.all(batch.map((script) => queryBalance(client, script)))));
+  }
+  return balances;
 }
 
 export async function accounts(options: AccountsOptions = {}) {
+  const network = options.network ?? Network.devnet;
   const settings = readSettings();
-  const fork = readForkState(settings.devnet.configPath);
-  const isMainnetFork = fork?.source === 'mainnet';
-  const showPrivateKeys = shouldShowPrivateKeys(options, isMainnetFork);
-  const client = isMainnetFork
-    ? new ccc.ClientPublicMainnet({ url: settings.devnet.rpcUrl, fallbacks: [] })
-    : new ccc.ClientPublicTestnet({ url: settings.devnet.rpcUrl, fallbacks: [] });
-  const context = fork ? `DEVNET (fork of ${fork.source.toUpperCase()})` : 'DEVNET';
+  const fork = network === Network.devnet ? readForkState(settings.devnet.configPath) : null;
+  const usesMainnetAddresses = network === Network.mainnet || fork?.source === 'mainnet';
+  const showPrivateKeys = shouldShowPrivateKeys(options, usesMainnetAddresses);
+  const client = createClient(settings[network].rpcUrl, usesMainnetAddresses);
+  const context = fork ? `DEVNET (fork of ${fork.source.toUpperCase()})` : network.toUpperCase();
   const readiness = fork ? await warnIfForkIndexerIsBehind(Network.devnet) : undefined;
-  const canReadSpendableBalance =
+  const isForkIndexerReady =
     readiness?.ready === true && readiness.indexerTip != null && readiness.indexerLag === BigInt(0);
+  if (fork && options.withBalance && !isForkIndexerReady) {
+    throw new Error(
+      'Cannot read account balances: the forked devnet is not RPC-ready or its indexer has not caught up. ' +
+        'Check `offckb devnet info`.',
+    );
+  }
 
   logger.warn([
     '#### All Accounts are for test and develop only  ####'.toUpperCase(),
@@ -40,7 +86,12 @@ export async function accounts(options: AccountsOptions = {}) {
     '',
   ]);
 
-  if (fork) {
+  if (network !== Network.devnet) {
+    logger.warn(
+      'The private keys of these accounts are public, so anyone can spend what they hold. Never send real funds to them.',
+    );
+    logger.info([`Print account list for ${context}. OffCKB does not fund these accounts on public networks.`, '']);
+  } else if (fork) {
     logger.info([
       `Print account list for ${context}. Addresses use the source-chain prefix.`,
       'Forked devnets do not include the standard offckb genesis allocation; funds come from fork-mined cellbase cells.',
@@ -54,30 +105,30 @@ export async function accounts(options: AccountsOptions = {}) {
     ]);
   }
 
-  const resolvedAccounts = await Promise.all(
-    accountConfig.map(async (account, index) => {
-      const script = ccc.Script.from(account.lockScript as ccc.ScriptLike);
-      const address = ccc.Address.fromScript(script, client).toString();
-      const spendableCkb = canReadSpendableBalance
-        ? ccc.fixedPointToString(await client.getBalanceSingle(script))
-        : undefined;
-      return {
-        index,
-        address,
-        ...(spendableCkb == null ? {} : { spendableCkb }),
-        ...(showPrivateKeys ? { privkey: account.privkey } : {}),
-        pubkey: account.pubkey,
-        lockArg: account.lockScript.args,
-        lockScript: account.lockScript,
-      };
-    }),
-  );
+  const scripts = accountConfig.map((account) => ccc.Script.from(account.lockScript as ccc.ScriptLike));
+  // A fork reports balances even without --with-balance once its indexer has caught up.
+  const balances = options.withBalance || isForkIndexerReady ? await queryBalances(client, scripts) : [];
+  const balanceErrors = balances.flatMap((balance) => ('balanceError' in balance ? [balance.balanceError] : []));
+  if (balanceErrors.length > 0 && (!options.withBalance || balanceErrors.length === balances.length)) {
+    throw new Error(`Failed to query account balances on ${context}: ${balanceErrors[0]}`);
+  }
+
+  const resolvedAccounts = accountConfig.map((account, index) => ({
+    index,
+    address: ccc.Address.fromScript(scripts[index], client).toString(),
+    ...balances[index],
+    ...(showPrivateKeys ? { privkey: account.privkey } : {}),
+    pubkey: account.pubkey,
+    lockArg: account.lockScript.args,
+    lockScript: account.lockScript,
+  }));
 
   const accountDetails = resolvedAccounts.map((account) => {
     return [
       `- "#": ${account.index}`,
       `address: ${account.address}`,
       ...('spendableCkb' in account ? [`spendable_ckb: ${account.spendableCkb}`] : []),
+      ...('balanceError' in account ? [`spendable_ckb: unavailable (${account.balanceError})`] : []),
       ...(showPrivateKeys ? [`privkey: ${account.privkey}`] : []),
       `pubkey: ${account.pubkey}`,
       `lock_arg: ${account.lockArg}`,
@@ -93,9 +144,14 @@ export async function accounts(options: AccountsOptions = {}) {
     logger.info(details);
   });
 
-  if (!showPrivateKeys && isMainnetFork && !options.hidePrivateKeys) {
+  if (!showPrivateKeys && usesMainnetAddresses && !options.hidePrivateKeys) {
     logger.info(
-      'Private keys are hidden by default on a Mainnet fork. Use --show-private-keys only in a trusted local terminal.',
+      `Private keys are hidden by default on ${fork ? 'a Mainnet fork' : 'Mainnet'}. Use --show-private-keys only in a trusted local terminal.`,
+    );
+  }
+  if (balanceErrors.length > 0) {
+    logger.warn(
+      `Failed to query the balance of ${balanceErrors.length} of ${balances.length} accounts on ${context}; they are reported as unavailable, not as 0.`,
     );
   }
   logger.result({ command: 'accounts', context, forked: Boolean(fork), accounts: resolvedAccounts });
