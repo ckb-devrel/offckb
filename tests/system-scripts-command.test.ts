@@ -22,6 +22,9 @@ data_hash = "0x${'02'.repeat(32)}"
 type_hash = "0x${'03'.repeat(32)}"
 `;
 
+// A custom devnet: no static record applies, so only its genesis cells resolve.
+const CUSTOM_LIST_HASHES = FORK_LIST_HASHES.replace(TESTNET_GENESIS_HASH, `0x${'04'.repeat(32)}`);
+
 const mockGetDevnetListHashes = jest.fn();
 jest.mock('../src/util/list-hashes', () => ({
   getDevnetListHashes: () => mockGetDevnetListHashes(),
@@ -54,7 +57,12 @@ describe('system-scripts command', () => {
     stdout = '';
     stderr = '';
     mockGetDevnetListHashes.mockReset().mockReturnValue(FORK_LIST_HASHES);
-    // Commander reports invalid option values directly on stderr.
+    // Commander reports invalid option values directly on stderr, and the
+    // command writes JSON directly to stdout.
+    jest.spyOn(process.stdout, 'write').mockImplementation((text) => {
+      stdout += String(text);
+      return true;
+    });
     jest.spyOn(process.stderr, 'write').mockImplementation((text) => {
       stderr += String(text);
       return true;
@@ -123,6 +131,24 @@ describe('system-scripts command', () => {
 
     await run('--network', 'testnet', '--export-style', style, '-o', output);
     expect(printed).toEqual(readOutput());
+  });
+
+  it('returns the scripts in the single result line in --json mode', async () => {
+    await run('--network', 'testnet', '--export-style', 'ccc', '--json');
+
+    const result = JSON.parse(stdout);
+    expect(result).toMatchObject({ ok: true, command: 'system-scripts', network: 'testnet', exportStyle: 'ccc' });
+    expect(result.scripts.NervosDao.codeHash).toBe(TESTNET_SYSTEM_SCRIPTS.dao!.script.codeHash);
+  });
+
+  it('leaves out scripts that a custom devnet does not have', async () => {
+    mockGetDevnetListHashes.mockReturnValue(CUSTOM_LIST_HASHES);
+
+    await run('--export-style', 'ccc', '-o', output);
+    expect(Object.keys(readOutput()).sort()).toEqual(['NervosDao', 'TypeId']);
+
+    await run('--export-style', 'lumos', '-o', output);
+    expect(Object.keys(readOutput().SCRIPTS)).toEqual(['DAO']);
   });
 
   it('keeps the readable listing as the default output', async () => {

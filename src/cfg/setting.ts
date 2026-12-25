@@ -208,7 +208,9 @@ function upgradeFrozenBundledVersions(settings: Settings): Settings {
   }
   const order = compareVersions(configured, shipped);
   if (order !== null && order < 0) {
-    logger.info(`Upgrading bundled ckb-tui version from ${configured} to ${shipped} (the shipped default).`);
+    // warn goes to stderr: settings load during startup of every command, and
+    // some commands print machine-readable output on stdout.
+    logger.warn(`Upgrading bundled ckb-tui version from ${configured} to ${shipped} (the shipped default).`);
     settings.tools.ckbTui.version = shipped;
   }
   return settings;
