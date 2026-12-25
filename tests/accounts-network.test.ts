@@ -35,7 +35,7 @@ interface RpcRequest {
   method: string;
   params: [{ script: { args: string } }];
 }
-type RpcReply = { id?: number; result: unknown } | { error: unknown };
+type RpcReply = { id?: number; result: unknown } | { id?: number; error: unknown };
 
 const accountIndex = (request: RpcRequest) =>
   accountConfig.findIndex((account) => account.lockScript.args === request.params[0].script.args);
@@ -223,6 +223,7 @@ describe('accounts --network and --with-balance', () => {
     ['a capacity without digits', { result: { capacity: '0x' } }, 'no valid capacity'],
     ['a capacity that is not hex', { result: { capacity: 100 } }, 'no valid capacity'],
     ['a reply to another request', { id: 999, ...capacity(5) }, 'invalid RPC response'],
+    ['an RPC error for another request', { id: 999, ...rpcError }, 'invalid RPC response'],
   ])('reports %s for one account as unavailable, not as 0', async (_name, failure, reason) => {
     reply = (request) => (accountIndex(request) === 7 ? failure : capacity(1));
 
@@ -310,6 +311,20 @@ describe('accounts --network and --with-balance', () => {
     expect(process.exitCode).toBe(1);
     expect(stderr).toMatch(/Failed to query account balances on TESTNET: RPC error$/m);
     expect(stdout + stderr).not.toContain('secret');
+  });
+
+  it('reports the HTTP status without waiting for the body of a failed response', async () => {
+    const server = http.createServer((_req, res) => {
+      res.writeHead(503);
+      res.write('never finished');
+    });
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    mockRpcUrls.testnet = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+    await run('--network', 'testnet', '--with-balance');
+    expect(process.exitCode).toBe(1);
+    expect(stderr).toContain('Failed to query account balances on TESTNET: HTTP status 503');
   });
 
   it('rejects an unknown network', async () => {
