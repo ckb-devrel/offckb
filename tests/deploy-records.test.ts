@@ -376,6 +376,61 @@ describe('deployment.toml relative paths', () => {
       );
       const legacyRelRead = readDeploymentTomlInPath(legacyRelToml, proj).cells[0].location.file;
       expect(fs.readFileSync(legacyRelRead, 'utf8')).toBe('legacy-physical-right');
+
+      // D) Composed fixture 1: directory alias `shortcut` -> build/sub + parent traversal + checkout-local
+      // file alias `build/counter.bc` -> external cache. Stored spelling must be `build/counter.bc`.
+      const projD = path.join(baseDir, 'proj-d');
+      fs.mkdirSync(path.join(projD, 'build', 'sub'), { recursive: true });
+      fs.symlinkSync(path.join(projD, 'build', 'sub'), path.join(projD, 'shortcut'), 'dir');
+      const cacheD1 = path.join(baseDir, 'cache-d-one');
+      fs.mkdirSync(cacheD1, { recursive: true });
+      fs.writeFileSync(path.join(cacheD1, 'counter.bc'), 'composed1-cache-one');
+      fs.symlinkSync(path.join(cacheD1, 'counter.bc'), path.join(projD, 'build', 'counter.bc'));
+
+      const composed1Toml = path.join(baseDir, 'composed1.toml');
+      const composed1Input = path.join(projD, 'shortcut') + path.sep + '..' + path.sep + 'counter.bc';
+      generateDeploymentTomlInPath(
+        { name: 'counter', binFilePath: composed1Input, enableTypeId: false, lockScript: LOCK_SCRIPT },
+        composed1Toml,
+        projD,
+      );
+      const stored1 = (
+        toml.parse(fs.readFileSync(composed1Toml, 'utf8')) as unknown as { cells: { location: { file: string } }[] }
+      ).cells[0].location.file;
+      expect(stored1).toBe('build/counter.bc');
+
+      const projD2 = path.join(baseDir, 'proj-d-relocated');
+      fs.mkdirSync(path.join(projD2, 'build'), { recursive: true });
+      const cacheD2 = path.join(baseDir, 'cache-d-two');
+      fs.mkdirSync(cacheD2, { recursive: true });
+      fs.writeFileSync(path.join(cacheD2, 'counter.bc'), 'composed1-cache-two');
+      fs.symlinkSync(path.join(cacheD2, 'counter.bc'), path.join(projD2, 'build', 'counter.bc'));
+      const read1 = readDeploymentTomlInPath(composed1Toml, projD2).cells[0].location.file;
+      expect(fs.readFileSync(read1, 'utf8')).toBe('composed1-cache-two');
+
+      // E) Composed fixture 2: `build/debug/../coin.bc` normalizes to `build/coin.bc` and stores the
+      // normalized spelling so a checkout WITHOUT `build/debug` can still open the artifact.
+      const projE = path.join(baseDir, 'proj-e');
+      fs.mkdirSync(path.join(projE, 'build', 'debug'), { recursive: true });
+      fs.writeFileSync(path.join(projE, 'build', 'coin.bc'), 'composed2-coin');
+
+      const composed2Toml = path.join(baseDir, 'composed2.toml');
+      const composed2Input = path.join(projE, 'build') + path.sep + 'debug' + path.sep + '..' + path.sep + 'coin.bc';
+      generateDeploymentTomlInPath(
+        { name: 'coin', binFilePath: composed2Input, enableTypeId: false, lockScript: LOCK_SCRIPT },
+        composed2Toml,
+        projE,
+      );
+      const stored2 = (
+        toml.parse(fs.readFileSync(composed2Toml, 'utf8')) as unknown as { cells: { location: { file: string } }[] }
+      ).cells[0].location.file;
+      expect(stored2).toBe('build/coin.bc');
+
+      const projE2 = path.join(baseDir, 'proj-e-relocated-no-debug');
+      fs.mkdirSync(path.join(projE2, 'build'), { recursive: true });
+      fs.writeFileSync(path.join(projE2, 'build', 'coin.bc'), 'composed2-coin-checkout2');
+      const read2 = readDeploymentTomlInPath(composed2Toml, projE2).cells[0].location.file;
+      expect(fs.readFileSync(read2, 'utf8')).toBe('composed2-coin-checkout2');
     } finally {
       fs.rmSync(baseDir, { recursive: true, force: true });
     }

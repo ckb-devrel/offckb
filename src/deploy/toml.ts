@@ -72,25 +72,43 @@ export function generateDeploymentTomlInPath(
   const physicalBaseDir = tryRealpathNative(baseDir) ?? baseDirClean;
   const physicalArtifact = tryRealpathNative(joinedInput) ?? path.resolve(physicalBaseDir, rawInput);
 
-  // Prefer a project-relative alias (file OR directory alias like build/current/counter.bc) whenever
-  // BOTH its OS traversal and its lexical resolution reach the exact same selected physical file.
-  // When lexical resolution changes identity (e.g. `symlink/..`), fall back to physical relative path.
+  // Candidate 1: the NORMALIZED spelling of the project-relative candidate alias, when it passes
+  // both identity checks (OS traversal and lexical resolution reach the selected physical file).
+  // Using the normalized spelling avoids keeping a redundant `debug/..` segment in the record.
   const foundSuffix = projectRelativeSuffix(joinedInput, physicalBaseDir);
   const rawCandidateRel =
     foundSuffix ??
     (path.isAbsolute(rawInput)
       ? path.relative(physicalBaseDir, physicalArtifact)
       : rawInput.replace(/^(?:\.[/\\])+/, ''));
-  const candidateAliasRel = rawCandidateRel.replace(/\//g, path.sep);
+  const normalizedCandidateRel = path.normalize(rawCandidateRel.replace(/\//g, path.sep));
+
+  const matchesPhysicalArtifact = (relCandidate: string): boolean =>
+    isRelativePathString(relCandidate) &&
+    tryRealpathNative(physicalBaseDir + path.sep + relCandidate) === physicalArtifact &&
+    tryRealpathNative(path.resolve(physicalBaseDir, relCandidate)) === physicalArtifact;
+
+  // Candidate 2: original basename joined onto the physically resolved parent directory relative to
+  // the project root (e.g. `shortcut/../counter.bc` where `shortcut` -> `build/sub` yields `build/counter.bc`),
+  // preserving checkout-local aliases when `shortcut/..` cannot be collapsed lexically.
+  const sepIndex = Math.max(joinedInput.lastIndexOf('/'), joinedInput.lastIndexOf('\\'));
+  const rawParent = sepIndex > 0 ? joinedInput.slice(0, sepIndex) : path.parse(joinedInput).root;
+  const entryName = sepIndex >= 0 ? joinedInput.slice(sepIndex + 1) : path.basename(joinedInput);
+  const resolvedParent = tryRealpathNative(rawParent);
+  const parentAliasRel = resolvedParent ? path.join(path.relative(physicalBaseDir, resolvedParent), entryName) : '';
 
   const physicalFallbackRel = path.relative(physicalBaseDir, physicalArtifact);
   let chosenRel = physicalFallbackRel;
-  if (
-    isRelativePathString(candidateAliasRel) &&
-    tryRealpathNative(physicalBaseDir + path.sep + candidateAliasRel) === physicalArtifact &&
-    tryRealpathNative(path.resolve(physicalBaseDir, candidateAliasRel)) === physicalArtifact
+  if (matchesPhysicalArtifact(normalizedCandidateRel)) {
+    chosenRel = normalizedCandidateRel;
+  } else if (
+    parentAliasRel.length > 0 &&
+    parentAliasRel !== '..' &&
+    !parentAliasRel.startsWith('..' + path.sep) &&
+    isRelativePathString(parentAliasRel) &&
+    tryRealpathNative(physicalBaseDir + path.sep + parentAliasRel) === physicalArtifact
   ) {
-    chosenRel = candidateAliasRel;
+    chosenRel = parentAliasRel;
   }
 
   const storedBinFilePath =
