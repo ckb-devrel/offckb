@@ -44,6 +44,7 @@ export function getScriptInfoFrom(recipe: DeploymentRecipe) {
   const scriptsInfo: ScriptInfo = {
     codeHash: (firstCell.typeId ? firstCell.typeId : firstCell.dataHash) as `0x${string}`,
     hashType: firstCell.typeId ? 'type' : 'data2',
+    dataHash: firstCell.dataHash as `0x${string}`,
     cellDeps: !isDepCode
       ? [
           {
