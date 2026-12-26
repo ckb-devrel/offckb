@@ -263,6 +263,25 @@ describe('deploy command Phase 0 guardrails and filtering', () => {
     }
   });
 
+  it('deploy() preserves physical bytes for a relative --target containing symlink and ..', async () => {
+    if (process.platform === 'win32') return;
+    fs.mkdirSync(path.join(tmpDir, 'realA', 'sub'), { recursive: true });
+    fs.symlinkSync(path.join(tmpDir, 'realA', 'sub'), path.join(tmpDir, 'link'), 'dir');
+    fs.writeFileSync(path.join(tmpDir, 'contract.bc'), Buffer.from('wrong-bytes'));
+    fs.writeFileSync(path.join(tmpDir, 'realA', 'contract.bc'), Buffer.from('right-bytes'));
+
+    const prevCwd = process.cwd();
+    process.chdir(tmpDir);
+    try {
+      await deploy({ network: Network.devnet, target: 'link/../contract.bc', privkey: CUSTOM_KEY, yes: true });
+    } finally {
+      process.chdir(prevCwd);
+    }
+    const passedPaths = mockDeployBinaries.mock.calls[0][1] as string[];
+    expect(passedPaths).toHaveLength(1);
+    expect(fs.readFileSync(passedPaths[0], 'utf8')).toBe('right-bytes');
+  });
+
   it('fails preflight readability before prompting or broadcasting any batch transactions', async () => {
     fs.writeFileSync(path.join(tmpDir, 'a.bc'), Buffer.from([1]));
     fs.writeFileSync(path.join(tmpDir, 'b.bc'), Buffer.from([2]));

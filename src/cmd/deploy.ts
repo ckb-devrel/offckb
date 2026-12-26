@@ -77,7 +77,8 @@ export async function deploy(
   const output = opt.output ?? './deployment';
 
   const outputFolder = isAbsolutePath(output) ? output : path.resolve(process.cwd(), output);
-  const binFilesOrFolder = isAbsolutePath(targetFolder) ? targetFolder : path.resolve(process.cwd(), targetFolder);
+  // Preserve OS path resolution (`symlink/..`) for target by avoiding lexical path.resolve collapsing.
+  const binFilesOrFolder = isAbsolutePath(targetFolder) ? targetFolder : process.cwd() + path.sep + targetFolder;
   const { selected: binPaths, skipped } = selectDeployArtifacts(binFilesOrFolder, {
     only: opt.only,
     exclude: opt.exclude,

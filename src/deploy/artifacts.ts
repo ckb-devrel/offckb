@@ -184,11 +184,13 @@ export function selectDeployArtifacts(
   const targetStat = fs.statSync(targetPath);
   const isDirScan = targetStat.isDirectory();
   const baseDir = isDirScan ? targetPath : path.dirname(targetPath);
+  // Concatenate without path.join/path.resolve so `symlink/..` in targetPath is resolved by the OS,
+  // not collapsed lexically before opening/reading entries.
   const candidates = isDirScan
     ? fs
         .readdirSync(targetPath)
         .sort()
-        .map((name) => path.join(targetPath, name))
+        .map((name) => targetPath + path.sep + name)
     : [targetPath];
 
   const selected: string[] = [];

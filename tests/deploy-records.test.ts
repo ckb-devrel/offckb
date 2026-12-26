@@ -162,6 +162,80 @@ describe('deployment.toml relative paths', () => {
       const resolved2 = readDeploymentTomlInPath(tomlPath, checkout2).cells[0].location.file;
       expect(resolved2).toBe(path.join(checkout2, 'build', 'current-contract'));
       expect(fs.readFileSync(resolved2, 'utf8')).toBe('cache-two');
+
+      // 3) Legacy local absolute path with symlink/.. is preserved verbatim on read
+      const legacyTomlPath = path.join(project, 'legacy-abs.toml');
+      const legacyAbsRaw = project + path.sep + 'link' + path.sep + '..' + path.sep + 'artifact.bc';
+      fs.writeFileSync(
+        legacyTomlPath,
+        toml.stringify({
+          cells: [{ name: 'legacy', enable_type_id: false, location: { file: legacyAbsRaw } }],
+          lock: { code_hash: LOCK_SCRIPT.codeHash, args: LOCK_SCRIPT.args, hash_type: LOCK_SCRIPT.hashType },
+        } as never),
+      );
+      const legacyRead = readDeploymentTomlInPath(legacyTomlPath, project).cells[0].location.file;
+      expect(legacyRead).toBe(legacyAbsRaw); // stored spelling unchanged (no path.normalize collapse)
+      expect(fs.readFileSync(legacyRead, 'utf8')).toBe('physical-right-file');
+
+      // 4) Combined root alias + artifact symlink + sibling artifact outside project, relocated to another workspace
+      const ws1 = path.join(baseDir, 'ws-one');
+      fs.mkdirSync(path.join(ws1, 'proj', 'build'), { recursive: true });
+      fs.symlinkSync(path.join(ws1, 'proj'), path.join(ws1, 'proj-alias'), 'dir');
+      fs.mkdirSync(path.join(ws1, 'shared'), { recursive: true });
+      fs.writeFileSync(path.join(ws1, 'shared', 'sibling.bc'), 'sibling-one');
+      const ws1Cache = path.join(baseDir, 'ws-one-cache');
+      fs.mkdirSync(ws1Cache, { recursive: true });
+      fs.writeFileSync(path.join(ws1Cache, 'code.bc'), 'ws-one-cache-code');
+      fs.symlinkSync(path.join(ws1Cache, 'code.bc'), path.join(ws1, 'proj', 'build', 'current'));
+
+      // Root alias + artifact symlink: keep portable in-project alias `build/current` (not physical cache path)
+      const tomlAlias = path.join(ws1, 'alias.toml');
+      generateDeploymentTomlInPath(
+        {
+          name: 'cur',
+          binFilePath: path.join(ws1, 'proj-alias', 'build', 'current'),
+          enableTypeId: false,
+          lockScript: LOCK_SCRIPT,
+        },
+        tomlAlias,
+        path.join(ws1, 'proj'),
+      );
+      expect(
+        (toml.parse(fs.readFileSync(tomlAlias, 'utf8')) as unknown as { cells: { location: { file: string } }[] })
+          .cells[0].location.file,
+      ).toBe('build/current');
+
+      // Sibling artifact via root-alias parent + `..`: consistent physical relative path `../shared/sibling.bc`
+      const tomlSibling = path.join(ws1, 'sibling.toml');
+      const siblingInput =
+        path.join(ws1, 'proj-alias') + path.sep + '..' + path.sep + 'shared' + path.sep + 'sibling.bc';
+      generateDeploymentTomlInPath(
+        { name: 'sibling', binFilePath: siblingInput, enableTypeId: false, lockScript: LOCK_SCRIPT },
+        tomlSibling,
+        path.join(ws1, 'proj'),
+      );
+      const siblingStored = (
+        toml.parse(fs.readFileSync(tomlSibling, 'utf8')) as unknown as { cells: { location: { file: string } }[] }
+      ).cells[0].location.file;
+      expect(siblingStored).toBe('../shared/sibling.bc');
+
+      // Relocate to ws-two with different cache location and contents: both records remain portable
+      const ws2 = path.join(baseDir, 'ws-two');
+      fs.mkdirSync(path.join(ws2, 'proj', 'build'), { recursive: true });
+      fs.symlinkSync(path.join(ws2, 'proj'), path.join(ws2, 'proj-alias'), 'dir');
+      fs.mkdirSync(path.join(ws2, 'shared'), { recursive: true });
+      fs.writeFileSync(path.join(ws2, 'shared', 'sibling.bc'), 'sibling-two');
+      const ws2Cache = path.join(baseDir, 'ws-two-cache');
+      fs.mkdirSync(ws2Cache, { recursive: true });
+      fs.writeFileSync(path.join(ws2Cache, 'code.bc'), 'ws-two-cache-code');
+      fs.symlinkSync(path.join(ws2Cache, 'code.bc'), path.join(ws2, 'proj', 'build', 'current'));
+
+      expect(
+        fs.readFileSync(readDeploymentTomlInPath(tomlAlias, path.join(ws2, 'proj')).cells[0].location.file, 'utf8'),
+      ).toBe('ws-two-cache-code');
+      expect(
+        fs.readFileSync(readDeploymentTomlInPath(tomlSibling, path.join(ws2, 'proj')).cells[0].location.file, 'utf8'),
+      ).toBe('sibling-two');
     } finally {
       fs.rmSync(baseDir, { recursive: true, force: true });
     }

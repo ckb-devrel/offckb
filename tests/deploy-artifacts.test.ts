@@ -167,21 +167,29 @@ describe('selectDeployArtifacts', () => {
   });
 
   it('treats unmatched [ literally in both comma splitting and glob matching for --only and --exclude', () => {
-    fs.writeFileSync(path.join(tmpDir, 'weird-[name'), 'literal bracket file');
-    fs.writeFileSync(path.join(tmpDir, 'other.bc'), Buffer.from([1]));
-    fs.writeFileSync(path.join(tmpDir, 'third.bc'), Buffer.from([2]));
+    // Otherwise-selected .bc fixtures with unmatched '[' BEFORE the comma in the pattern
+    fs.writeFileSync(path.join(tmpDir, 'weird-[a.bc'), Buffer.from([1, 2, 3]));
+    fs.writeFileSync(path.join(tmpDir, 'other.bc'), Buffer.from([4]));
+    fs.writeFileSync(path.join(tmpDir, 'third.bc'), Buffer.from([5]));
 
-    // Include parity: comma-separated vs repeated --only flags produce identical selection
-    const includeList = selectDeployArtifacts(tmpDir, { only: ['weird-[name, other.bc'] });
-    const includeRepeated = selectDeployArtifacts(tmpDir, { only: ['weird-[name', 'other.bc'] });
-    expect(includeList.selected.map((p) => path.basename(p)).sort()).toEqual(['other.bc', 'weird-[name']);
-    expect(includeList.selected).toEqual(includeRepeated.selected);
+    // Control: default scan selects all .bc files including the bracket-named one
+    expect(selectDeployArtifacts(tmpDir).selected.map((p) => path.basename(p))).toEqual([
+      'other.bc',
+      'third.bc',
+      'weird-[a.bc',
+    ]);
 
-    // Exclude parity with unmatched '[' on .bc files
-    const excludeList = selectDeployArtifacts(tmpDir, { exclude: ['other.bc, weird-[name'] });
-    const excludeRepeated = selectDeployArtifacts(tmpDir, { exclude: ['other.bc', 'weird-[name'] });
+    // Exclude parity: comma-list with unmatched bracket before comma vs repeated flags
+    const excludeList = selectDeployArtifacts(tmpDir, { exclude: ['weird-[a.bc, other.bc'] });
+    const excludeRepeated = selectDeployArtifacts(tmpDir, { exclude: ['weird-[a.bc', 'other.bc'] });
     expect(excludeList.selected.map((p) => path.basename(p))).toEqual(['third.bc']);
     expect(excludeList.selected).toEqual(excludeRepeated.selected);
+
+    // Include parity with unmatched bracket before comma
+    const includeList = selectDeployArtifacts(tmpDir, { only: ['weird-[a.bc, other.bc'] });
+    const includeRepeated = selectDeployArtifacts(tmpDir, { only: ['weird-[a.bc', 'other.bc'] });
+    expect(includeList.selected.map((p) => path.basename(p)).sort()).toEqual(['other.bc', 'weird-[a.bc']);
+    expect(includeList.selected).toEqual(includeRepeated.selected);
   });
 
   it('keeps commas inside bracket glob classes while splitting commas outside brackets', () => {
@@ -221,6 +229,35 @@ describe('selectDeployArtifacts', () => {
     } finally {
       readSpy.mockRestore();
     }
+  });
+
+  it('preserves filesystem identity for relative single-file and absolute directory targets with symlink/..', () => {
+    if (process.platform === 'win32') return;
+    // symlink `link` -> realA/sub, so `link/../...` resolves physically to realA/..., not lexical parent.
+    fs.mkdirSync(path.join(tmpDir, 'realA', 'sub'), { recursive: true });
+    fs.symlinkSync(path.join(tmpDir, 'realA', 'sub'), path.join(tmpDir, 'link'), 'dir');
+
+    const rightSingle = path.join(tmpDir, 'realA', 'single.bc');
+    const wrongSingle = path.join(tmpDir, 'single.bc');
+    fs.writeFileSync(rightSingle, Buffer.from([0xaa]));
+    fs.writeFileSync(wrongSingle, Buffer.from([0xbb]));
+
+    const relTricky = 'link' + path.sep + '..' + path.sep + 'single.bc';
+    const joinedSingle = tmpDir + path.sep + relTricky; // what deploy() now builds without path.resolve
+    const singleResult = selectDeployArtifacts(joinedSingle);
+    expect(singleResult.selected).toHaveLength(1);
+    expect(Array.from(fs.readFileSync(singleResult.selected[0]))).toEqual([0xaa]);
+
+    // Absolute directory path containing symlink + `..`: OS resolves to realA/dir, lexical to tmpDir/dir
+    fs.mkdirSync(path.join(tmpDir, 'realA', 'dir'), { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, 'dir'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'realA', 'dir', 'contract.bc'), Buffer.from([0xcc]));
+    fs.writeFileSync(path.join(tmpDir, 'dir', 'contract.bc'), Buffer.from([0xdd]));
+
+    const trickyDir = tmpDir + path.sep + 'link' + path.sep + '..' + path.sep + 'dir';
+    const dirResult = selectDeployArtifacts(trickyDir);
+    expect(dirResult.selected).toHaveLength(1);
+    expect(Array.from(fs.readFileSync(dirResult.selected[0]))).toEqual([0xcc]);
   });
 
   it('handles broken symlinks gracefully with a skip reason instead of aborting the batch', () => {
