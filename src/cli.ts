@@ -323,16 +323,11 @@ program
   .description('Print account list info')
   .addOption(
     new Option('--network <network>', 'Specify the network to encode addresses for and read balances from')
-      .choices(['devnet', 'testnet', 'mainnet'])
+      .choices(['devnet', 'testnet'])
       .default('devnet'),
   )
   .option('--with-balance', 'Query the spendable CKB balance of each account')
-  .addOption(
-    new Option(
-      '--show-private-keys',
-      'Include built-in dev private keys (default, except on Mainnet or a Mainnet fork)',
-    ),
-  )
+  .addOption(new Option('--show-private-keys', 'Include built-in dev private keys (default, except on a Mainnet fork)'))
   .addOption(
     new Option('--hide-private-keys', 'Omit private keys, e.g. when output is captured in logs').conflicts(
       'showPrivateKeys',

@@ -593,11 +593,11 @@ offckb accounts --hide-private-keys  # omit private keys, e.g. when output goes 
 offckb accounts --network testnet --with-balance
 ```
 
-`--network` accepts `devnet` (default), `testnet` and `mainnet`. `--with-balance` reads each account's spendable balance from that network's RPC: plain CKB only, without cells that hold data or a type script. In `--json` output the balance is `spendableCkb`; an account whose query failed has `balanceError` instead. The command fails if no balance can be read.
+`--network` accepts `devnet` (default) and `testnet`. Mainnet is not supported, because anyone can spend funds sent to these accounts. `--with-balance` reads each account's spendable balance from that network's RPC: plain CKB only, without cells that hold data or a type script. In `--json` output the balance is `spendableCkb`; an account whose query failed has `balanceError` instead. The command fails if no balance can be read.
 
 Starting with v0.5.0, `accounts` prints the built-in public test private keys by default, including in `--json` output. Use `offckb --json accounts --hide-private-keys` to preserve the v0.4 output for automation.
 
-On Mainnet and on a Mainnet fork, `accounts` encodes the same dev lock scripts with the `ckb` address prefix, so private keys are hidden by default there; pass `--show-private-keys` (trusted local terminals only) to print them.
+On a Mainnet fork, `accounts` re-encodes the same dev lock scripts with the `ckb` address prefix, so private keys are hidden by default there; pass `--show-private-keys` (trusted local terminals only) to print them.
 
 On a fork, `accounts` also reports the balances without `--with-balance` once the Indexer is caught up; until then the field is omitted with a warning, and `--with-balance` fails.
 

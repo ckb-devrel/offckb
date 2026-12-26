@@ -10,19 +10,19 @@ const BALANCE_QUERY_CONCURRENCY = 10;
 const BALANCE_QUERY_TIMEOUT_MS = 10000;
 
 export interface AccountsOptions {
-  network?: Network;
+  network?: Network.devnet | Network.testnet;
   withBalance?: boolean;
   showPrivateKeys?: boolean;
   hidePrivateKeys?: boolean;
 }
 
 // The built-in dev keys are public test keys (see account/keys), so print them by default
-// on a local devnet and on Testnet. Mainnet and Mainnet forks encode the same locks as real
-// `ckb1` addresses, so keep the keys behind an explicit --show-private-keys there.
-export function shouldShowPrivateKeys(options: AccountsOptions, usesMainnetAddresses: boolean): boolean {
+// on a local devnet and on Testnet. A Mainnet fork re-encodes the same locks as real `ckb1`
+// addresses, so keep the keys behind an explicit --show-private-keys there.
+export function shouldShowPrivateKeys(options: AccountsOptions, isMainnetFork: boolean): boolean {
   if (options.hidePrivateKeys) return false;
   if (options.showPrivateKeys) return true;
-  return !usesMainnetAddresses;
+  return !isMainnetFork;
 }
 
 // Balance errors end up in logs and exported results. Other error messages can contain the RPC
@@ -47,7 +47,7 @@ function failConnection(error: unknown): never {
   );
 }
 
-function createClient(rpcUrl: string, usesMainnetAddresses: boolean): ccc.Client {
+function createClient(rpcUrl: string, isMainnetFork: boolean): ccc.Client {
   // ccc's own HTTP transport leaves its abort timer running when a request fails, which keeps
   // the CLI open until the timeout.
   const transport = {
@@ -77,7 +77,7 @@ function createClient(rpcUrl: string, usesMainnetAddresses: boolean): ccc.Client
     },
   };
   const config = { url: rpcUrl, fallbacks: [], transport };
-  return usesMainnetAddresses ? new ccc.ClientPublicMainnet(config) : new ccc.ClientPublicTestnet(config);
+  return isMainnetFork ? new ccc.ClientPublicMainnet(config) : new ccc.ClientPublicTestnet(config);
 }
 
 // Has one of the two fields, or neither when balances are not queried.
@@ -104,9 +104,9 @@ export async function accounts(options: AccountsOptions = {}) {
   const network = options.network ?? Network.devnet;
   const settings = readSettings();
   const fork = network === Network.devnet ? readForkState(settings.devnet.configPath) : null;
-  const usesMainnetAddresses = network === Network.mainnet || fork?.source === 'mainnet';
-  const showPrivateKeys = shouldShowPrivateKeys(options, usesMainnetAddresses);
-  const client = createClient(settings[network].rpcUrl, usesMainnetAddresses);
+  const isMainnetFork = fork?.source === 'mainnet';
+  const showPrivateKeys = shouldShowPrivateKeys(options, isMainnetFork);
+  const client = createClient(settings[network].rpcUrl, isMainnetFork);
   const context = fork ? `DEVNET (fork of ${fork.source.toUpperCase()})` : network.toUpperCase();
   const readiness = fork ? await warnIfForkIndexerIsBehind(Network.devnet) : undefined;
   const isForkIndexerReady =
@@ -183,9 +183,9 @@ export async function accounts(options: AccountsOptions = {}) {
     logger.info(details);
   });
 
-  if (!showPrivateKeys && usesMainnetAddresses && !options.hidePrivateKeys) {
+  if (!showPrivateKeys && isMainnetFork && !options.hidePrivateKeys) {
     logger.info(
-      `Private keys are hidden by default on ${fork ? 'a Mainnet fork' : 'Mainnet'}. Use --show-private-keys only in a trusted local terminal.`,
+      'Private keys are hidden by default on a Mainnet fork. Use --show-private-keys only in a trusted local terminal.',
     );
   }
   if (balanceErrors.length > 0) {

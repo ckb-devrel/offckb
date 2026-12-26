@@ -132,16 +132,15 @@ describe('accounts --network and --with-balance', () => {
   });
 
   it.each([
-    ['devnet', 'DEVNET', /^ckt1/],
-    ['testnet', 'TESTNET', /^ckt1/],
-    ['mainnet', 'MAINNET', /^ckb1/],
-  ])('reads all balances on %s in a single command', async (network, context, address) => {
+    ['devnet', 'DEVNET'],
+    ['testnet', 'TESTNET'],
+  ])('reads all balances on %s in a single command', async (network, context) => {
     const result = await runJson('--network', network, '--with-balance');
 
     expect(result).toMatchObject({ ok: true, command: 'accounts', context, forked: false });
     expect(result.accounts).toHaveLength(accountConfig.length);
     result.accounts.forEach((account: Record<string, unknown>, index: number) => {
-      expect(account.address).toMatch(address);
+      expect(account.address).toMatch(/^ckt1/);
       expect(account.spendableCkb).toBe(String(index * 100));
     });
     expect(requests).toHaveLength(accountConfig.length);
@@ -199,20 +198,6 @@ describe('accounts --network and --with-balance', () => {
         lockScript,
       })),
     });
-  });
-
-  it('hides private keys on Mainnet unless asked', async () => {
-    await run('--network', 'mainnet');
-    expect(stdout + stderr).not.toContain(accountConfig[0].privkey);
-    expect(stdout).toContain('hidden by default on Mainnet.');
-    expect(stderr).toContain('Never send real funds to them');
-
-    const hidden = await runJson('--network', 'mainnet');
-    expect(hidden.accounts[0]).not.toHaveProperty('privkey');
-    expect(stderr).toContain('Never send real funds to them');
-
-    const shown = await runJson('--network', 'mainnet', '--show-private-keys');
-    expect(shown.accounts[0].privkey).toBe(accountConfig[0].privkey);
   });
 
   it.each([
@@ -327,11 +312,13 @@ describe('accounts --network and --with-balance', () => {
     expect(stderr).toContain('Failed to query account balances on TESTNET: HTTP status 503');
   });
 
-  it('rejects an unknown network', async () => {
-    await run('--network', 'tesnet');
+  it.each(['mainnet', 'tesnet'])('rejects --network %s', async (network) => {
+    await run('--network', network, '--with-balance');
 
     expect(process.exitCode).toBe(1);
-    expect(stderr).toContain("'tesnet' is invalid");
+    expect(stderr).toContain(`'${network}' is invalid. Allowed choices are devnet, testnet.`);
+    expect(stdout).not.toContain('address');
+    expect(requests).toEqual([]);
   });
 
   it('ignores a forked devnet when a public network is selected', async () => {
