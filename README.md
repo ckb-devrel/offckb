@@ -83,7 +83,7 @@ Commands:
   debug [options]                               Quickly debug transaction with tx-hash
   system-scripts [options]                      Print/Output system scripts of the CKB blockchain
   clean                                         Clean the devnet data, need to stop running the chain first
-  accounts                                      Print account list info
+  accounts [options]                            Print account list info
   deposit [options] [toAddress] [amountInCKB]   Deposit CKB (devnet/testnet) or testnet faucet cWBTC to address
   transfer [options] [toAddress] [amountInCKB]  Transfer CKB tokens to address, only devnet and testnet
   transfer-all [options] [toAddress]            Transfer All CKB tokens to address, only devnet and testnet
@@ -689,11 +689,18 @@ On a pure OffCKB devnet, OffCKB comes with 20 pre-funded accounts, each initiali
 ```sh
 offckb accounts                      # prints address, private key, pubkey and lock script
 offckb accounts --hide-private-keys  # omit private keys, e.g. when output goes to logs
+
+# print the addresses of another network and query each account's balance there
+offckb accounts --network testnet --with-balance
 ```
+
+`--network` accepts `devnet` (default) and `testnet`. Mainnet is not supported, because anyone can spend funds sent to these accounts. `--with-balance` reads each account's spendable balance from that network's RPC: plain CKB only, without cells that hold data or a type script. In `--json` output the balance is `spendableCkb`; an account whose query failed has `balanceError` instead. The command fails if no balance can be read.
 
 Starting with v0.5.0, `accounts` prints the built-in public test private keys by default, including in `--json` output. Use `offckb --json accounts --hide-private-keys` to preserve the v0.4 output for automation.
 
-On a Mainnet fork, `accounts` re-encodes the same dev lock scripts with the `ckb` address prefix, so private keys are hidden by default there; pass `--show-private-keys` (trusted local terminals only) to print them. Once the Indexer is caught up it also reports each account's spendable pure-CKB balance; until then the field is omitted with a warning.
+On a Mainnet fork, `accounts` re-encodes the same dev lock scripts with the `ckb` address prefix, so private keys are hidden by default there; pass `--show-private-keys` (trusted local terminals only) to print them.
+
+On a fork, `accounts` also reports the balances without `--with-balance` once the Indexer is caught up; until then the field is omitted with a warning, and `--with-balance` fails.
 
 - All private keys are stored in the `account/keys` file.
 - Detailed information for each account is recorded in `account/account.json`.

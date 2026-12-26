@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { Command, CommanderError, InvalidArgumentError, Option, Argument } from 'commander';
 import { startNode, stopNode } from './cmd/node';
-import { accounts } from './cmd/accounts';
+import { accounts, AccountsOptions } from './cmd/accounts';
 import { clean } from './cmd/clean';
 import { setUTF8EncodingForWindows } from './util/encoding';
 import { DepositOptions, deposit } from './cmd/deposit';
@@ -329,16 +329,22 @@ program
   .description('Reset the devnet (deletes data); stop the chain first')
   .option('-d, --data', 'Delete chain and Fiber stores, keep configs, accounts and keys')
   .action((options: { data?: boolean }) => clean(options));
-program
+const accountsCommand = program
   .command('accounts')
   .description('Print account list info')
+  .addOption(
+    new Option('--network <network>', 'Specify the network to encode addresses for and read balances from')
+      .choices(['devnet', 'testnet'])
+      .default('devnet'),
+  )
+  .option('--with-balance', 'Query the spendable CKB balance of each account')
   .addOption(new Option('--show-private-keys', 'Include built-in dev private keys (default, except on a Mainnet fork)'))
   .addOption(
     new Option('--hide-private-keys', 'Omit private keys, e.g. when output is captured in logs').conflicts(
       'showPrivateKeys',
     ),
   )
-  .action(async (options) => {
+  .action(async (options: AccountsOptions) => {
     await accounts(options);
   });
 
@@ -532,6 +538,9 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
       return;
     }
     configureCommanderErrors(program);
+    // runCli is reusable: an earlier invocation must not select a later one's network or balance query.
+    accountsCommand.setOptionValueWithSource('network', 'devnet', 'default');
+    accountsCommand.setOptionValueWithSource('withBalance', undefined, 'default');
     await program.parseAsync(normalizedArgv);
     if (
       !invocation.delegated() &&
