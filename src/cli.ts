@@ -344,10 +344,27 @@ program
 
 program
   .command('deposit [toAddress] [amountInCKB]')
-  .description('Deposit CKB tokens to address, only devnet and testnet')
+  .description('Deposit CKB (devnet/testnet) or testnet faucet cWBTC to address')
   .option('--network <network>', 'Specify the network to deposit to', 'devnet')
+  .addOption(new Option('--asset <asset>', 'Faucet asset to claim on testnet').choices(['ckb', 'cwbtc']).default('ckb'))
+  .option(
+    '--faucet-url <url>',
+    'Override the testnet faucet base URL (default: $OFFCKB_FAUCET_URL or https://faucet-new.nervos.org)',
+  )
+  .option(
+    '--timeout <seconds>',
+    'Overall timeout in seconds to wait for testnet faucet claim confirmation',
+    (value: string) => {
+      const seconds = Number(value);
+      if (!Number.isFinite(seconds) || seconds <= 0) {
+        throw new InvalidArgumentError('--timeout must be a positive number of seconds');
+      }
+      return seconds;
+    },
+    300,
+  )
   .option('-r, --proxy-rpc', 'Use Proxy RPC to connect to blockchain')
-  .action(async (toAddress: string, amountInCKB: string, options: DepositOptions) => {
+  .action(async (toAddress: string, amountInCKB: string | undefined, options: DepositOptions) => {
     await deposit(toAddress, amountInCKB, options);
   });
 
