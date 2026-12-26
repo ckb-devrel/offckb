@@ -342,12 +342,14 @@ To uninstall, run `offckb plugin remove ckb-debugger`; it removes the managed bi
 Print all the predefined Scripts for the local blockchain:
 
 ```sh
-offckb system-scripts --list
+offckb system-scripts
 ```
 
-Export options:
+Add `--network testnet` or `--network mainnet` to print the Scripts of a public network instead.
 
-- Lumos format
+Export options (`lumos` and `ccc` print plain JSON, so the output can be piped or redirected):
+
+- Lumos format:
 
 ```sh
 offckb system-scripts --export-style lumos
@@ -362,7 +364,14 @@ offckb system-scripts --export-style ccc
 - Save to a JSON file:
 
 ```sh
+# Scripts of all networks, keyed by devnet, testnet and mainnet
 offckb system-scripts --output <output-file-path>
+
+# Scripts of a single network
+offckb system-scripts --network testnet --output <output-file-path>
+
+# A single network in CCC or Lumos format (devnet unless --network is given)
+offckb system-scripts --network devnet --export-style ccc --output <output-file-path>
 ```
 
 ### 6. Tweak Devnet Config {#tweak-devnet-config}

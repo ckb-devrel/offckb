@@ -18,12 +18,15 @@ export function genSystemScripts(): NetworkSystemScripts | null {
   return null;
 }
 
-export function genSystemScriptsJsonFile(filePath: string) {
+export function writeJsonFile(filePath: string, data: unknown) {
   let outputFilePath = filePath;
   if (!isAbsolutePath(filePath)) {
     outputFilePath = path.resolve(process.cwd(), filePath);
   }
-  const scripts = genSystemScripts();
   fs.mkdirSync(path.dirname(outputFilePath), { recursive: true });
-  fs.writeFileSync(outputFilePath, JSON.stringify(scripts, null, 2));
+  fs.writeFileSync(outputFilePath, JSON.stringify(data, null, 2));
+}
+
+export function genSystemScriptsJsonFile(filePath: string) {
+  writeJsonFile(filePath, genSystemScripts());
 }
