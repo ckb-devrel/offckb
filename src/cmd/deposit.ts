@@ -39,6 +39,7 @@ const PUDGE_EXPLORER_BASE_URL = 'https://testnet.explorer.nervos.org';
 const OFFCKB_VERSION = require('../../package.json').version as string;
 
 class OverallDeadlineError extends Error {}
+class PerRequestTimeoutError extends Error {}
 class FaucetTerminalError extends Error {}
 class BodyReadError extends Error {
   constructor(
@@ -46,7 +47,7 @@ class BodyReadError extends Error {
     public readonly statusText: string,
     causeMessage: string,
   ) {
-    super(`failed to read HTTP ${status} response body: ${causeMessage}`);
+    super(`HTTP ${status} response body read failed: ${causeMessage}`);
   }
 }
 
@@ -59,6 +60,7 @@ interface FaucetConfig {
 
 interface FaucetClaimStatus {
   id: number;
+  asset?: string;
   status: string;
   batch_status?: string | null;
   tx_hash?: string | null;
@@ -70,6 +72,7 @@ interface FaucetResponse {
   statusText: string;
   text: string;
   json: Record<string, unknown> | undefined;
+  bodyUnreadable?: boolean;
 }
 
 export async function deposit(
@@ -232,6 +235,7 @@ async function depositFromTestnetFaucet(
     baseUrl,
     claimId,
     requestId,
+    asset,
     pollIntervalMs,
     deadline,
     timeoutMs / 1000,
@@ -345,7 +349,7 @@ async function runWithBudget<T>(
       if (isOverallBudget) {
         reject(new OverallDeadlineError(`overall timeout reached during ${label}`));
       } else {
-        reject(new Error(`${label} timed out`));
+        reject(new PerRequestTimeoutError(`${label} timed out`));
       }
     }, budgetMs);
   });
@@ -371,27 +375,50 @@ async function fetchFaucetResponse(
   const budgetMs = Math.min(capMs, remainingMs);
   const isOverallBudget = remainingMs <= capMs;
 
-  const result = await runWithBudget(
-    async (signal) => {
-      const res = await Request.fetch(url, {
-        method,
-        headers: faucetHeaders(),
-        ...(body !== undefined ? { body } : {}),
-        signal,
-      });
-      try {
-        const text = await res.text();
-        return { status: res.status, statusText: res.statusText, text };
-      } catch (error) {
-        throw new BodyReadError(res.status, res.statusText, (error as Error).message);
-      }
-    },
-    budgetMs,
-    isOverallBudget,
-    `${method} ${url}`,
-  );
+  let responseMeta: { status: number; statusText: string } | undefined;
 
-  return { ...result, json: tryParseJson(result.text) };
+  try {
+    const result = await runWithBudget(
+      async (signal) => {
+        const res = await Request.fetch(url, {
+          method,
+          headers: faucetHeaders(),
+          ...(body !== undefined ? { body } : {}),
+          signal,
+        });
+        responseMeta = { status: res.status, statusText: res.statusText };
+        try {
+          const text = await res.text();
+          return { status: res.status, statusText: res.statusText, text, bodyUnreadable: false };
+        } catch (error) {
+          throw new BodyReadError(res.status, res.statusText, (error as Error).message);
+        }
+      },
+      budgetMs,
+      isOverallBudget,
+      `${method} ${url}`,
+    );
+
+    return { ...result, json: tryParseJson(result.text) };
+  } catch (error) {
+    // Headers were already received: never lose a known non-200 status to body errors or body timeouts.
+    if (
+      responseMeta &&
+      responseMeta.status !== 200 &&
+      (error instanceof BodyReadError ||
+        error instanceof OverallDeadlineError ||
+        error instanceof PerRequestTimeoutError)
+    ) {
+      return {
+        status: responseMeta.status,
+        statusText: responseMeta.statusText,
+        text: '',
+        json: undefined,
+        bodyUnreadable: true,
+      };
+    }
+    throw error;
+  }
 }
 
 function isValidConfirmedTxHash(txHash: string, isMock: boolean): boolean {
@@ -414,7 +441,8 @@ function isRetryablePostStatus(res: FaucetResponse): boolean {
 function formatHttpError(res: FaucetResponse): string {
   const code = typeof res.json?.error === 'string' ? (res.json.error as string) : undefined;
   const detail = typeof res.json?.detail === 'string' ? (res.json.detail as string) : undefined;
-  const reason = detail || truncateBody(res.text) || res.statusText || 'unknown error';
+  const base = detail || (res.bodyUnreadable ? undefined : truncateBody(res.text)) || res.statusText || 'unknown error';
+  const reason = res.bodyUnreadable && !detail ? `${base} (response body unavailable)` : base;
   return `HTTP ${res.status}${code ? ` (${code})` : ''}: ${reason}`;
 }
 
@@ -506,22 +534,9 @@ async function submitFaucetClaim(
             `The claim may still be processed by the server; do NOT submit a new request immediately. Check ${webClaimUrl} manually.`,
         );
       }
-      if (error instanceof BodyReadError) {
-        // Status is already known; preserve non-retryable statuses (e.g. 400/409/429) instead of retrying.
-        lastFailure =
-          formatHttpError({
-            status: error.status,
-            statusText: error.statusText,
-            text: '',
-            json: undefined,
-          }) + ` (${error.message})`;
-        if (!isRetryablePostStatus({ status: error.status, statusText: error.statusText, text: '', json: undefined })) {
-          const quotaHint = error.status === 429 ? ` Shared quota/cooldown details and web claims: ${webClaimUrl}` : '';
-          throw new FaucetTerminalError(`faucet claim request failed (${asset}): ${lastFailure}.${quotaHint}`);
-        }
-      } else {
-        lastFailure = (error as Error).message;
-      }
+      // HTTP 200 body-read failures (and ambiguous transport errors) retry with the same request_id;
+      // non-200 statuses were already normalized into FaucetResponse by fetchFaucetResponse.
+      lastFailure = (error as Error).message;
     }
 
     if (attempt < POST_RETRY_BACKOFF_MS.length) {
@@ -552,6 +567,7 @@ async function pollFaucetClaim(
   baseUrl: string,
   claimId: number,
   requestId: string,
+  asset: FaucetAsset,
   pollIntervalMs: number,
   deadline: number,
   timeoutSeconds: number,
@@ -604,6 +620,16 @@ async function pollFaucetClaim(
         if (!data || typeof data.status !== 'string') {
           logger.info(`Ignoring malformed faucet status response for claim #${claimId}; retrying...`);
         } else {
+          if (data.id != null && Number(data.id) !== claimId) {
+            throw new FaucetTerminalError(
+              `faucet status response claim id mismatch: expected #${claimId}, got ${JSON.stringify(data.id)} (requestId=${requestId})`,
+            );
+          }
+          if (typeof data.asset === 'string' && data.asset !== asset) {
+            throw new FaucetTerminalError(
+              `faucet status response asset mismatch for claim #${claimId}: expected ${asset}, got ${data.asset} (requestId=${requestId})`,
+            );
+          }
           if (data.status !== lastStatus || (data.batch_status ?? null) !== (lastBatchStatus ?? null)) {
             logger.info(`Claim #${claimId} status: ${data.status}, batch_status: ${data.batch_status ?? 'null'}`);
           }

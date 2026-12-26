@@ -68,19 +68,26 @@ interface MockRouteOptions {
 
 function setupMockFetch(opts: MockRouteOptions = {}) {
   const postQueue = [...(opts.postResponses ?? [fakeResponse(200, { id: 123, status: 'queued', deduped: false })])];
-  const pollQueue = [...(opts.polls ?? [fakeResponse(200, confirmedClaim())])];
+  const pollQueue = [...(opts.polls ?? [])];
+  let lastClaimId = 123;
+  let lastAsset = 'ckb';
 
-  mockFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
+  mockFetch.mockImplementation(async (url: string, init?: { method?: string; body?: string }) => {
     if (url.endsWith('/api/config')) {
       return fakeResponse(opts.configStatus ?? 200, opts.config ?? CONFIG_OK);
     }
     if (init?.method === 'POST') {
       const next = postQueue.length > 1 ? postQueue.shift()! : postQueue[0];
       if (next instanceof Error) throw next;
+      const payload = JSON.parse(String(init.body ?? '{}')) as { asset?: string };
+      if (payload.asset) lastAsset = payload.asset;
       return next;
     }
-    const next = pollQueue.length > 1 ? pollQueue.shift()! : pollQueue[0];
-    return next;
+    if (pollQueue.length > 0) {
+      const next = pollQueue.length > 1 ? pollQueue.shift()! : pollQueue[0];
+      return next;
+    }
+    return fakeResponse(200, confirmedClaim({ id: lastClaimId, asset: lastAsset }));
   });
 }
 
@@ -571,7 +578,12 @@ describe('deposit command', () => {
         offsetMs = 10_050;
         return fakeResponse(
           200,
-          confirmedClaim({ status: 'failed', batch_status: 'rejected', rejection_reason: 'batch rejected on-chain' }),
+          confirmedClaim({
+            id: 55,
+            status: 'failed',
+            batch_status: 'rejected',
+            rejection_reason: 'batch rejected on-chain',
+          }),
         );
       });
 
@@ -644,10 +656,111 @@ describe('deposit command', () => {
         return fakeResponse(200, confirmedClaim());
       });
 
-      await expect(deposit(ADDR, undefined, { network: Network.testnet })).rejects.toThrow(
-        /HTTP 429.*body stream reset/,
-      );
+      await expect(deposit(ADDR, undefined, { network: Network.testnet })).rejects.toThrow(/HTTP 429/);
       expect(callsTo('/api/claims', 'POST')).toHaveLength(1);
+    });
+
+    it('treats unreadable HTTP 200 POST body as ambiguous: retries same request_id, then reports uncertainty', async () => {
+      jest.useFakeTimers();
+      const badBody = {
+        status: 200,
+        statusText: 'OK',
+        text: async () => {
+          throw new Error('stream interrupted');
+        },
+      };
+      setupMockFetch({
+        postResponses: [badBody, fakeResponse(200, { id: 321, status: 'queued', deduped: true })],
+        polls: [fakeResponse(200, confirmedClaim({ id: 321 }))],
+      });
+      const p1 = deposit(ADDR, undefined, { network: Network.testnet, pollIntervalMs: 50 });
+      const okAssertion = expect(p1).resolves.toBe(TX_HASH);
+      await jest.advanceTimersByTimeAsync(0);
+      await jest.advanceTimersByTimeAsync(1200); // 1s retry backoff
+      await okAssertion;
+
+      const postCalls = callsTo('/api/claims', 'POST');
+      expect(postCalls).toHaveLength(2);
+      expect((postCalls[0][1] as { body: string }).body).toBe((postCalls[1][1] as { body: string }).body);
+
+      // Exhaustion case: every POST returns 200 with unreadable body.
+      mockFetch.mockClear();
+      setupMockFetch({ postResponses: [badBody] });
+      let caught: Error | undefined;
+      const p2 = deposit(ADDR, undefined, { network: Network.testnet }).catch((e: Error) => {
+        caught = e;
+      });
+      await jest.advanceTimersByTimeAsync(0);
+      await jest.advanceTimersByTimeAsync(5000);
+      await p2;
+      expect(caught).toBeDefined();
+      expect(caught!.message).toMatch(/request_id=[0-9a-f-]{36}/);
+      expect(caught!.message).toContain('uncertain');
+      expect(caught!.message).toContain('before submitting again');
+      expect(callsTo('/api/claims', 'POST')).toHaveLength(3);
+    });
+
+    it('preserves HTTP 429 status even when its body hangs until the overall deadline', async () => {
+      jest.useFakeTimers();
+      mockFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
+        if (url.endsWith('/api/config')) return fakeResponse(200, CONFIG_OK);
+        if (init?.method === 'POST') {
+          return { status: 429, statusText: 'Too Many Requests', text: () => new Promise(() => {}) };
+        }
+        return fakeResponse(200, confirmedClaim());
+      });
+
+      let caught: Error | undefined;
+      const p = deposit(ADDR, undefined, { network: Network.testnet, timeout: 10 }).catch((e: Error) => {
+        caught = e;
+      });
+      await jest.advanceTimersByTimeAsync(0);
+      await jest.advanceTimersByTimeAsync(10_500);
+      await p;
+
+      expect(caught).toBeDefined();
+      expect(caught!.message).toContain('HTTP 429');
+      expect(caught!.message).toContain('Too Many Requests');
+      expect(caught!.message).not.toContain('timed out submitting faucet claim');
+      expect(callsTo('/api/claims', 'POST')).toHaveLength(1);
+    });
+
+    it('counts unreadable HTTP 404 bodies toward the consecutive 404 cutoff', async () => {
+      const broken404 = {
+        status: 404,
+        statusText: 'Not Found',
+        text: async () => {
+          throw new Error('404 body stream broken');
+        },
+      };
+      mockFetch.mockImplementation(async (url: string) => {
+        if (url.endsWith('/api/config')) return fakeResponse(200, CONFIG_OK);
+        if (url.endsWith('/api/claims')) return fakeResponse(200, { id: 123, status: 'queued', deduped: false });
+        return broken404;
+      });
+
+      await expect(deposit(ADDR, undefined, { network: Network.testnet, pollIntervalMs: 5 })).rejects.toThrow(
+        /3 consecutive HTTP 404 responses/,
+      );
+      expect(callsTo('/api/claims/123')).toHaveLength(3);
+    });
+
+    it('rejects poll responses with mismatched claim id or asset identity', async () => {
+      setupMockFetch({
+        polls: [fakeResponse(200, confirmedClaim({ id: 999 }))],
+      });
+      await expect(deposit(ADDR, undefined, { network: Network.testnet, pollIntervalMs: 5 })).rejects.toThrow(
+        /claim id mismatch: expected #123, got 999/,
+      );
+      expect(logger.result).not.toHaveBeenCalled();
+
+      setupMockFetch({
+        polls: [fakeResponse(200, confirmedClaim({ id: 123, asset: 'cwbtc' }))],
+      });
+      await expect(deposit(ADDR, undefined, { network: Network.testnet, pollIntervalMs: 5 })).rejects.toThrow(
+        /asset mismatch/,
+      );
+      expect(logger.result).not.toHaveBeenCalled();
     });
 
     it('omits live balance/transfer instructions in mock cWBTC mode and labels progress as simulated', async () => {
