@@ -34,6 +34,7 @@ const ADDR = 'ckt1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqvwg2cen8
 const MAINNET_ADDR =
   'ckb1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqdpmvhw70ef70hklpkg62s8wtrst3zf7jshsjzqx';
 const TX_HASH = '0x' + 'ab'.repeat(32);
+const OTHER_ADDR = 'ckt1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsqg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygfhutwy';
 const CONFIG_OK = {
   mode: 'pudge-real',
   network: 'ckb_testnet',
@@ -883,6 +884,83 @@ describe('deposit command', () => {
 
       setupMockFetch({ postResponses: [fakeResponse(200, { id: Number.MAX_SAFE_INTEGER + 1 })] });
       await expect(deposit(ADDR, undefined, { network: Network.testnet })).rejects.toThrow(/missing safe integer id/);
+    });
+
+    it('validates supplied recipient address in poll response against requested recipient', async () => {
+      setupMockFetch({ polls: [fakeResponse(200, confirmedClaim({ address: OTHER_ADDR }))] });
+      await expect(deposit(ADDR, undefined, { network: Network.testnet, pollIntervalMs: 5 })).rejects.toThrow(
+        /address mismatch/,
+      );
+      expect(logger.result).not.toHaveBeenCalled();
+
+      setupMockFetch({ polls: [fakeResponse(200, confirmedClaim({ address: 123 as unknown as string }))] });
+      await expect(deposit(ADDR, undefined, { network: Network.testnet, pollIntervalMs: 5 })).rejects.toThrow(
+        /address mismatch/,
+      );
+
+      setupMockFetch({ polls: [fakeResponse(200, confirmedClaim({ address: ADDR }))] });
+      await expect(deposit(ADDR, undefined, { network: Network.testnet, pollIntervalMs: 5 })).resolves.toBe(TX_HASH);
+    });
+
+    it('rechecks monotonic deadline before returning confirmed success (delayed body)', async () => {
+      const basePerf = performance.now();
+      let offsetMs = 0;
+      jest.spyOn(performance, 'now').mockImplementation(() => basePerf + offsetMs);
+
+      mockFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
+        if (url.endsWith('/api/config')) return fakeResponse(200, CONFIG_OK);
+        if (init?.method === 'POST') return fakeResponse(200, { id: 123, status: 'queued' });
+        return {
+          status: 200,
+          statusText: 'OK',
+          text: async () => {
+            offsetMs = 10_500; // cross 10s overall deadline during body read
+            return JSON.stringify(confirmedClaim());
+          },
+        };
+      });
+
+      await expect(deposit(ADDR, undefined, { network: Network.testnet, timeout: 10 })).rejects.toThrow(/timed out/);
+      expect(logger.result).not.toHaveBeenCalled();
+    });
+
+    it('reports current timeout cause instead of stale/unknown reason and skips backoff that cannot fit', async () => {
+      jest.useFakeTimers();
+      mockFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
+        if (url.endsWith('/api/config')) return fakeResponse(200, CONFIG_OK);
+        return new Promise(() => {}); // POST hangs until overall timeout
+      });
+      let hangErr: Error | undefined;
+      const p1 = deposit(ADDR, undefined, { network: Network.testnet, timeout: 10 }).catch((e: Error) => {
+        hangErr = e;
+      });
+      await jest.advanceTimersByTimeAsync(0);
+      await jest.advanceTimersByTimeAsync(10_500);
+      await p1;
+      expect(hangErr).toBeDefined();
+      expect(hangErr!.message).toContain('request_id=');
+      expect(hangErr!.message).toContain('Last reason:');
+      expect(hangErr!.message).not.toContain('unknown error');
+
+      // Backoff (1s) larger than remaining budget (0.5s): never announce retry, keep 502 reason.
+      mockFetch.mockClear();
+      (logger.info as jest.Mock).mockClear();
+      setupMockFetch({
+        postResponses: [fakeResponse(502, '<html>bad gateway</html>')],
+      });
+      let shortErr: Error | undefined;
+      const p2 = deposit(ADDR, undefined, { network: Network.testnet, timeout: 0.5 }).catch((e: Error) => {
+        shortErr = e;
+      });
+      await jest.advanceTimersByTimeAsync(0);
+      await jest.advanceTimersByTimeAsync(1_000);
+      await p2;
+      expect(shortErr).toBeDefined();
+      expect(shortErr!.message).toContain('502');
+      expect(shortErr!.message).toContain('request_id=');
+      const retryLogs = (logger.info as jest.Mock).mock.calls.filter((c) => String(c[0]).includes('retrying in'));
+      expect(retryLogs).toHaveLength(0);
+      expect(callsTo('/api/claims', 'POST')).toHaveLength(1);
     });
 
     it('omits live balance/transfer instructions in mock cWBTC mode and labels progress as simulated', async () => {

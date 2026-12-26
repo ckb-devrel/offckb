@@ -61,6 +61,7 @@ interface FaucetConfig {
 interface FaucetClaimStatus {
   id: number;
   asset?: string;
+  address?: string;
   status: string;
   batch_status?: string | null;
   tx_hash?: string | null;
@@ -238,6 +239,7 @@ async function depositFromTestnetFaucet(
     submission.status,
     requestId,
     asset,
+    toAddress,
     pollIntervalMs,
     deadline,
     timeoutMs / 1000,
@@ -507,6 +509,7 @@ async function submitFaucetClaim(
       );
     }
 
+    let attemptReason: string | undefined;
     try {
       const res = await fetchFaucetResponse(`${baseUrl}/api/claims`, 'POST', POST_REQUEST_TIMEOUT_MS, deadline, body);
       if (res.status === 200) {
@@ -522,54 +525,56 @@ async function submitFaucetClaim(
         );
       }
 
-      lastFailure = formatHttpError(res);
+      attemptReason = formatHttpError(res);
+      lastFailure = attemptReason;
       if (!isRetryablePostStatus(res)) {
         if (earlierOutcomeUncertain) {
           throw new FaucetTerminalError(
-            `faucet claim request rejected on a later attempt (${asset}): ${lastFailure} ` +
+            `faucet claim request rejected on a later attempt (${asset}): ${attemptReason} ` +
               `(original request_id=${requestId}). An earlier submission attempt had an uncertain outcome, and this later rejection ` +
               `does not establish its result — do NOT assume the claim succeeded or failed overall. ` +
               `Check the existing request_id=${requestId} at ${webClaimUrl} or faucet status/logs before submitting again.`,
           );
         }
         const quotaHint = res.status === 429 ? ` Shared quota/cooldown details and web claims: ${webClaimUrl}` : '';
-        throw new FaucetTerminalError(`faucet claim request failed (${asset}): ${lastFailure}.${quotaHint}`);
+        throw new FaucetTerminalError(`faucet claim request failed (${asset}): ${attemptReason}.${quotaHint}`);
       }
     } catch (error) {
       // Preserve definitive server/terminal failures before classifying deadline timeouts.
       if (error instanceof FaucetTerminalError) {
         throw error;
       }
+      attemptReason = attemptReason ?? (error as Error).message;
+      lastFailure = attemptReason;
       if (error instanceof OverallDeadlineError || performance.now() >= deadline) {
         throw new Error(
           `timed out submitting faucet claim (request_id=${requestId}) after waiting for the faucet response. ` +
-            `Last reason: ${lastFailure}. The claim outcome is uncertain — do NOT submit a new request immediately; ` +
+            `Last reason: ${attemptReason}. The claim outcome is uncertain — do NOT submit a new request immediately; ` +
             `check ${webClaimUrl} or faucet status/logs manually.`,
         );
       }
-      // HTTP 200 body-read failures (and ambiguous transport errors) retry with the same request_id;
-      // non-200 statuses were already normalized into FaucetResponse by fetchFaucetResponse.
-      lastFailure = (error as Error).message;
     }
 
     // Reaching here means the attempt ended ambiguously (network error, timeout, 200 body failure, or 5xx).
     earlierOutcomeUncertain = true;
 
-    if (performance.now() >= deadline) {
+    const backoff = attempt < POST_RETRY_BACKOFF_MS.length ? POST_RETRY_BACKOFF_MS[attempt] : undefined;
+    // Never announce or enter a backoff that cannot finish within the remaining overall budget.
+    if (performance.now() >= deadline || (backoff !== undefined && deadline - performance.now() <= backoff)) {
       throw new Error(
         `timed out submitting faucet claim after attempt ${attempt + 1} (request_id=${requestId}). ` +
-          `Last reason: ${lastFailure}. The claim outcome is uncertain — do NOT submit a duplicate request; ` +
+          `Last reason: ${attemptReason ?? lastFailure}. The claim outcome is uncertain — do NOT submit a duplicate request; ` +
           `check the existing request at ${webClaimUrl} or faucet status/logs manually.`,
       );
     }
 
     if (attempt < POST_RETRY_BACKOFF_MS.length) {
-      const backoff = POST_RETRY_BACKOFF_MS[attempt];
+      const backoffMs = POST_RETRY_BACKOFF_MS[attempt];
       logger.info(
-        `Faucet claim POST attempt ${attempt + 1} failed transiently (${lastFailure}); retrying in ${backoff}ms with same request_id...`,
+        `Faucet claim POST attempt ${attempt + 1} failed transiently (${lastFailure}); retrying in ${backoffMs}ms with same request_id...`,
       );
       try {
-        await sleepWithBudget(backoff, deadline);
+        await sleepWithBudget(backoffMs, deadline);
       } catch {
         throw new Error(
           `timed out submitting faucet claim during retry backoff (request_id=${requestId}, last reason: ${lastFailure}). ` +
@@ -593,12 +598,14 @@ async function pollFaucetClaim(
   initialStatus: string | undefined,
   requestId: string,
   asset: FaucetAsset,
+  expectedToAddress: string,
   pollIntervalMs: number,
   deadline: number,
   timeoutSeconds: number,
   isMock: boolean,
   webClaimUrl: string,
 ): Promise<FaucetClaimStatus> {
+  const expectedLockHash = (await ccc.Address.fromString(expectedToAddress, new ClientPublicTestnet())).script.hash();
   let lastStatus: string | undefined = initialStatus;
   let lastBatchStatus: string | null | undefined;
   let lastTxHash: string | undefined;
@@ -655,6 +662,22 @@ async function pollFaucetClaim(
               `faucet status response asset mismatch for claim #${claimId}: expected ${asset}, got ${JSON.stringify(data.asset)} (requestId=${requestId})`,
             );
           }
+          if (data.address !== undefined) {
+            let addressMatches = false;
+            if (typeof data.address === 'string') {
+              try {
+                const receivedAddress = await ccc.Address.fromString(data.address, new ClientPublicTestnet());
+                addressMatches = receivedAddress.script.hash() === expectedLockHash;
+              } catch {
+                addressMatches = false;
+              }
+            }
+            if (!addressMatches) {
+              throw new FaucetTerminalError(
+                `faucet status response address mismatch for claim #${claimId}: expected recipient ${expectedToAddress}, got ${JSON.stringify(data.address)} (requestId=${requestId})`,
+              );
+            }
+          }
           if (data.status !== lastStatus || (data.batch_status ?? null) !== (lastBatchStatus ?? null)) {
             logger.info(`Claim #${claimId} status: ${data.status}, batch_status: ${data.batch_status ?? 'null'}`);
           }
@@ -674,6 +697,8 @@ async function pollFaucetClaim(
                   `for ${isMock ? 'mock' : 'real'} mode (requestId=${requestId})`,
               );
             }
+            // Recheck monotonic deadline right before committing success (timer may not have fired yet).
+            if (performance.now() >= deadline) throw buildTimeoutError();
             return data;
           }
           if (isTerminal) {
