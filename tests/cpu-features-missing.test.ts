@@ -1,5 +1,4 @@
 import { execFileSync, spawnSync } from 'child_process';
-import { createRequire } from 'module';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -95,13 +94,26 @@ module.exports = binding.getCPUInfo;
 `,
   );
 
-  // Prove module resolution matches the intended scenario before running tests.
-  expect(createRequire(cliPaths['missing-binary']).resolve('cpu-features')).toBe(
-    path.join(cpuFeaturesDir, 'lib', 'index.js'),
-  );
-  expect(() => createRequire(cliPaths['absent-package']).resolve('cpu-features')).toThrow(
-    /Cannot find module 'cpu-features'/,
-  );
+  // Prove module resolution matches the intended scenario in clean
+  // subprocesses using the same sanitized environment (no ambient NODE_PATH).
+  const missingBinDir = path.join(fixtureRoot, 'missing-binary', 'node_modules', 'cpu-features');
+  const resolveScript = `process.stdout.write(require('module').createRequire(${JSON.stringify(cliPaths['missing-binary'])}).resolve('cpu-features'))`;
+  const resolvedFixture = spawnSync(process.execPath, ['-e', resolveScript], {
+    env: childEnv('missing-binary', path.join(fixtureRoot, 'preflight-home-1')),
+    encoding: 'utf8',
+    timeout: 10000,
+  });
+  expect(resolvedFixture.status).toBe(0);
+  expect(resolvedFixture.stdout).toBe(path.join(missingBinDir, 'lib', 'index.js'));
+
+  const resolveAbsentScript = `require('module').createRequire(${JSON.stringify(cliPaths['absent-package'])}).resolve('cpu-features')`;
+  const absentResolution = spawnSync(process.execPath, ['-e', resolveAbsentScript], {
+    env: childEnv('absent-package', path.join(fixtureRoot, 'preflight-home-2')),
+    encoding: 'utf8',
+    timeout: 10000,
+  });
+  expect(absentResolution.status).not.toBe(0);
+  expect(absentResolution.stderr).toContain("Cannot find module 'cpu-features'");
 
   // Only intercept outbound HTTP(S) requests to capture the chosen release URL
   // and exit cleanly before any network download starts.
@@ -135,8 +147,10 @@ function childEnv(mode: Mode, isolatedHome: string): NodeJS.ProcessEnv {
   delete env.NODE_NO_WARNINGS;
   delete env.LOG_LEVEL;
   delete env.OFFCKB_PLUGIN_HOME;
+  delete env.NODE_PATH;
   return {
     ...env,
+    FORCE_COLOR: '0',
     LOG_LEVEL: 'info',
     HOME: isolatedHome,
     USERPROFILE: isolatedHome,
@@ -149,31 +163,31 @@ function childEnv(mode: Mode, isolatedHome: string): NodeJS.ProcessEnv {
   };
 }
 
-function runHelp(mode: Mode, runtime: string) {
-  const isolatedHome = path.join(fixtureRoot, `home-help-${++runCounter}`);
-  return spawnSync(runtime, ['-r', preloadPath, cliPaths[mode], '--help'], {
+function runCliProcess(mode: Mode, runtime: string, cliArgs: string[], extraEnv: NodeJS.ProcessEnv = {}) {
+  const isolatedHome = path.join(fixtureRoot, `home-run-${++runCounter}`);
+  // Disable Bun's runtime auto-install so an absent cpu-features fixture cannot
+  // be silently downloaded into the subprocess HOME cache from npm.
+  const bunFlags = runtime === bunPath ? ['--no-install'] : [];
+  return spawnSync(runtime, [...bunFlags, '-r', preloadPath, cliPaths[mode], ...cliArgs], {
     cwd: path.dirname(cliPaths[mode]),
-    env: childEnv(mode, isolatedHome),
+    env: { ...childEnv(mode, isolatedHome), ...extraEnv },
     encoding: 'utf8',
-    timeout: 15000,
+    timeout: 20000,
   });
 }
 
+function runHelp(mode: Mode, runtime: string) {
+  return runCliProcess(mode, runtime, ['--help']);
+}
+
 function runNodeInstallUntilDownload(mode: Mode, runtime: string) {
-  const tag = `run-${++runCounter}`;
-  const isolatedHome = path.join(fixtureRoot, `home-${tag}`);
+  const tag = `download-${++runCounter}`;
   const urlFile = path.join(fixtureRoot, `url-${tag}.txt`);
   const hitFile = path.join(fixtureRoot, `hits-${tag}.txt`);
-  const result = spawnSync(runtime, ['-r', preloadPath, cliPaths[mode], 'node', '0.208.0'], {
-    cwd: path.dirname(cliPaths[mode]),
-    env: {
-      ...childEnv(mode, isolatedHome),
-      OFFCKB_TEST_STOP_AT_DOWNLOAD: '1',
-      OFFCKB_TEST_URL_FILE: urlFile,
-      OFFCKB_TEST_HIT_FILE: hitFile,
-    },
-    encoding: 'utf8',
-    timeout: 20000,
+  const result = runCliProcess(mode, runtime, ['node', '0.208.0'], {
+    OFFCKB_TEST_STOP_AT_DOWNLOAD: '1',
+    OFFCKB_TEST_URL_FILE: urlFile,
+    OFFCKB_TEST_HIT_FILE: hitFile,
   });
   const url = fs.existsSync(urlFile) ? fs.readFileSync(urlFile, 'utf8') : '';
   const hits = fs.existsSync(hitFile) ? fs.readFileSync(hitFile, 'utf8') : '';
@@ -211,7 +225,11 @@ describe('missing cpu-features native binding (issue #252)', () => {
     const result = spawnSync(
       process.execPath,
       ['-e', `require(${JSON.stringify(path.join(fixtureRoot, 'missing-binary', 'node_modules', 'cpu-features'))})`],
-      { encoding: 'utf8', timeout: 10000 },
+      {
+        env: childEnv('missing-binary', path.join(fixtureRoot, 'fixture-check-home')),
+        encoding: 'utf8',
+        timeout: 10000,
+      },
     );
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain("Cannot find module '../build/Release/cpufeatures.node'");
