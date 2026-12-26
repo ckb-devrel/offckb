@@ -180,6 +180,20 @@ describe('accounts --network and --with-balance', () => {
     expect(requests).toEqual([]);
   });
 
+  it('does not carry the new options over to a later run in the same process', async () => {
+    await run('--network', 'testnet', '--with-balance');
+    expect(requests).toHaveLength(accountConfig.length);
+    requests = [];
+    stdout = '';
+
+    const { runCli } = await import('../src/cli');
+    await runCli(['node', 'offckb', 'accounts', '--json']);
+
+    expect(JSON.parse(stdout)).toMatchObject({ context: 'DEVNET' });
+    expect(stdout).not.toContain('spendableCkb');
+    expect(requests).toHaveLength(0);
+  });
+
   it('keeps the devnet result unchanged without the new options', async () => {
     const result = await runJson();
 

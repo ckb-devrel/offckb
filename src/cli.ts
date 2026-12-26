@@ -318,7 +318,7 @@ program
   .description('Reset the devnet (deletes data); stop the chain first')
   .option('-d, --data', 'Delete chain and Fiber stores, keep configs, accounts and keys')
   .action((options: { data?: boolean }) => clean(options));
-program
+const accountsCommand = program
   .command('accounts')
   .description('Print account list info')
   .addOption(
@@ -507,6 +507,9 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
       return;
     }
     configureCommanderErrors(program);
+    // runCli is reusable: an earlier invocation must not select a later one's network or balance query.
+    accountsCommand.setOptionValueWithSource('network', 'devnet', 'default');
+    accountsCommand.setOptionValueWithSource('withBalance', undefined, 'default');
     await program.parseAsync(normalizedArgv);
     if (
       !invocation.delegated() &&
