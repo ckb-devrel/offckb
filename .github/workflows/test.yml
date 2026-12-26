@@ -50,7 +50,17 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      # Issue #252: run the cpu-features Bun fallback regression tests in CI
+      # rather than letting the conditional Bun cases skip on every platform.
+      - name: Setup Bun (Ubuntu only)
+        if: matrix.os == 'ubuntu-latest'
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.2.5'
+
       - name: Run tests with coverage threshold
+        env:
+          OFFCKB_REQUIRE_BUN_TESTS: ${{ matrix.os == 'ubuntu-latest' && '1' || '0' }}
         run: pnpm test:ci
 
       - name: Build project
