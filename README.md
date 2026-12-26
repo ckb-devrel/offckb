@@ -545,7 +545,7 @@ offckb transfer <to-address> 10000000000 --network testnet --udt-kind xudt \
 How testnet confirmation works:
 
 1. Local checks validate `toAddress` (must be a valid `ckt1...` testnet address — mainnet `ckb1...` is rejected; the key does not need to belong to offckb), asset, amount tier, timeout, and base URL.
-2. Preflight `GET /api/config` checks faucet reachability and confirms the requested asset is enabled.
+2. Preflight `GET /api/config` checks faucet reachability and, when the response includes an `assets` array, verifies the requested asset is listed. If an instance omits `assets` from its config response, preflight proceeds and `POST /api/claims` server-side validation still applies.
 3. `POST /api/claims` submits `{ asset, address: toAddress, amount, request_id }` (UUIDv4 generated once per run) with `X-Faucet-Client: offckb` and `User-Agent: offckb/<version>` headers. These attribution headers are sent for diagnostics/badges only — quotas are identical to web users. Ambiguous failures (network/timeout or transient `5xx`) may retry up to 2 times with backoff using the **exact same `request_id` and body**; `400`, `409`, `429`, and JSON `503 asset_unavailable` are never retried.
 4. offckb polls `GET /api/claims/{id}` every 2s and only succeeds once the faucet reports `status: "confirmed"` (and `batch_status !== "rejected"`). A `tx_hash` seen during `batched`/`broadcast` is the queued batch transaction and is not yet paid out. On timeout, the claim is **not** re-submitted — the CLI reports `claimId`, `requestId`, and last status so you can check manually.
 

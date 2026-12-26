@@ -104,6 +104,7 @@ describe('deposit command', () => {
 
   afterEach(() => {
     jest.useRealTimers();
+    jest.restoreAllMocks();
     if (originalEnv === undefined) delete process.env.OFFCKB_FAUCET_URL;
     else process.env.OFFCKB_FAUCET_URL = originalEnv;
   });
@@ -438,6 +439,9 @@ describe('deposit command', () => {
       expect(caught).toBeDefined();
       expect(caught!.message).toContain('502');
       expect(caught!.message).not.toContain('Unexpected token');
+      expect(caught!.message).toMatch(/request_id=[0-9a-f-]{36}/);
+      expect(caught!.message).toContain('uncertain');
+      expect(caught!.message).toContain('before submitting again');
       expect(callsTo('/api/claims', 'POST')).toHaveLength(3);
     });
 
@@ -623,6 +627,40 @@ describe('deposit command', () => {
       expect(caught!.message).toContain('Do NOT submit a duplicate claim');
       expect(caught!.message).not.toContain('explorer.nervos.org');
       expect(caught!.message).not.toMatch(/may still pay out/i);
+    });
+
+    it('preserves HTTP status when response body read fails and does not retry non-retryable statuses', async () => {
+      mockFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
+        if (url.endsWith('/api/config')) return fakeResponse(200, CONFIG_OK);
+        if (init?.method === 'POST') {
+          return {
+            status: 429,
+            statusText: 'Too Many Requests',
+            text: async () => {
+              throw new Error('body stream reset');
+            },
+          };
+        }
+        return fakeResponse(200, confirmedClaim());
+      });
+
+      await expect(deposit(ADDR, undefined, { network: Network.testnet })).rejects.toThrow(
+        /HTTP 429.*body stream reset/,
+      );
+      expect(callsTo('/api/claims', 'POST')).toHaveLength(1);
+    });
+
+    it('omits live balance/transfer instructions in mock cWBTC mode and labels progress as simulated', async () => {
+      setupMockFetch({ config: { mode: 'mock', explorer: null, assets: ['ckb', 'cwbtc'] } });
+      await expect(deposit(ADDR, '100', { network: Network.testnet, asset: 'cwbtc', pollIntervalMs: 5 })).resolves.toBe(
+        TX_HASH,
+      );
+      const logs = (logger.info as jest.Mock).mock.calls.map((args) => args.join(' ')).join('\n');
+      expect(logs).toContain('Simulated cWBTC only');
+      expect(logs).toContain('simulated confirmation');
+      expect(logs).not.toContain('Check balance: offckb balance');
+      expect(logs).not.toContain('offckb transfer');
+      expect(logs).not.toContain('deposit only funds the address');
     });
 
     it.each([

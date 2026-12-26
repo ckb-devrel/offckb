@@ -40,6 +40,15 @@ const OFFCKB_VERSION = require('../../package.json').version as string;
 
 class OverallDeadlineError extends Error {}
 class FaucetTerminalError extends Error {}
+class BodyReadError extends Error {
+  constructor(
+    public readonly status: number,
+    public readonly statusText: string,
+    causeMessage: string,
+  ) {
+    super(`failed to read HTTP ${status} response body: ${causeMessage}`);
+  }
+}
 
 interface FaucetConfig {
   mode?: string;
@@ -213,7 +222,11 @@ async function depositFromTestnetFaucet(
   const body = JSON.stringify({ asset, address: toAddress, amount, request_id: requestId });
   const claimId = await submitFaucetClaim(baseUrl, body, requestId, asset, webClaimUrl, deadline);
 
-  logger.info(`Faucet accepted claim #${claimId} (queued); waiting for payout confirmation...`);
+  logger.info(
+    isMock
+      ? `Mock faucet accepted simulated claim #${claimId} (queued); waiting for simulated confirmation...`
+      : `Faucet accepted claim #${claimId} (queued); waiting for payout confirmation...`,
+  );
 
   const result = await pollFaucetClaim(
     baseUrl,
@@ -259,19 +272,25 @@ async function depositFromTestnetFaucet(
   }
 
   if (asset === 'cwbtc') {
-    logger.info(
-      `cWBTC is an 8-decimal xUDT (type args: ${CWBTC_TYPE_ARGS}). Your claim is ${amountBase} base units (100 cWBTC).`,
-    );
-    logger.info(`Check balance: offckb balance ${toAddress} --network testnet (udt[].balance is in raw base units).`);
-    logger.info(
-      `Transfer cWBTC (amount in base units, requires sender key): offckb transfer <toAddress> ${CWBTC_AMOUNT_BASE} --network testnet --udt-kind xudt --udt-type-args ${CWBTC_TYPE_ARGS} --privkey-file <sender-key-file>`,
-    );
-    logger.info(
-      'Sender prerequisite: deposit only funds the address. To transfer afterwards, pass the receiving account private key via --privkey-file or OFFCKB_PRIVATE_KEY (preferred over --privkey; see README Accounts section).',
-    );
-    logger.info(
-      'Tip: transferring UDT needs spare CKB for fees and cell capacity — claim some CKB as well on fresh accounts.',
-    );
+    if (isMock) {
+      logger.info(
+        `Simulated cWBTC only: no real testnet balance was credited and no on-chain transfer applies. For a real Pudge claim, cWBTC is an 8-decimal xUDT with type args ${CWBTC_TYPE_ARGS}.`,
+      );
+    } else {
+      logger.info(
+        `cWBTC is an 8-decimal xUDT (type args: ${CWBTC_TYPE_ARGS}). Your claim is ${amountBase} base units (100 cWBTC).`,
+      );
+      logger.info(`Check balance: offckb balance ${toAddress} --network testnet (udt[].balance is in raw base units).`);
+      logger.info(
+        `Transfer cWBTC (amount in base units, requires sender key): offckb transfer <toAddress> ${CWBTC_AMOUNT_BASE} --network testnet --udt-kind xudt --udt-type-args ${CWBTC_TYPE_ARGS} --privkey-file <sender-key-file>`,
+      );
+      logger.info(
+        'Sender prerequisite: deposit only funds the address. To transfer afterwards, pass the receiving account private key via --privkey-file or OFFCKB_PRIVATE_KEY (preferred over --privkey; see README Accounts section).',
+      );
+      logger.info(
+        'Tip: transferring UDT needs spare CKB for fees and cell capacity — claim some CKB as well on fresh accounts.',
+      );
+    }
   }
 
   return txHash;
@@ -360,8 +379,12 @@ async function fetchFaucetResponse(
         ...(body !== undefined ? { body } : {}),
         signal,
       });
-      const text = await res.text();
-      return { status: res.status, statusText: res.statusText, text };
+      try {
+        const text = await res.text();
+        return { status: res.status, statusText: res.statusText, text };
+      } catch (error) {
+        throw new BodyReadError(res.status, res.statusText, (error as Error).message);
+      }
     },
     budgetMs,
     isOverallBudget,
@@ -483,10 +506,22 @@ async function submitFaucetClaim(
             `The claim may still be processed by the server; do NOT submit a new request immediately. Check ${webClaimUrl} manually.`,
         );
       }
-      if (error instanceof FaucetTerminalError) {
-        throw error;
+      if (error instanceof BodyReadError) {
+        // Status is already known; preserve non-retryable statuses (e.g. 400/409/429) instead of retrying.
+        lastFailure =
+          formatHttpError({
+            status: error.status,
+            statusText: error.statusText,
+            text: '',
+            json: undefined,
+          }) + ` (${error.message})`;
+        if (!isRetryablePostStatus({ status: error.status, statusText: error.statusText, text: '', json: undefined })) {
+          const quotaHint = error.status === 429 ? ` Shared quota/cooldown details and web claims: ${webClaimUrl}` : '';
+          throw new FaucetTerminalError(`faucet claim request failed (${asset}): ${lastFailure}.${quotaHint}`);
+        }
+      } else {
+        lastFailure = (error as Error).message;
       }
-      lastFailure = (error as Error).message;
     }
 
     if (attempt < POST_RETRY_BACKOFF_MS.length) {
@@ -506,7 +541,10 @@ async function submitFaucetClaim(
   }
 
   throw new Error(
-    `faucet claim request failed after ${POST_RETRY_BACKOFF_MS.length + 1} attempts (${asset}): ${lastFailure}`,
+    `faucet claim request failed after ${POST_RETRY_BACKOFF_MS.length + 1} attempts (${asset}): ${lastFailure} ` +
+      `(request_id=${requestId}). Whether the claim was accepted by the server is uncertain — ` +
+      `do NOT assume it succeeded or failed. ` +
+      `Check the existing request at ${webClaimUrl} or the faucet status/logs before submitting again.`,
   );
 }
 
