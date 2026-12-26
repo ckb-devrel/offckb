@@ -52,6 +52,7 @@ import {
 } from '../src/plugins/store';
 
 const requestSend = Request.send as jest.Mock;
+const requestFetch = Request.fetch as jest.Mock;
 
 // Install-flow tests pin the host to linux/x64 so the download/install
 // assertions are host-independent: upstream publishes no Intel-macOS asset,
@@ -215,7 +216,7 @@ describe('binary tool installation', () => {
     seedLegacyInstall('1.1.2');
     await installPlugin('ckb-debugger', new Set(), {});
     requestSend.mockClear();
-    const fetchSpy = jest.spyOn(global, 'fetch');
+    requestFetch.mockClear();
 
     const again = await installPlugin('ckb-debugger', new Set(), {});
     const pinned = await installPlugin('ckb-debugger@v1.1.2', new Set(), {});
@@ -223,8 +224,7 @@ describe('binary tool installation', () => {
     expect(again.source.resolved).toBe('ckb-debugger@1.1.2');
     expect(pinned.source.resolved).toBe('ckb-debugger@1.1.2');
     expect(requestSend).not.toHaveBeenCalled();
-    expect(fetchSpy).not.toHaveBeenCalled();
-    fetchSpy.mockRestore();
+    expect(requestFetch).not.toHaveBeenCalled();
   });
 
   it('rejects platforms the pinned descriptor does not ship', async () => {

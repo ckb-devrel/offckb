@@ -497,6 +497,9 @@ function configureCommanderErrors(command: Command) {
   command.commands.forEach(configureCommanderErrors);
 }
 
+// Re-exported so production-bundle smoke scripts can set Request.transport on the bundled module.
+export { Request } from './util/request';
+
 export async function runCli(argv: string[] = process.argv): Promise<void> {
   installBrokenPipeHandlers();
   try {
