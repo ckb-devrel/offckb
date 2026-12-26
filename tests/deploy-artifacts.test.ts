@@ -166,6 +166,24 @@ describe('selectDeployArtifacts', () => {
     }
   });
 
+  it('treats unmatched [ literally in both comma splitting and glob matching for --only and --exclude', () => {
+    fs.writeFileSync(path.join(tmpDir, 'weird-[name'), 'literal bracket file');
+    fs.writeFileSync(path.join(tmpDir, 'other.bc'), Buffer.from([1]));
+    fs.writeFileSync(path.join(tmpDir, 'third.bc'), Buffer.from([2]));
+
+    // Include parity: comma-separated vs repeated --only flags produce identical selection
+    const includeList = selectDeployArtifacts(tmpDir, { only: ['weird-[name, other.bc'] });
+    const includeRepeated = selectDeployArtifacts(tmpDir, { only: ['weird-[name', 'other.bc'] });
+    expect(includeList.selected.map((p) => path.basename(p)).sort()).toEqual(['other.bc', 'weird-[name']);
+    expect(includeList.selected).toEqual(includeRepeated.selected);
+
+    // Exclude parity with unmatched '[' on .bc files
+    const excludeList = selectDeployArtifacts(tmpDir, { exclude: ['other.bc, weird-[name'] });
+    const excludeRepeated = selectDeployArtifacts(tmpDir, { exclude: ['other.bc', 'weird-[name'] });
+    expect(excludeList.selected.map((p) => path.basename(p))).toEqual(['third.bc']);
+    expect(excludeList.selected).toEqual(excludeRepeated.selected);
+  });
+
   it('keeps commas inside bracket glob classes while splitting commas outside brackets', () => {
     fs.writeFileSync(path.join(tmpDir, 'contract-a.txt'), 'a');
     fs.writeFileSync(path.join(tmpDir, 'contract-b.txt'), 'b');

@@ -97,6 +97,74 @@ describe('deployment.toml relative paths', () => {
 
     const readBack = readDeploymentTomlInPath(tomlPath, projectRoot);
     expect(readBack.cells[0].location.file).toBe(outsideAbs);
+
+    // Foreign Windows absolute paths (drive-qualified and UNC) are preserved verbatim on POSIX too
+    for (const foreign of ['C:\\Users\\dev\\contract.bc', 'D:/work/contract.bc', '\\\\server\\share\\contract.bc']) {
+      fs.writeFileSync(
+        tomlPath,
+        toml.stringify({
+          cells: [{ name: 'c', enable_type_id: false, location: { file: foreign } }],
+          lock: { code_hash: LOCK_SCRIPT.codeHash, args: LOCK_SCRIPT.args, hash_type: LOCK_SCRIPT.hashType },
+        } as never),
+      );
+      expect(readDeploymentTomlInPath(tomlPath, projectRoot).cells[0].location.file).toBe(foreign);
+    }
+  });
+
+  it('preserves file identity for symlink followed by .. and prefers portable artifact aliases', () => {
+    if (process.platform === 'win32') return;
+    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'offckb identity test '));
+    try {
+      // 1) symlink/.. identity: link points to realA/sub so link/../artifact.bc is realA/artifact.bc,
+      // NOT lexical normalize's <project>/artifact.bc (which has different contents).
+      const project = path.join(baseDir, 'project');
+      fs.mkdirSync(path.join(project, 'realA', 'sub'), { recursive: true });
+      fs.writeFileSync(path.join(project, 'artifact.bc'), 'lexical-wrong-file');
+      fs.writeFileSync(path.join(project, 'realA', 'artifact.bc'), 'physical-right-file');
+      fs.symlinkSync(path.join(project, 'realA', 'sub'), path.join(project, 'link'), 'dir');
+
+      const trickyInput = project + path.sep + 'link' + path.sep + '..' + path.sep + 'artifact.bc';
+      const tomlPath = path.join(project, 'deployment.toml');
+      generateDeploymentTomlInPath(
+        { name: 'tricky', binFilePath: trickyInput, enableTypeId: false, lockScript: LOCK_SCRIPT },
+        tomlPath,
+        project,
+      );
+      const readBack = readDeploymentTomlInPath(tomlPath, project);
+      expect(fs.readFileSync(readBack.cells[0].location.file, 'utf8')).toBe('physical-right-file');
+
+      // 2) Stable artifact alias inside project (symlink to external cache with per-checkout layout)
+      const cache1 = path.join(baseDir, 'cache-layout-one');
+      fs.mkdirSync(cache1, { recursive: true });
+      fs.writeFileSync(path.join(cache1, 'bin'), 'cache-one');
+      const stableAlias = path.join(project, 'build', 'current-contract');
+      fs.mkdirSync(path.dirname(stableAlias), { recursive: true });
+      fs.symlinkSync(path.join(cache1, 'bin'), stableAlias);
+
+      generateDeploymentTomlInPath(
+        { name: 'aliased', binFilePath: stableAlias, enableTypeId: false, lockScript: LOCK_SCRIPT },
+        tomlPath,
+        project,
+      );
+      const rawParsed = toml.parse(fs.readFileSync(tomlPath, 'utf8')) as unknown as {
+        cells: { location: { file: string } }[];
+      };
+      expect(rawParsed.cells[0].location.file).toBe('build/current-contract');
+
+      // Round-trip on a second checkout whose symlink alias points to a different cache directory
+      const checkout2 = path.join(baseDir, 'checkout-two');
+      const cache2 = path.join(baseDir, 'cache-layout-two');
+      fs.mkdirSync(path.join(checkout2, 'build'), { recursive: true });
+      fs.mkdirSync(cache2, { recursive: true });
+      fs.writeFileSync(path.join(cache2, 'bin'), 'cache-two');
+      fs.symlinkSync(path.join(cache2, 'bin'), path.join(checkout2, 'build', 'current-contract'));
+
+      const resolved2 = readDeploymentTomlInPath(tomlPath, checkout2).cells[0].location.file;
+      expect(resolved2).toBe(path.join(checkout2, 'build', 'current-contract'));
+      expect(fs.readFileSync(resolved2, 'utf8')).toBe('cache-two');
+    } finally {
+      fs.rmSync(baseDir, { recursive: true, force: true });
+    }
   });
 
   it('stores clean in-project relative paths when target goes through a symlink alias and round-trips elsewhere', () => {

@@ -31,12 +31,18 @@ export interface DeploymentToml {
   };
 }
 
-function tryRealpath(targetPath: string): string {
+function tryRealpath(targetPath: string): string | null {
   try {
-    return fs.realpathSync(targetPath);
+    // Use native realpath(3) so components like `symlink/..` are resolved physically by the OS,
+    // unlike non-native fs.realpathSync which collapses `..` lexically in JS first.
+    return fs.realpathSync.native(targetPath);
   } catch {
-    return path.resolve(targetPath);
+    return null;
   }
+}
+
+function isNonEscapingRelative(relPath: string): boolean {
+  return relPath.length > 0 && relPath !== '..' && !relPath.startsWith('..' + path.sep) && !path.isAbsolute(relPath);
 }
 
 export function generateDeploymentTomlInPath(
@@ -44,25 +50,34 @@ export function generateDeploymentTomlInPath(
   outputFilePath: string,
   baseDir: string = process.cwd(),
 ) {
-  const absBinFilePath = path.isAbsolute(options.binFilePath)
-    ? path.normalize(options.binFilePath)
-    : path.resolve(baseDir, options.binFilePath);
+  const rawInput = options.binFilePath;
+  // Join without lexical path.resolve/path.normalize first so `symlink-dir/..` is resolved by the OS
+  // against the symlink target (preserving actual file identity) before any component collapsing.
+  const joinedInput = path.isAbsolute(rawInput) ? rawInput : path.resolve(baseDir) + path.sep + rawInput;
+  const physicalArtifact = tryRealpath(joinedInput) ?? path.resolve(baseDir, rawInput);
+  const physicalBaseDir = tryRealpath(baseDir) ?? path.resolve(baseDir);
 
-  // Resolve physical paths first so passing an absolute target through a symlink alias
-  // (while cwd is the physical project path, or vice versa) still yields a clean in-project relative path.
-  const realBaseDir = tryRealpath(baseDir);
-  const realBinFilePath = tryRealpath(absBinFilePath);
-  const relativeRealPath = path.relative(realBaseDir, realBinFilePath);
-  const isInsidePhysicalProject =
-    relativeRealPath.length > 0 && !relativeRealPath.startsWith('..') && !path.isAbsolute(relativeRealPath);
+  // Candidate 1: a portable project-relative alias (e.g. build/current -> release/binary, or an
+  // in-project symlink pointing to a cache dir) is preferred when it resolves to the exact same file.
+  const lexicalCandidateRel = path.isAbsolute(rawInput) ? path.relative(baseDir, rawInput) : path.normalize(rawInput);
+  const candidateFullPath = path.resolve(baseDir, lexicalCandidateRel);
+  const candidatePhysical = tryRealpath(candidateFullPath);
 
-  const relativeBinFilePath = isInsidePhysicalProject ? relativeRealPath : path.relative(baseDir, absBinFilePath);
-  // Store project-root-relative paths (with forward slashes) so deployment.toml
-  // never leaks machine-specific absolute paths like /Users/<name>/...
-  const storedBinFilePath =
-    relativeBinFilePath && !path.isAbsolute(relativeBinFilePath)
-      ? relativeBinFilePath.split(path.sep).join('/')
-      : absBinFilePath;
+  let storedBinFilePath: string;
+  if (isNonEscapingRelative(lexicalCandidateRel) && candidatePhysical === physicalArtifact) {
+    storedBinFilePath = lexicalCandidateRel.split(path.sep).join('/');
+  } else {
+    // Candidate 2: physical in-project relative path (handles project root accessed via a symlink alias).
+    const physicalRel = path.relative(physicalBaseDir, physicalArtifact);
+    if (isNonEscapingRelative(physicalRel)) {
+      storedBinFilePath = physicalRel.split(path.sep).join('/');
+    } else {
+      // Outside-project inputs: fall back to lexical relative path or absolute path as before.
+      const fallbackRel = path.relative(baseDir, physicalArtifact);
+      storedBinFilePath =
+        fallbackRel && !path.isAbsolute(fallbackRel) ? fallbackRel.split(path.sep).join('/') : physicalArtifact;
+    }
+  }
 
   const data: DeploymentToml = {
     cells: [
@@ -91,15 +106,25 @@ export function generateDeploymentTomlInPath(
   }
 }
 
+function isForeignAbsolutePath(filePath: string): boolean {
+  // Windows drive-qualified (C:\... or C:/...) and UNC (\\server\share) absolute paths
+  return /^[A-Za-z]:[\\/]/.test(filePath) || /^\\\\/.test(filePath);
+}
+
 /**
- * Reads deployment.toml. Legacy absolute `file` paths are returned as-is (normalized);
- * relative `file` paths are resolved against `baseDir` (the project root, default cwd).
+ * Reads deployment.toml. Legacy absolute `file` paths are preserved (foreign Windows absolute
+ * spellings verbatim, local absolute paths normalized); relative `file` paths are resolved
+ * against `baseDir` (the project root, default cwd).
  */
 export function readDeploymentTomlInPath(filePath: string, baseDir: string = process.cwd()) {
   const file = fs.readFileSync(filePath, 'utf-8');
   const data = toml.parse(file) as unknown as DeploymentToml;
   const rawFile = data.cells[0].location.file as string;
-  const resolvedFile = path.isAbsolute(rawFile) ? path.normalize(rawFile) : path.resolve(baseDir, rawFile);
+  const resolvedFile = isForeignAbsolutePath(rawFile)
+    ? rawFile
+    : path.isAbsolute(rawFile)
+      ? path.normalize(rawFile)
+      : path.resolve(baseDir, rawFile);
   return {
     cells: [
       {

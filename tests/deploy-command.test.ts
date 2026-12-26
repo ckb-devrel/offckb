@@ -279,7 +279,7 @@ describe('deploy command Phase 0 guardrails and filtering', () => {
     }) as typeof fs.readFileSync);
 
     try {
-      await expect(deploy({ network: Network.devnet, target: tmpDir, privkey: CUSTOM_KEY, yes: true })).rejects.toThrow(
+      await expect(deploy({ network: Network.devnet, target: tmpDir, privkey: CUSTOM_KEY })).rejects.toThrow(
         /Preflight readability/,
       );
       expect(mockDeployBinaries).not.toHaveBeenCalled();

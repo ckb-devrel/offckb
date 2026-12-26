@@ -256,7 +256,7 @@ offckb deploy --network <devnet/testnet> --target <path-to-your-contract-binary-
 ```
 
 - Deployment info is written to the `output-folder-path` you specify.
-- `deployment.toml` stores each artifact `location.file` as a path **relative to the project root directory** (the current working directory where `offckb deploy` runs), using forward slashes, so records can be shared across team machines and CI. When reading an existing `deployment.toml`, relative paths are resolved against that project root while legacy absolute `file` paths continue to be read as-is.
+- `deployment.toml` stores each artifact `location.file` as a path **relative to the project root directory** (the current working directory where `offckb deploy` runs), using forward slashes, so records can be shared across team machines and CI. Project-internal symlink aliases (e.g. `build/current` pointing to a build/cache target) are preserved as relative aliases when they resolve to the selected file. When reading an existing `deployment.toml`, relative paths are resolved against that project root; legacy local absolute `file` paths are read as absolute paths and foreign Windows drive/UNC absolute paths (`C:\...`, `\\server\...`) are preserved verbatim.
 
 **Artifact selection and `--only` / `--exclude` options**
 

@@ -67,15 +67,21 @@ export function defaultArtifactSkipReason(entryPath: string): string | null {
 }
 
 function splitPatternList(input: string): string[] {
-  // Split on commas outside bracket glob classes so classes like [a,b] stay intact.
+  // Split on commas outside complete bracket glob classes; mirror globToRegExp, where an
+  // unmatched `[` (no closing `]` ahead) is treated as a literal character rather than a class.
   const parts: string[] = [];
   let current = '';
-  let inBracket = false;
-  for (const ch of input) {
-    if (ch === '[') inBracket = true;
-    else if (ch === ']') inBracket = false;
-
-    if (ch === ',' && !inBracket) {
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (ch === '[') {
+      const closeIdx = input.indexOf(']', i + 1);
+      if (closeIdx !== -1) {
+        current += input.slice(i, closeIdx + 1);
+        i = closeIdx;
+        continue;
+      }
+    }
+    if (ch === ',') {
       parts.push(current);
       current = '';
     } else {
