@@ -31,6 +31,23 @@ function isInteractiveTerminal(): boolean {
   return Boolean(process.stdin.isTTY && process.stdout.isTTY) && !process.env.CI && !isJsonMode;
 }
 
+/**
+ * Anchors a deploy target against cwd without lexical `..` collapse (preserving POSIX `symlink/..`
+ * traversal), except Windows drive-relative targets like `C:build\\foo.bc` which require drive-aware resolution.
+ */
+export function resolveDeployTargetPath(
+  target: string,
+  cwd: string = process.cwd(),
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const p = platform === 'win32' ? path.win32 : path.posix;
+  if (p.isAbsolute(target)) return target;
+  if (platform === 'win32' && /^[A-Za-z]:/.test(target)) {
+    return p.resolve(cwd, target);
+  }
+  return cwd + p.sep + target;
+}
+
 export async function deploy(
   opt: DeployOptions = { network: Network.devnet, typeId: false, target: './', output: './deployment' },
 ) {
@@ -77,8 +94,7 @@ export async function deploy(
   const output = opt.output ?? './deployment';
 
   const outputFolder = isAbsolutePath(output) ? output : path.resolve(process.cwd(), output);
-  // Preserve OS path resolution (`symlink/..`) for target by avoiding lexical path.resolve collapsing.
-  const binFilesOrFolder = isAbsolutePath(targetFolder) ? targetFolder : process.cwd() + path.sep + targetFolder;
+  const binFilesOrFolder = resolveDeployTargetPath(targetFolder);
   const { selected: binPaths, skipped } = selectDeployArtifacts(binFilesOrFolder, {
     only: opt.only,
     exclude: opt.exclude,

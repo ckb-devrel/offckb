@@ -41,6 +41,25 @@ export function tryRealpathNative(targetPath: string): string | null {
   }
 }
 
+function isRelativePathString(p: string): boolean {
+  return p.length > 0 && !path.isAbsolute(p) && !isForeignAbsolutePath(p);
+}
+
+/** Finds the suffix after the longest path prefix that physically resolves to `physicalBaseDir`. */
+function projectRelativeSuffix(joinedInput: string, physicalBaseDir: string): string | null {
+  let end = joinedInput.length;
+  while (end > 0) {
+    const slashIdx = Math.max(joinedInput.lastIndexOf('/', end - 1), joinedInput.lastIndexOf('\\', end - 1));
+    if (slashIdx <= 0) break;
+    const prefix = joinedInput.slice(0, slashIdx);
+    if (tryRealpathNative(prefix) === physicalBaseDir) {
+      return joinedInput.slice(slashIdx + 1);
+    }
+    end = slashIdx;
+  }
+  return null;
+}
+
 export function generateDeploymentTomlInPath(
   options: DeploymentOptions,
   outputFilePath: string,
@@ -48,28 +67,34 @@ export function generateDeploymentTomlInPath(
 ) {
   const rawInput = options.binFilePath;
   // Join without lexical path.resolve/path.normalize first so `symlink-dir/..` is resolved by the OS.
-  const joinedInput = path.isAbsolute(rawInput) ? rawInput : path.resolve(baseDir) + path.sep + rawInput;
-  const fallbackAbs = path.resolve(baseDir, rawInput);
-  const physicalArtifact = tryRealpathNative(joinedInput) ?? fallbackAbs;
-  const physicalBaseDir = tryRealpathNative(baseDir) ?? path.resolve(baseDir);
+  const baseDirClean = path.resolve(baseDir);
+  const joinedInput = path.isAbsolute(rawInput) ? rawInput : baseDirClean + path.sep + rawInput;
+  const physicalBaseDir = tryRealpathNative(baseDir) ?? baseDirClean;
+  const physicalArtifact = tryRealpathNative(joinedInput) ?? path.resolve(physicalBaseDir, rawInput);
 
-  // Normalize the parent directory physically while preserving the entry's own basename.
-  // Keeps portable in-project artifact symlinks (e.g. build/current -> external cache) as
-  // stable relative aliases, collapses project-root symlink aliases, and handles `symlink/..`.
-  const sepIndex = Math.max(joinedInput.lastIndexOf('/'), joinedInput.lastIndexOf('\\'));
-  const rawParent = sepIndex > 0 ? joinedInput.slice(0, sepIndex) : path.parse(joinedInput).root;
-  const entryName = joinedInput.slice(sepIndex + 1) || path.basename(joinedInput);
-  const physicalParent = tryRealpathNative(rawParent) ?? path.dirname(fallbackAbs);
-  const candidateIdentityPath = path.join(physicalParent, entryName);
-  const identityPath =
-    tryRealpathNative(candidateIdentityPath) === physicalArtifact ? candidateIdentityPath : physicalArtifact;
+  // Prefer a project-relative alias (file OR directory alias like build/current/counter.bc) whenever
+  // BOTH its OS traversal and its lexical resolution reach the exact same selected physical file.
+  // When lexical resolution changes identity (e.g. `symlink/..`), fall back to physical relative path.
+  const foundSuffix = projectRelativeSuffix(joinedInput, physicalBaseDir);
+  const rawCandidateRel =
+    foundSuffix ??
+    (path.isAbsolute(rawInput)
+      ? path.relative(physicalBaseDir, physicalArtifact)
+      : rawInput.replace(/^(?:\.[/\\])+/, ''));
+  const candidateAliasRel = rawCandidateRel.replace(/\//g, path.sep);
 
-  // Compute relative paths in one consistent coordinate system (physical project root + physical target).
-  const relToPhysicalProject = path.relative(physicalBaseDir, identityPath);
+  const physicalFallbackRel = path.relative(physicalBaseDir, physicalArtifact);
+  let chosenRel = physicalFallbackRel;
+  if (
+    isRelativePathString(candidateAliasRel) &&
+    tryRealpathNative(physicalBaseDir + path.sep + candidateAliasRel) === physicalArtifact &&
+    tryRealpathNative(path.resolve(physicalBaseDir, candidateAliasRel)) === physicalArtifact
+  ) {
+    chosenRel = candidateAliasRel;
+  }
+
   const storedBinFilePath =
-    relToPhysicalProject && !path.isAbsolute(relToPhysicalProject)
-      ? relToPhysicalProject.split(path.sep).join('/')
-      : physicalArtifact;
+    chosenRel && !path.isAbsolute(chosenRel) ? chosenRel.split(path.sep).join('/') : physicalArtifact;
 
   const data: DeploymentToml = {
     cells: [
@@ -106,14 +131,18 @@ function isForeignAbsolutePath(filePath: string): boolean {
 /**
  * Reads deployment.toml. Absolute `file` paths (local or foreign Windows) are returned with their
  * exact stored spelling unchanged (preserving symlink/.. identity and README compatibility);
- * relative `file` paths are resolved against `baseDir` (the project root, default cwd).
+ * relative `file` paths are anchored to the physical project root (`realpathSync.native(baseDir)`) and
+ * concatenated without lexical `..` collapse so OS traversal resolves `symlink/..` identically to writes.
  */
 export function readDeploymentTomlInPath(filePath: string, baseDir: string = process.cwd()) {
   const file = fs.readFileSync(filePath, 'utf-8');
   const data = toml.parse(file) as unknown as DeploymentToml;
   const rawFile = data.cells[0].location.file as string;
+  const physicalBaseDir = tryRealpathNative(baseDir) ?? path.resolve(baseDir);
   const resolvedFile =
-    isForeignAbsolutePath(rawFile) || path.isAbsolute(rawFile) ? rawFile : path.resolve(baseDir, rawFile);
+    isForeignAbsolutePath(rawFile) || path.isAbsolute(rawFile)
+      ? rawFile
+      : physicalBaseDir + path.sep + rawFile.split('/').join(path.sep);
   return {
     cells: [
       {

@@ -3,7 +3,12 @@ import os from 'os';
 import path from 'path';
 import toml from '@iarna/toml';
 import { ccc } from '@ckb-ccc/core';
-import { generateDeploymentTomlInPath, readDeploymentTomlInPath, DeploymentOptions } from '../src/deploy/toml';
+import {
+  generateDeploymentTomlInPath,
+  readDeploymentTomlInPath,
+  tryRealpathNative,
+  DeploymentOptions,
+} from '../src/deploy/toml';
 import { generateScriptInfoJsonFile } from '../src/deploy/script';
 import {
   deploymentRecipeToJson,
@@ -65,14 +70,15 @@ describe('deployment.toml relative paths', () => {
     expect(parsed.cells[0].location.file).toBe('build/release dir/my contract.bc');
 
     // Read from a different cwd/baseDir-independent explicit projectRoot
+    const readRoot = tryRealpathNative(projectRoot)!;
     const readBack = readDeploymentTomlInPath(tomlPath, projectRoot);
-    expect(readBack.cells[0].location.file).toBe(path.resolve(projectRoot, 'build/release dir/my contract.bc'));
+    expect(readBack.cells[0].location.file).toBe(path.join(readRoot, 'build', 'release dir', 'my contract.bc'));
     expect(readBack.cells[0].enableTypeId).toBe(true);
 
     // Relative binFilePath input is also stored relative to baseDir
     generateDeploymentTomlInPath({ ...options, binFilePath: 'build/rel.bc' }, tomlPath, projectRoot);
     expect(readDeploymentTomlInPath(tomlPath, projectRoot).cells[0].location.file).toBe(
-      path.join(projectRoot, 'build/rel.bc'),
+      path.join(readRoot, 'build', 'rel.bc'),
     );
   });
 
@@ -160,7 +166,7 @@ describe('deployment.toml relative paths', () => {
       fs.symlinkSync(path.join(cache2, 'bin'), path.join(checkout2, 'build', 'current-contract'));
 
       const resolved2 = readDeploymentTomlInPath(tomlPath, checkout2).cells[0].location.file;
-      expect(resolved2).toBe(path.join(checkout2, 'build', 'current-contract'));
+      expect(resolved2).toBe(path.join(tryRealpathNative(checkout2)!, 'build', 'current-contract'));
       expect(fs.readFileSync(resolved2, 'utf8')).toBe('cache-two');
 
       // 3) Legacy local absolute path with symlink/.. is preserved verbatim on read
@@ -280,15 +286,96 @@ describe('deployment.toml relative paths', () => {
         aliasPath,
       );
       expect(readDeploymentTomlInPath(tomlPath, physicalProject).cells[0].location.file).toBe(
-        path.join(physicalProject, 'build', 'my contract'),
+        path.join(tryRealpathNative(physicalProject)!, 'build', 'my contract'),
       );
 
       // Round-trip on a different project location (e.g. teammate checkout) resolves cleanly there
       const otherCheckout = path.join(baseDir, 'other teammate checkout');
       fs.mkdirSync(path.join(otherCheckout, 'build'), { recursive: true });
-      const expectedBin = path.join(otherCheckout, 'build', 'my contract');
+      const expectedBin = path.join(tryRealpathNative(otherCheckout)!, 'build', 'my contract');
       fs.writeFileSync(expectedBin, 'bin');
       expect(readDeploymentTomlInPath(tomlPath, otherCheckout).cells[0].location.file).toBe(expectedBin);
+    } finally {
+      fs.rmSync(baseDir, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves project-internal directory aliases on relocation and resolves cross-parent root aliases consistently', () => {
+    if (process.platform === 'win32') return;
+    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'offckb dir alias test '));
+    try {
+      // A) Directory symlink alias `build/current` -> per-checkout external cache, passed via root alias
+      const ws1 = path.join(baseDir, 'ws1');
+      fs.mkdirSync(path.join(ws1, 'proj', 'build'), { recursive: true });
+      fs.symlinkSync(path.join(ws1, 'proj'), path.join(ws1, 'root-alias'), 'dir');
+      const cache1 = path.join(baseDir, 'cache-one-dir');
+      fs.mkdirSync(cache1, { recursive: true });
+      fs.writeFileSync(path.join(cache1, 'counter.bc'), 'counter-cache-one');
+      fs.symlinkSync(cache1, path.join(ws1, 'proj', 'build', 'current'), 'dir');
+
+      const dirAliasToml = path.join(baseDir, 'dir-alias.toml');
+      const dirAliasInput =
+        path.join(ws1, 'root-alias') + path.sep + 'build' + path.sep + 'current' + path.sep + 'counter.bc';
+      generateDeploymentTomlInPath(
+        { name: 'counter', binFilePath: dirAliasInput, enableTypeId: false, lockScript: LOCK_SCRIPT },
+        dirAliasToml,
+        path.join(ws1, 'proj'),
+      );
+      const parsed = toml.parse(fs.readFileSync(dirAliasToml, 'utf8')) as unknown as {
+        cells: { location: { file: string } }[];
+      };
+      expect(parsed.cells[0].location.file).toBe('build/current/counter.bc');
+
+      const ws2 = path.join(baseDir, 'ws2');
+      fs.mkdirSync(path.join(ws2, 'proj', 'build'), { recursive: true });
+      fs.symlinkSync(path.join(ws2, 'proj'), path.join(ws2, 'root-alias'), 'dir');
+      const cache2 = path.join(baseDir, 'cache-two-dir');
+      fs.mkdirSync(cache2, { recursive: true });
+      fs.writeFileSync(path.join(cache2, 'counter.bc'), 'counter-cache-two');
+      fs.symlinkSync(cache2, path.join(ws2, 'proj', 'build', 'current'), 'dir');
+
+      const readDirAlias = readDeploymentTomlInPath(dirAliasToml, path.join(ws2, 'root-alias')).cells[0].location.file;
+      expect(fs.readFileSync(readDirAlias, 'utf8')).toBe('counter-cache-two');
+
+      // B) Cross-parent root alias: symlink in wsCross points to project in a DIFFERENT parent directory
+      const wsCross = path.join(baseDir, 'ws-cross');
+      const elsewhere = path.join(baseDir, 'elsewhere');
+      fs.mkdirSync(wsCross, { recursive: true });
+      fs.mkdirSync(path.join(elsewhere, 'proj'), { recursive: true });
+      fs.symlinkSync(path.join(elsewhere, 'proj'), path.join(wsCross, 'proj-link'), 'dir');
+      fs.mkdirSync(path.join(wsCross, 'shared'), { recursive: true });
+      fs.writeFileSync(path.join(wsCross, 'shared', 'coin.bc'), 'wrong-alias-parent-coin');
+      fs.mkdirSync(path.join(elsewhere, 'shared'), { recursive: true });
+      fs.writeFileSync(path.join(elsewhere, 'shared', 'coin.bc'), 'right-physical-parent-coin');
+
+      const crossToml = path.join(baseDir, 'cross.toml');
+      const crossBase = path.join(wsCross, 'proj-link');
+      const crossInput = crossBase + path.sep + '..' + path.sep + 'shared' + path.sep + 'coin.bc';
+      generateDeploymentTomlInPath(
+        { name: 'coin', binFilePath: crossInput, enableTypeId: false, lockScript: LOCK_SCRIPT },
+        crossToml,
+        crossBase,
+      );
+      const crossRead = readDeploymentTomlInPath(crossToml, crossBase).cells[0].location.file;
+      expect(fs.readFileSync(crossRead, 'utf8')).toBe('right-physical-parent-coin');
+
+      // C) Legacy relative record containing `symlink/..` is read via OS traversal, not lexical collapse
+      const proj = path.join(ws1, 'proj');
+      fs.mkdirSync(path.join(proj, 'realA', 'sub'), { recursive: true });
+      fs.symlinkSync(path.join(proj, 'realA', 'sub'), path.join(proj, 'link'), 'dir');
+      fs.writeFileSync(path.join(proj, 'coin.bc'), 'legacy-lexical-wrong');
+      fs.writeFileSync(path.join(proj, 'realA', 'coin.bc'), 'legacy-physical-right');
+
+      const legacyRelToml = path.join(baseDir, 'legacy-rel.toml');
+      fs.writeFileSync(
+        legacyRelToml,
+        toml.stringify({
+          cells: [{ name: 'c', enable_type_id: false, location: { file: 'link/../coin.bc' } }],
+          lock: { code_hash: LOCK_SCRIPT.codeHash, args: LOCK_SCRIPT.args, hash_type: LOCK_SCRIPT.hashType },
+        } as never),
+      );
+      const legacyRelRead = readDeploymentTomlInPath(legacyRelToml, proj).cells[0].location.file;
+      expect(fs.readFileSync(legacyRelRead, 'utf8')).toBe('legacy-physical-right');
     } finally {
       fs.rmSync(baseDir, { recursive: true, force: true });
     }

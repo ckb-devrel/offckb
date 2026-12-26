@@ -25,7 +25,7 @@ jest.mock('../src/util/logger', () => ({
   logger: { info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn(), isJsonMode: jest.fn(() => false) },
 }));
 
-import { deploy } from '../src/cmd/deploy';
+import { deploy, resolveDeployTargetPath } from '../src/cmd/deploy';
 import { isBuiltInDevKey } from '../src/util/fork-safety';
 import { logger } from '../src/util/logger';
 
@@ -280,6 +280,19 @@ describe('deploy command Phase 0 guardrails and filtering', () => {
     const passedPaths = mockDeployBinaries.mock.calls[0][1] as string[];
     expect(passedPaths).toHaveLength(1);
     expect(fs.readFileSync(passedPaths[0], 'utf8')).toBe('right-bytes');
+  });
+
+  it('resolveDeployTargetPath handles Windows drive-relative paths and keeps POSIX symlink traversal un-collapsed', () => {
+    expect(resolveDeployTargetPath('C:build\\contract.bc', 'C:\\project', 'win32')).toBe(
+      'C:\\project\\build\\contract.bc',
+    );
+    expect(resolveDeployTargetPath('C:\\abs\\contract.bc', 'C:\\project', 'win32')).toBe('C:\\abs\\contract.bc');
+    expect(resolveDeployTargetPath('build\\contract.bc', 'C:\\project', 'win32')).toBe(
+      'C:\\project\\build\\contract.bc',
+    );
+    expect(resolveDeployTargetPath('link/../contract.bc', '/home/dev/proj', 'posix')).toBe(
+      '/home/dev/proj/link/../contract.bc',
+    );
   });
 
   it('fails preflight readability before prompting or broadcasting any batch transactions', async () => {
