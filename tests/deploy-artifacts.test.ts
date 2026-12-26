@@ -132,11 +132,18 @@ describe('selectDeployArtifacts', () => {
     fs.writeFileSync(excludedUnreadable, Buffer.from('0x7fELF', 'hex'));
     const defaultScanUnreadable = path.join(tmpDir, 'unknown-unreadable.bin');
     fs.writeFileSync(defaultScanUnreadable, Buffer.from([0x99, 0x88]));
-    fs.chmodSync(excludedUnreadable, 0o000);
-    fs.chmodSync(defaultScanUnreadable, 0o000);
+
+    // Mock EACCES on openSync (chmod 000 is not enforced on Windows CI)
+    const realOpenSync = fs.openSync.bind(fs);
+    const openSpy = jest.spyOn(fs, 'openSync').mockImplementation(((filePath: fs.PathLike, ...rest: unknown[]) => {
+      if (filePath === excludedUnreadable || filePath === defaultScanUnreadable) {
+        throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+      }
+      return (realOpenSync as (...args: unknown[]) => number)(filePath, ...rest);
+    }) as typeof fs.openSync);
 
     try {
-      // Excluded by --only/--exclude: never opened for ELF magic check
+      // Excluded by --only/--exclude: openSync must NEVER be called for them
       const onlyResult = selectDeployArtifacts(tmpDir, { only: ['good.bc'] });
       expect(onlyResult.selected).toEqual([goodBc]);
       expect(onlyResult.skipped.find((s) => s.path === excludedUnreadable)?.reason).toMatch(/--only/);
@@ -145,14 +152,17 @@ describe('selectDeployArtifacts', () => {
       const excludeResult = selectDeployArtifacts(tmpDir, { exclude: ['*.bin'] });
       expect(excludeResult.selected).toEqual([goodBc]);
       expect(excludeResult.skipped.find((s) => s.path === excludedUnreadable)?.reason).toMatch(/--exclude/);
+      expect(openSpy).not.toHaveBeenCalledWith(excludedUnreadable, expect.anything());
+      expect(openSpy).not.toHaveBeenCalledWith(defaultScanUnreadable, expect.anything());
 
       // Default scan: unreadable non-.bc file fails ELF open gracefully with a skip reason, batch continues
+      openSpy.mockClear();
       const defaultResult = selectDeployArtifacts(tmpDir);
       expect(defaultResult.selected).toEqual([goodBc]);
       expect(defaultResult.skipped.find((s) => s.path === defaultScanUnreadable)?.reason).toMatch(/unreadable/);
+      expect(openSpy).toHaveBeenCalledWith(defaultScanUnreadable, 'r');
     } finally {
-      fs.chmodSync(excludedUnreadable, 0o644);
-      fs.chmodSync(defaultScanUnreadable, 0o644);
+      openSpy.mockRestore();
     }
   });
 
