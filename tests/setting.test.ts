@@ -50,7 +50,7 @@ describe('settings ckb-tui version handling', () => {
       const settings = readSettings();
 
       expect(settings.tools.ckbTui.version).toBe(defaultSettings.tools.ckbTui.version);
-      expect(logger.info).toHaveBeenCalledWith(expect.stringContaining('v0.1.3'));
+      expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('v0.1.3'));
       // Unrelated user settings survive the upgrade.
       expect(settings.proxy).toEqual({ host: '127.0.0.1', port: 8080 });
     });
@@ -59,14 +59,14 @@ describe('settings ckb-tui version handling', () => {
       writeConfig({ tools: { ckbTui: { version: 'v9.9.9' } } });
 
       expect(readSettings().tools.ckbTui.version).toBe('v9.9.9');
-      expect(logger.info).not.toHaveBeenCalledWith(expect.stringContaining('Upgrading bundled ckb-tui'));
+      expect(logger.warn).not.toHaveBeenCalledWith(expect.stringContaining('Upgrading bundled ckb-tui'));
     });
 
     it('leaves the shipped default untouched without logging an upgrade', () => {
       writeConfig({ tools: { ckbTui: { version: defaultSettings.tools.ckbTui.version } } });
 
       expect(readSettings().tools.ckbTui.version).toBe(defaultSettings.tools.ckbTui.version);
-      expect(logger.info).not.toHaveBeenCalledWith(expect.stringContaining('Upgrading bundled ckb-tui'));
+      expect(logger.warn).not.toHaveBeenCalledWith(expect.stringContaining('Upgrading bundled ckb-tui'));
     });
 
     it('leaves an unparseable version for install-time validation to report', () => {

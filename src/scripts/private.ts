@@ -108,13 +108,15 @@ export function getDevnetSystemScriptsFromListHashes(): SystemScriptsRecord | nu
   return resolveDevnetSystemScripts()?.scripts ?? null;
 }
 
-export function toCCCKnownScripts(scripts: SystemScriptsRecord) {
-  const DEVNET_SCRIPTS: Record<string, Pick<Script, 'codeHash' | 'hashType'> & { cellDeps: CellDepInfoLike[] }> = {
-    [KnownScript.Secp256k1Blake160]: scripts.secp256k1_blake160_sighash_all!.script,
-    [KnownScript.Secp256k1Multisig]: scripts.secp256k1_blake160_multisig_all!.script,
-    [KnownScript.AnyoneCanPay]: scripts.anyone_can_pay!.script,
-    [KnownScript.OmniLock]: scripts.omnilock!.script,
-    [KnownScript.XUdt]: scripts.xudt!.script,
+type KnownScriptConfig = Pick<Script, 'codeHash' | 'hashType'> & { cellDeps: CellDepInfoLike[] };
+
+export function toCCCKnownScripts(scripts: SystemScriptsRecord): Record<string, KnownScriptConfig> {
+  const knownScripts: Record<string, KnownScriptConfig | undefined> = {
+    [KnownScript.Secp256k1Blake160]: scripts.secp256k1_blake160_sighash_all?.script,
+    [KnownScript.Secp256k1Multisig]: scripts.secp256k1_blake160_multisig_all?.script,
+    [KnownScript.AnyoneCanPay]: scripts.anyone_can_pay?.script,
+    [KnownScript.OmniLock]: scripts.omnilock?.script,
+    [KnownScript.XUdt]: scripts.xudt?.script,
     [KnownScript.TypeId]: {
       codeHash: '0x00000000000000000000000000000000000000000000000000545950455f4944',
       hashType: 'type',
@@ -123,9 +125,13 @@ export function toCCCKnownScripts(scripts: SystemScriptsRecord) {
     // ccc >= 1.14.0 calls getKnownScript(NervosDao) during completeFeeBy
     // for all inputs. Devnet deploys the DAO system cell, so map it to the
     // actual devnet script derived from list-hashes.
-    [KnownScript.NervosDao]: scripts.dao!.script,
+    [KnownScript.NervosDao]: scripts.dao?.script,
   };
-  return DEVNET_SCRIPTS;
+  // A custom devnet may lack some scripts. Leave those out so ccc reports the
+  // missing script by name when something needs it.
+  return Object.fromEntries(
+    Object.entries(knownScripts).filter((entry): entry is [string, KnownScriptConfig] => entry[1] != null),
+  );
 }
 
 export function buildCCCDevnetKnownScripts() {

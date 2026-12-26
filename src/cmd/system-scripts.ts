@@ -1,8 +1,9 @@
-import { SystemScriptsRecord } from '../scripts/type';
+import { SystemScriptName, SystemScriptsRecord } from '../scripts/type';
 import { Network, NetworkOption } from '../type/base';
 import { MAINNET_SYSTEM_SCRIPTS, TESTNET_SYSTEM_SCRIPTS } from '../scripts/public';
 import { logger } from '../util/logger';
 import { resolveDevnetSystemScripts, toCCCKnownScripts } from '../scripts/private';
+import { genSystemScriptsJsonFile, writeJsonFile } from '../scripts/gen';
 
 export enum PrintStyle {
   system = 'system',
@@ -13,38 +14,70 @@ export interface PrintProps extends NetworkOption {
   style?: PrintStyle;
 }
 
-export async function printSystemScripts({ style = PrintStyle.system, network = Network.devnet }: PrintProps) {
-  let systemScripts: SystemScriptsRecord | null;
+export interface ExportProps {
+  output: string;
+  style?: PrintStyle;
+  network?: Network;
+}
+
+interface ResolvedSystemScripts {
+  scripts: SystemScriptsRecord;
+  label: string;
+  addressPrefix: 'ckb' | 'ckt';
+}
+
+function resolveSystemScripts(network: Network): ResolvedSystemScripts {
+  if (network === Network.mainnet) {
+    return { scripts: MAINNET_SYSTEM_SCRIPTS, label: 'MAINNET', addressPrefix: 'ckb' };
+  }
+  if (network === Network.testnet) {
+    return { scripts: TESTNET_SYSTEM_SCRIPTS, label: 'TESTNET', addressPrefix: 'ckt' };
+  }
+
+  const resolved = resolveDevnetSystemScripts();
+  if (resolved == null) {
+    throw new Error('Unable to resolve the devnet system scripts.');
+  }
   // Display label and address prefix follow the chain the devnet actually
   // runs: a fork carries the source chain's genesis, scripts and prefix.
-  let label = network.toUpperCase();
-  let addressPrefix: 'ckb' | 'ckt' = network === Network.mainnet ? 'ckb' : 'ckt';
-  if (network === Network.mainnet) {
-    systemScripts = MAINNET_SYSTEM_SCRIPTS;
-  } else if (network === Network.testnet) {
-    systemScripts = TESTNET_SYSTEM_SCRIPTS;
-  } else {
-    const resolved = resolveDevnetSystemScripts();
-    systemScripts = resolved?.scripts ?? null;
-    if (resolved?.forkedFrom) {
-      label = `DEVNET (fork of ${resolved.forkedFrom.toUpperCase()})`;
-      addressPrefix = resolved.forkedFrom === 'mainnet' ? 'ckb' : 'ckt';
-    }
+  return {
+    scripts: resolved.scripts,
+    label: resolved.forkedFrom ? `DEVNET (fork of ${resolved.forkedFrom.toUpperCase()})` : 'DEVNET',
+    addressPrefix: resolved.forkedFrom === 'mainnet' ? 'ckb' : 'ckt',
+  };
+}
+
+function toExportData({ scripts, addressPrefix }: ResolvedSystemScripts, style: PrintStyle) {
+  switch (style) {
+    case PrintStyle.lumos:
+      return toLumosConfig(scripts, addressPrefix);
+    case PrintStyle.ccc:
+      return toCCCKnownScripts(scripts);
+    case PrintStyle.system:
+      return scripts;
   }
+}
 
-  if (!systemScripts) return logger.info(`SystemScripts is null, ${network}`);
-
+export async function printSystemScripts({ style = PrintStyle.system, network = Network.devnet }: PrintProps) {
+  const resolved = resolveSystemScripts(network);
   if (style === PrintStyle.system) {
-    return printInSystemStyle(systemScripts, label);
+    return printInSystemStyle(resolved.scripts, resolved.label);
   }
+  // The JSON is the command's primary output: it must reach stdout even when
+  // LOG_LEVEL silences info logs, and must not corrupt the single JSON result
+  // line in --json mode.
+  const scripts = toExportData(resolved, style);
+  if (!logger.isJsonMode()) process.stdout.write(`${JSON.stringify(scripts, null, 2)}\n`);
+  logger.result({ command: 'system-scripts', network, exportStyle: style, scripts });
+}
 
-  if (style === PrintStyle.lumos) {
-    return printInLumosConfigStyle(systemScripts, label, addressPrefix);
+export async function exportSystemScripts({ output, style, network }: ExportProps) {
+  // A bare `--output` keeps the all-networks file that project templates import.
+  if (style == null && network == null) {
+    return genSystemScriptsJsonFile(output);
   }
-
-  if (style === PrintStyle.ccc) {
-    return printInCCCStyle(systemScripts, label);
-  }
+  const resolved = resolveSystemScripts(network ?? Network.devnet);
+  writeJsonFile(output, toExportData(resolved, style ?? PrintStyle.system));
 }
 
 export function printInSystemStyle(systemScripts: SystemScriptsRecord, label: string) {
@@ -62,128 +95,37 @@ export function printInSystemStyle(systemScripts: SystemScriptsRecord, label: st
   }
 }
 
-export function printInLumosConfigStyle(scripts: SystemScriptsRecord, label: string, addressPrefix: 'ckb' | 'ckt') {
-  const config = toLumosConfig(scripts, addressPrefix);
-  logger.info(`*** CKB ${label} System Scripts As LumosConfig ***\n`);
-  logger.info(JSON.stringify(config, null, 2));
-}
-
-export function printInCCCStyle(scripts: SystemScriptsRecord, label: string) {
-  const knownsScripts = toCCCKnownScripts(scripts);
-  logger.info(`*** CKB ${label} System Scripts As CCC KnownScripts ***\n`);
-  logger.info(JSON.stringify(knownsScripts, null, 2));
-}
+const LUMOS_SCRIPTS: { key: string; name: SystemScriptName; shortId?: number }[] = [
+  { key: 'SECP256K1_BLAKE160', name: SystemScriptName.secp256k1_blake160_sighash_all, shortId: 1 },
+  { key: 'SECP256K1_BLAKE160_MULTISIG', name: SystemScriptName.secp256k1_blake160_multisig_all },
+  { key: 'DAO', name: SystemScriptName.dao, shortId: 2 },
+  { key: 'SUDT', name: SystemScriptName.sudt },
+  { key: 'XUDT', name: SystemScriptName.xudt },
+  { key: 'OMNILOCK', name: SystemScriptName.omnilock },
+  { key: 'ANYONE_CAN_PAY', name: SystemScriptName.anyone_can_pay },
+  { key: 'SPORE', name: SystemScriptName.spore },
+  { key: 'SPORE_CLUSTER', name: SystemScriptName.spore_cluster },
+  { key: 'ALWAYS_SUCCESS', name: SystemScriptName.always_success },
+  { key: 'SPORE_CLUSTER_AGENT', name: SystemScriptName.spore_cluster_agent },
+  { key: 'SPORE_CLUSTER_PROXY', name: SystemScriptName.spore_cluster_proxy },
+  { key: 'SPORE_LUA', name: SystemScriptName.spore_extension_lua },
+];
 
 export function toLumosConfig(scripts: SystemScriptsRecord, addressPrefix: 'ckb' | 'ckt' = 'ckt') {
-  const config = {
-    PREFIX: addressPrefix,
-    SCRIPTS: {
-      SECP256K1_BLAKE160: {
-        CODE_HASH: scripts.secp256k1_blake160_sighash_all!.script.codeHash,
-        HASH_TYPE: scripts.secp256k1_blake160_sighash_all!.script.hashType,
-        TX_HASH: scripts.secp256k1_blake160_sighash_all!.script.cellDeps[0].cellDep.outPoint.txHash,
-        INDEX: '0x' + scripts.secp256k1_blake160_sighash_all!.script.cellDeps[0].cellDep.outPoint.index.toString(16),
-        DEP_TYPE: scripts.secp256k1_blake160_sighash_all!.script.cellDeps[0].cellDep.depType,
-        SHORT_ID: 1,
-      },
-      SECP256K1_BLAKE160_MULTISIG: {
-        CODE_HASH: scripts.secp256k1_blake160_multisig_all!.script.codeHash,
-        HASH_TYPE: scripts.secp256k1_blake160_multisig_all!.script.hashType,
-        TX_HASH: scripts.secp256k1_blake160_multisig_all!.script.cellDeps[0].cellDep.outPoint.txHash,
-        INDEX: '0x' + scripts.secp256k1_blake160_multisig_all!.script.cellDeps[0].cellDep.outPoint.index.toString(16),
-        DEP_TYPE: scripts.secp256k1_blake160_multisig_all!.script.cellDeps[0].cellDep.depType,
-      },
-      DAO: {
-        CODE_HASH: scripts.dao!.script.codeHash,
-        HASH_TYPE: scripts.dao!.script.hashType,
-        TX_HASH: scripts.dao!.script.cellDeps[0].cellDep.outPoint.txHash,
-        INDEX: '0x' + scripts.dao!.script.cellDeps[0].cellDep.outPoint.index.toString(16),
-        DEP_TYPE: scripts.dao!.script.cellDeps[0].cellDep.depType,
-        SHORT_ID: 2,
-      },
-      SUDT: {
-        CODE_HASH: scripts.sudt!.script.codeHash,
-        HASH_TYPE: scripts.sudt!.script.hashType,
-        TX_HASH: scripts.sudt!.script.cellDeps[0].cellDep.outPoint.txHash,
-        INDEX: '0x' + scripts.sudt!.script.cellDeps[0].cellDep.outPoint.index.toString(16),
-        DEP_TYPE: scripts.sudt!.script.cellDeps[0].cellDep.depType,
-      },
-      XUDT: {
-        CODE_HASH: scripts.xudt!.script.codeHash,
-        HASH_TYPE: scripts.xudt!.script.hashType,
-        TX_HASH: scripts.xudt!.script.cellDeps[0].cellDep.outPoint.txHash,
-        INDEX: '0x' + scripts.xudt!.script.cellDeps[0].cellDep.outPoint.index.toString(16),
-        DEP_TYPE: scripts.xudt!.script.cellDeps[0].cellDep.depType,
-      },
-      OMNILOCK: {
-        CODE_HASH: scripts.omnilock!.script.codeHash,
-        HASH_TYPE: scripts.omnilock!.script.hashType,
-        TX_HASH: scripts.omnilock!.script.cellDeps[0].cellDep.outPoint.txHash,
-        INDEX: '0x' + scripts.omnilock!.script.cellDeps[0].cellDep.outPoint.index.toString(16),
-        DEP_TYPE: scripts.omnilock!.script.cellDeps[0].cellDep.depType,
-      },
-      ANYONE_CAN_PAY: {
-        CODE_HASH: scripts.anyone_can_pay!.script.codeHash,
-        HASH_TYPE: scripts.anyone_can_pay!.script.hashType,
-        TX_HASH: scripts.anyone_can_pay!.script.cellDeps[0].cellDep.outPoint.txHash,
-        INDEX: '0x' + scripts.anyone_can_pay!.script.cellDeps[0].cellDep.outPoint.index.toString(16),
-        DEP_TYPE: scripts.anyone_can_pay!.script.cellDeps[0].cellDep.depType,
-      },
-      SPORE: {
-        CODE_HASH: scripts.spore!.script.codeHash,
-        HASH_TYPE: scripts.spore!.script.hashType,
-        TX_HASH: scripts.spore!.script.cellDeps[0].cellDep.outPoint.txHash,
-        INDEX: '0x' + scripts.spore!.script.cellDeps[0].cellDep.outPoint.index.toString(16),
-        DEP_TYPE: scripts.spore!.script.cellDeps[0].cellDep.depType,
-      },
-      SPORE_CLUSTER: {
-        CODE_HASH: scripts.spore_cluster!.script.codeHash,
-        HASH_TYPE: scripts.spore_cluster!.script.hashType,
-        TX_HASH: scripts.spore_cluster!.script.cellDeps[0].cellDep.outPoint.txHash,
-        INDEX: '0x' + scripts.spore_cluster!.script.cellDeps[0].cellDep.outPoint.index.toString(16),
-        DEP_TYPE: scripts.spore_cluster!.script.cellDeps[0].cellDep.depType,
-      },
-    },
-  };
-  if (scripts.always_success) {
-    // @ts-expect-error we remove the lumos config type deps
-    config.SCRIPTS['ALWAYS_SUCCESS'] = {
-      CODE_HASH: scripts.always_success.script.codeHash,
-      HASH_TYPE: scripts.always_success.script.hashType,
-      TX_HASH: scripts.always_success.script.cellDeps[0].cellDep.outPoint.txHash,
-      INDEX: '0x' + scripts.always_success.script.cellDeps[0].cellDep.outPoint.index.toString(16),
-      DEP_TYPE: scripts.always_success.script.cellDeps[0].cellDep.depType,
+  // A custom devnet may lack some scripts; leave those out of the config.
+  const entries = LUMOS_SCRIPTS.flatMap(({ key, name, shortId }) => {
+    const script = scripts[name]?.script;
+    if (script == null) return [];
+    const { outPoint, depType } = script.cellDeps[0].cellDep;
+    const config = {
+      CODE_HASH: script.codeHash,
+      HASH_TYPE: script.hashType,
+      TX_HASH: outPoint.txHash,
+      INDEX: '0x' + outPoint.index.toString(16),
+      DEP_TYPE: depType,
+      ...(shortId == null ? {} : { SHORT_ID: shortId }),
     };
-  }
-  if (scripts.spore_cluster_agent) {
-    // @ts-expect-error we remove the lumos config type deps
-    config.SCRIPTS['SPORE_CLUSTER_AGENT'] = {
-      CODE_HASH: scripts.spore_cluster_agent.script.codeHash,
-      HASH_TYPE: scripts.spore_cluster_agent.script.hashType,
-      TX_HASH: scripts.spore_cluster_agent.script.cellDeps[0].cellDep.outPoint.txHash,
-      INDEX: '0x' + scripts.spore_cluster_agent.script.cellDeps[0].cellDep.outPoint.index.toString(16),
-      DEP_TYPE: scripts.spore_cluster_agent.script.cellDeps[0].cellDep.depType,
-    };
-  }
-  if (scripts.spore_cluster_proxy) {
-    // @ts-expect-error we remove the lumos config type deps
-    config.SCRIPTS['SPORE_CLUSTER_PROXY'] = {
-      CODE_HASH: scripts.spore_cluster_proxy.script.codeHash,
-      HASH_TYPE: scripts.spore_cluster_proxy.script.hashType,
-      TX_HASH: scripts.spore_cluster_proxy.script.cellDeps[0].cellDep.outPoint.txHash,
-      INDEX: '0x' + scripts.spore_cluster_proxy.script.cellDeps[0].cellDep.outPoint.index.toString(16),
-      DEP_TYPE: scripts.spore_cluster_proxy.script.cellDeps[0].cellDep.depType,
-    };
-  }
-  if (scripts.spore_extension_lua) {
-    // @ts-expect-error we remove the lumos config type deps
-    config.SCRIPTS['SPORE_LUA'] = {
-      CODE_HASH: scripts.spore_extension_lua.script.codeHash,
-      HASH_TYPE: scripts.spore_extension_lua.script.hashType,
-      TX_HASH: scripts.spore_extension_lua.script.cellDeps[0].cellDep.outPoint.txHash,
-      INDEX: '0x' + scripts.spore_extension_lua.script.cellDeps[0].cellDep.outPoint.index.toString(16),
-      DEP_TYPE: scripts.spore_extension_lua.script.cellDeps[0].cellDep.depType,
-    };
-  }
-  return config;
+    return [[key, config] as const];
+  });
+  return { PREFIX: addressPrefix, SCRIPTS: Object.fromEntries(entries) };
 }

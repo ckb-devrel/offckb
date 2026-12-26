@@ -32,6 +32,7 @@ import * as tar from 'tar';
 import * as settingModule from '../src/cfg/setting';
 import { parseToolDescriptor } from '../src/plugins/tool-descriptor';
 import { downloadToolFile, extractToolBinary } from '../src/plugins/tool-install';
+import { installNativeTool } from '../src/plugins/native';
 import { installPlugin } from '../src/plugins/install';
 import { readPluginManifest } from '../src/plugins/manifest';
 import { acquirePlugin, getNativeBinaryPath, listPlugins, pluginStoragePaths, removePlugin } from '../src/plugins/store';
@@ -87,6 +88,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   jest.restoreAllMocks();
+  Request.transport = undefined;
   if (previousHome === undefined) delete process.env.OFFCKB_PLUGIN_HOME;
   else process.env.OFFCKB_PLUGIN_HOME = previousHome;
   fs.rmSync(root, { recursive: true, force: true });
@@ -430,6 +432,62 @@ it('closes pending proxy CONNECT socket immediately when download deadline expir
       process.env[key] = value;
     }
   }
+});
+
+it('routes catalog archive downloads through Request.transport with exact local bytes and zero external fetches', async () => {
+  const zip = new AdmZip();
+  const member = `bin/${probeEntryName()}`;
+  zip.addFile(member, bytes);
+  zip.getEntry(member)!.header.attr = (0o100755 << 16) >>> 0;
+  const archive = zip.toBuffer();
+  const archiveUrl = 'https://tools.example/native-transport-probe.zip';
+  const requestedUrls: string[] = [];
+  Request.transport = async (url) => {
+    requestedUrls.push(url);
+    if (url !== archiveUrl) throw new Error(`Unexpected outbound request: ${url}`);
+    return new FetchResponse(Readable.from([archive]), { status: 200 });
+  };
+
+  const asset = {
+    url: archiveUrl,
+    sha256: sha256(archive),
+    format: 'zip' as const,
+    executable: member,
+  };
+  const platformKey = `${process.platform}-${process.arch}`;
+  const tool = {
+    name: 'native-transport-probe',
+    command: 'native-transport-probe',
+    description: 'Transport probe',
+    version: '1.0.0',
+    platforms: { [platformKey]: asset },
+  };
+  const options = { requested: tool.name, sourceKind: 'catalog' as const, reserved: new Set<string>() };
+
+  const installed = await installNativeTool(tool, 'latest', options);
+  expect(installed.alreadyInstalled).toBe(false);
+  expect(requestedUrls).toEqual([archiveUrl]);
+  expect(fs.readFileSync(getNativeBinaryPath(tool.command)!)).toEqual(bytes);
+
+  // Same-version reinstall is offline and must not invoke the transport again.
+  const again = await installNativeTool(tool, 'latest', options);
+  expect(again.alreadyInstalled).toBe(true);
+  expect(requestedUrls).toEqual([archiveUrl]);
+
+  // Non-pinned bytes come from the transport with no network fallback and fail SHA-256 verification.
+  const tamperedUrl = 'https://tools.example/native-transport-probe-tampered.zip';
+  Request.transport = async (url) => {
+    requestedUrls.push(url);
+    return new FetchResponse(Readable.from([Buffer.from('tampered local archive')]), { status: 200 });
+  };
+  await expect(
+    installNativeTool(
+      { ...tool, version: '1.0.1', platforms: { [platformKey]: { ...asset, url: tamperedUrl } } },
+      'latest',
+      options,
+    ),
+  ).rejects.toThrow('Binary tool SHA-256 mismatch');
+  expect(requestedUrls).toEqual([archiveUrl, tamperedUrl]);
 });
 
 it('extracts only the exact declared regular ZIP file and rejects symlinks or missing entries', async () => {

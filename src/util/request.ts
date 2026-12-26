@@ -1,8 +1,11 @@
 import { ProxyConfig, readSettings } from '../cfg/setting';
 import { HttpsProxyAgent } from 'https-proxy-agent';
-import fetch, { RequestInit } from 'node-fetch';
+import fetch, { RequestInit, Response } from 'node-fetch';
 
 export class Request {
+  /** Optional test transport override; undefined (production default) uses node-fetch. */
+  static transport?: (url: string, options: RequestInit) => Promise<Response>;
+
   static get proxy(): ProxyConfig | undefined {
     return readSettings().proxy;
   }
@@ -13,7 +16,7 @@ export class Request {
     const agent = proxy ? new HttpsProxyAgent(this.proxyConfigToUrl(proxy)) : undefined;
     const opt: RequestInit = { ...{ agent }, ...options };
     try {
-      return await fetch(url, opt);
+      return this.transport ? await this.transport(url, opt) : await fetch(url, opt);
     } catch (error: unknown) {
       const wrapped = new Error(`fetch error! ${(error as Error).message}`);
       Object.defineProperty(wrapped, 'cause', {

@@ -16,7 +16,7 @@ import { devnetFork } from './cmd/devnet-fork';
 import { devnetInfo } from './cmd/devnet-info';
 import { debugSingleScript, debugTransaction, parseSingleScriptOption } from './cmd/debug';
 import { logsCommand, LogsOptions } from './cmd/logs';
-import { printSystemScripts } from './cmd/system-scripts';
+import { exportSystemScripts, printSystemScripts } from './cmd/system-scripts';
 import { transferAll } from './cmd/transfer-all';
 import {
   fiberCleanCommand,
@@ -29,7 +29,6 @@ import {
   FiberStartOptions,
 } from './cmd/fiber';
 import { FiberCleanOptions } from './fiber/clean';
-import { genSystemScriptsJsonFile } from './scripts/gen';
 import { CKBDebugger } from './tools/ckb-debugger';
 import { resolveMainnetForkOverride } from './util/fork-safety';
 import { logger } from './util/logger';
@@ -295,22 +294,34 @@ program
 
 program
   .command('system-scripts')
-  .option('--export-style <exportStyle>', 'Specify the export format, possible values are system, lumos and ccc.')
-  .option('--network <network>', 'Specify the CKB blockchain network', 'devnet')
+  .addOption(
+    new Option(
+      '--export-style <exportStyle>',
+      'Specify the export format; lumos and ccc print plain JSON (default: system)',
+    ).choices(['system', 'lumos', 'ccc']),
+  )
+  .addOption(
+    new Option('--network <network>', 'Specify the CKB blockchain network (default: devnet)').choices([
+      'devnet',
+      'testnet',
+      'mainnet',
+    ]),
+  )
   .option(
     '-o, --output <output>',
-    'Specify the output json file path for the system scripts, export-style and network will be ignored if output is specified',
+    'Write JSON to this file; without --network or --export-style it contains the system scripts of all networks',
   )
   .description('Print/Output system scripts of the CKB blockchain')
   .action(async (option) => {
-    const network = option.network;
-    const exportStyle = option.exportStyle;
-    if (option.output) {
-      await genSystemScriptsJsonFile(option.output);
-      logger.success(`File ${option.output} generated successfully.`);
+    // --network has no commander default: with --output, passing it explicitly
+    // selects a single network instead of the all-networks file.
+    const { network, exportStyle: style, output } = option;
+    if (output) {
+      await exportSystemScripts({ output, style, network });
+      logger.success(`File ${output} generated successfully.`);
       return;
     }
-    return printSystemScripts({ style: exportStyle, network });
+    return printSystemScripts({ style, network });
   });
 
 program
@@ -339,10 +350,27 @@ const accountsCommand = program
 
 program
   .command('deposit [toAddress] [amountInCKB]')
-  .description('Deposit CKB tokens to address, only devnet and testnet')
+  .description('Deposit CKB (devnet/testnet) or testnet faucet cWBTC to address')
   .option('--network <network>', 'Specify the network to deposit to', 'devnet')
+  .addOption(new Option('--asset <asset>', 'Faucet asset to claim on testnet').choices(['ckb', 'cwbtc']).default('ckb'))
+  .option(
+    '--faucet-url <url>',
+    'Override the testnet faucet base URL (default: $OFFCKB_FAUCET_URL or https://faucet-new.nervos.org)',
+  )
+  .option(
+    '--timeout <seconds>',
+    'Overall timeout in seconds to wait for testnet faucet claim confirmation',
+    (value: string) => {
+      const seconds = Number(value);
+      if (!Number.isFinite(seconds) || seconds <= 0) {
+        throw new InvalidArgumentError('--timeout must be a positive number of seconds');
+      }
+      return seconds;
+    },
+    300,
+  )
   .option('-r, --proxy-rpc', 'Use Proxy RPC to connect to blockchain')
-  .action(async (toAddress: string, amountInCKB: string, options: DepositOptions) => {
+  .action(async (toAddress: string, amountInCKB: string | undefined, options: DepositOptions) => {
     await deposit(toAddress, amountInCKB, options);
   });
 
@@ -491,6 +519,9 @@ function configureCommanderErrors(command: Command) {
   });
   command.commands.forEach(configureCommanderErrors);
 }
+
+// Re-exported so production-bundle smoke scripts can set Request.transport on the bundled module.
+export { Request } from './util/request';
 
 export async function runCli(argv: string[] = process.argv): Promise<void> {
   installBrokenPipeHandlers();
