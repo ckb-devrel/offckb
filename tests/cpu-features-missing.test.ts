@@ -69,57 +69,115 @@ beforeAll(() => {
   const candidateBases = [os.tmpdir(), ...(process.platform === 'win32' ? [] : ['/tmp', '/var/tmp'])];
   const seenBases = new Set<string>();
   let selected = false;
+  const failures: string[] = [];
   for (const base of candidateBases) {
-    if (!fs.existsSync(base)) continue;
-    const realBase = fs.realpathSync(base);
-    if (seenBases.has(realBase)) continue;
-    seenBases.add(realBase);
-    if (setupFixtureLayoutsIn(realBase)) {
-      selected = true;
-      break;
+    try {
+      if (!fs.existsSync(base)) continue;
+      const realBase = fs.realpathSync(base);
+      if (seenBases.has(realBase)) continue;
+      seenBases.add(realBase);
+      const result = setupFixtureLayoutsIn(realBase);
+      if (result.ok) {
+        selected = true;
+        break;
+      }
+      failures.push(`${realBase}: ${result.reason}`);
+    } catch (error) {
+      if (!isRecoverableTempDirError(error)) throw error;
+      failures.push(`${base}: ${(error as NodeJS.ErrnoException).code} during temp dir setup`);
     }
   }
   if (!selected) {
-    throw new Error('Could not find a temporary fixture parent free of ancestor cpu-features packages');
+    throw new Error(
+      `Could not find a clean temporary fixture parent (no ancestor cpu-features, writable, resolution check passed). Attempts:\n${failures.join('\n')}`,
+    );
   }
 }, 180000);
 
-function setupFixtureLayoutsIn(baseDir: string): boolean {
-  fixtureRoot = fs.realpathSync(fs.mkdtempSync(path.join(baseDir, 'offckb-cpu-features-')));
-  // Place the self-contained bundle into two isolated node_modules layouts so
-  // real package resolution (under both Node and Bun) finds our fixture or
-  // nothing at all — no Module._load monkey-patch that Bun may bypass.
-  for (const mode of ['missing-binary', 'absent-package'] as const) {
-    const modeRoot = path.join(fixtureRoot, mode);
-    const bundleDir = path.join(modeRoot, 'bundle');
-    fs.mkdirSync(bundleDir, { recursive: true });
-    fs.cpSync(path.join(buildDir, 'bundle', 'index.js'), path.join(bundleDir, 'index.js'));
-    cliPaths[mode] = path.join(bundleDir, 'index.js');
-  }
+function isRecoverableTempDirError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException)?.code;
+  return code === 'EACCES' || code === 'EPERM' || code === 'EROFS' || code === 'ENOENT' || code === 'ENOTDIR';
+}
 
-  const cpuFeaturesDir = path.join(fixtureRoot, 'missing-binary', 'node_modules', 'cpu-features');
-  fs.mkdirSync(path.join(cpuFeaturesDir, 'lib'), { recursive: true });
-  // Mirror the real cpu-features package layout (lib/index.js requiring the
-  // native addon), deliberately omitting build/Release/cpufeatures.node just
-  // like an unbuilt Bun optional dependency install. A marker line records that
-  // this fixture file itself was evaluated.
-  fs.writeFileSync(
-    path.join(cpuFeaturesDir, 'package.json'),
-    JSON.stringify({ name: 'cpu-features', version: '0.0.10', main: './lib/index' }),
-  );
-  fs.writeFileSync(
-    path.join(cpuFeaturesDir, 'lib', 'index.js'),
-    `'use strict';
+function setupFixtureLayoutsIn(baseDir: string): { ok: true } | { ok: false; reason: string } {
+  const candidateRoot = fs.realpathSync(fs.mkdtempSync(path.join(baseDir, 'offckb-cpu-features-')));
+  try {
+    const candidateCliPaths: Record<Mode, string> = {
+      'missing-binary': path.join(candidateRoot, 'missing-binary', 'bundle', 'index.js'),
+      'absent-package': path.join(candidateRoot, 'absent-package', 'bundle', 'index.js'),
+    };
+    for (const mode of ['missing-binary', 'absent-package'] as const) {
+      const bundleDir = path.dirname(candidateCliPaths[mode]);
+      fs.mkdirSync(bundleDir, { recursive: true });
+      fs.cpSync(path.join(buildDir, 'bundle', 'index.js'), candidateCliPaths[mode]);
+      // Keep the copied CommonJS bundle CJS even under an ESM ("type":"module") ancestor.
+      fs.writeFileSync(path.join(bundleDir, 'package.json'), JSON.stringify({ type: 'commonjs' }));
+    }
+
+    const cpuFeaturesDir = path.join(candidateRoot, 'missing-binary', 'node_modules', 'cpu-features');
+    fs.mkdirSync(path.join(cpuFeaturesDir, 'lib'), { recursive: true });
+    fs.writeFileSync(
+      path.join(cpuFeaturesDir, 'package.json'),
+      JSON.stringify({ name: 'cpu-features', version: '0.0.10', main: './lib/index' }),
+    );
+    fs.writeFileSync(
+      path.join(cpuFeaturesDir, 'lib', 'index.js'),
+      `'use strict';
 if (process.env.OFFCKB_TEST_HIT_FILE) require('fs').appendFileSync(process.env.OFFCKB_TEST_HIT_FILE, 'fixture-entry\\n');
 const binding = require('../build/Release/cpufeatures.node');
 module.exports = binding.getCPUInfo;
 `,
-  );
+    );
 
-  preloadPath = path.join(fixtureRoot, 'preload.cjs');
-  fs.writeFileSync(
-    preloadPath,
-    `const fs = require('fs');
+    // Preflight module resolution in clean subprocesses using sanitized env.
+    const resolveScript = `process.stdout.write(require('module').createRequire(${JSON.stringify(candidateCliPaths['missing-binary'])}).resolve('cpu-features'))`;
+    const resolvedFixture = spawnSync(process.execPath, ['-e', resolveScript], {
+      env: childEnv('missing-binary', path.join(candidateRoot, 'preflight-home-1')),
+      encoding: 'utf8',
+      timeout: 10000,
+    });
+
+    const resolveAbsentScript = `require('module').createRequire(${JSON.stringify(candidateCliPaths['absent-package'])}).resolve('cpu-features')`;
+    const absentResolution = spawnSync(process.execPath, ['-e', resolveAbsentScript], {
+      env: childEnv('absent-package', path.join(candidateRoot, 'preflight-home-2')),
+      encoding: 'utf8',
+      timeout: 10000,
+    });
+
+    for (const [label, run] of [
+      ['missing-binary', resolvedFixture],
+      ['absent-package', absentResolution],
+    ] as const) {
+      if (run.error || run.signal || run.status === null) {
+        fs.rmSync(candidateRoot, { recursive: true, force: true });
+        return {
+          ok: false,
+          reason: `preflight ${label} subprocess did not complete normally (timeout/signal/spawn): ${run.error?.message ?? `signal=${run.signal} status=${run.status}`}`,
+        };
+      }
+    }
+
+    const clean =
+      resolvedFixture.status === 0 &&
+      resolvedFixture.stdout === path.join(cpuFeaturesDir, 'lib', 'index.js') &&
+      absentResolution.status !== 0 &&
+      absentResolution.stderr.includes("Cannot find module 'cpu-features'");
+
+    if (!clean) {
+      fs.rmSync(candidateRoot, { recursive: true, force: true });
+      return {
+        ok: false,
+        reason: `resolution preflight mismatch (missing-binary status=${resolvedFixture.status}, absent status=${absentResolution.status}: ancestor cpu-features or unexpected resolution)`,
+      };
+    }
+
+    fixtureRoot = candidateRoot;
+    cliPaths['missing-binary'] = candidateCliPaths['missing-binary'];
+    cliPaths['absent-package'] = candidateCliPaths['absent-package'];
+    preloadPath = path.join(fixtureRoot, 'preload.cjs');
+    fs.writeFileSync(
+      preloadPath,
+      `const fs = require('fs');
 const captureAndExit = function() {
   return function(urlOrOptions) {
     const url = typeof urlOrOptions === 'string' ? urlOrOptions : urlOrOptions && urlOrOptions.href;
@@ -132,35 +190,13 @@ require('http').get = captureAndExit();
 require('https').request = captureAndExit();
 require('https').get = captureAndExit();
 `,
-  );
-
-  // Prove module resolution matches the intended scenario in clean
-  // subprocesses using the same sanitized environment (no ambient NODE_PATH).
-  const resolveScript = `process.stdout.write(require('module').createRequire(${JSON.stringify(cliPaths['missing-binary'])}).resolve('cpu-features'))`;
-  const resolvedFixture = spawnSync(process.execPath, ['-e', resolveScript], {
-    env: childEnv('missing-binary', path.join(fixtureRoot, 'preflight-home-1')),
-    encoding: 'utf8',
-    timeout: 10000,
-  });
-
-  const resolveAbsentScript = `require('module').createRequire(${JSON.stringify(cliPaths['absent-package'])}).resolve('cpu-features')`;
-  const absentResolution = spawnSync(process.execPath, ['-e', resolveAbsentScript], {
-    env: childEnv('absent-package', path.join(fixtureRoot, 'preflight-home-2')),
-    encoding: 'utf8',
-    timeout: 10000,
-  });
-
-  const clean =
-    resolvedFixture.status === 0 &&
-    resolvedFixture.stdout === path.join(cpuFeaturesDir, 'lib', 'index.js') &&
-    absentResolution.status !== 0 &&
-    absentResolution.stderr.includes("Cannot find module 'cpu-features'");
-
-  if (!clean) {
-    fs.rmSync(fixtureRoot, { recursive: true, force: true });
-    return false;
+    );
+    return { ok: true };
+  } catch (error) {
+    fs.rmSync(candidateRoot, { recursive: true, force: true });
+    if (!isRecoverableTempDirError(error)) throw error;
+    return { ok: false, reason: `recoverable filesystem error ${(error as NodeJS.ErrnoException).code}` };
   }
-  return true;
 }
 
 afterAll(() => {
