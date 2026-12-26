@@ -166,6 +166,45 @@ describe('selectDeployArtifacts', () => {
     }
   });
 
+  it('keeps commas inside bracket glob classes while splitting commas outside brackets', () => {
+    fs.writeFileSync(path.join(tmpDir, 'contract-a.txt'), 'a');
+    fs.writeFileSync(path.join(tmpDir, 'contract-b.txt'), 'b');
+    fs.writeFileSync(path.join(tmpDir, 'contract-c.txt'), 'c');
+    fs.writeFileSync(path.join(tmpDir, 'plain.txt'), 'p');
+
+    const bracketOnly = selectDeployArtifacts(tmpDir, { only: ['contract-[a,b].txt'] });
+    expect(bracketOnly.selected.map((p) => path.basename(p))).toEqual(['contract-a.txt', 'contract-b.txt']);
+
+    const mixed = selectDeployArtifacts(tmpDir, { only: ['contract-[a,b].txt, plain.txt'] });
+    expect(mixed.selected.map((p) => path.basename(p))).toEqual(['contract-a.txt', 'contract-b.txt', 'plain.txt']);
+  });
+
+  it('preflights readability of all selected artifacts before returning any selection', () => {
+    fs.writeFileSync(path.join(tmpDir, 'a.bc'), Buffer.from([1]));
+    fs.writeFileSync(path.join(tmpDir, 'b.bc'), Buffer.from([2]));
+
+    const realReadFileSync = fs.readFileSync.bind(fs);
+    const readSpy = jest.spyOn(fs, 'readFileSync').mockImplementation(((
+      file: fs.PathOrFileDescriptor,
+      ...rest: unknown[]
+    ) => {
+      if (file === path.join(tmpDir, 'b.bc')) {
+        throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+      }
+      return (realReadFileSync as (...args: unknown[]) => unknown)(file, ...rest);
+    }) as typeof fs.readFileSync);
+
+    try {
+      expect(() => selectDeployArtifacts(tmpDir)).toThrow(/Preflight readability/);
+      // Preflight read `a.bc` first, then failed on `b.bc` before deploy could start
+      const readPaths = readSpy.mock.calls.map((c) => c[0]);
+      expect(readPaths).toContain(path.join(tmpDir, 'a.bc'));
+      expect(readPaths).toContain(path.join(tmpDir, 'b.bc'));
+    } finally {
+      readSpy.mockRestore();
+    }
+  });
+
   it('handles broken symlinks gracefully with a skip reason instead of aborting the batch', () => {
     if (process.platform === 'win32') return; // symlink creation may require privileges on Windows
     writeElf(path.join(tmpDir, 'good-contract'));

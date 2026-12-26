@@ -31,6 +31,14 @@ export interface DeploymentToml {
   };
 }
 
+function tryRealpath(targetPath: string): string {
+  try {
+    return fs.realpathSync(targetPath);
+  } catch {
+    return path.resolve(targetPath);
+  }
+}
+
 export function generateDeploymentTomlInPath(
   options: DeploymentOptions,
   outputFilePath: string,
@@ -39,7 +47,16 @@ export function generateDeploymentTomlInPath(
   const absBinFilePath = path.isAbsolute(options.binFilePath)
     ? path.normalize(options.binFilePath)
     : path.resolve(baseDir, options.binFilePath);
-  const relativeBinFilePath = path.relative(baseDir, absBinFilePath);
+
+  // Resolve physical paths first so passing an absolute target through a symlink alias
+  // (while cwd is the physical project path, or vice versa) still yields a clean in-project relative path.
+  const realBaseDir = tryRealpath(baseDir);
+  const realBinFilePath = tryRealpath(absBinFilePath);
+  const relativeRealPath = path.relative(realBaseDir, realBinFilePath);
+  const isInsidePhysicalProject =
+    relativeRealPath.length > 0 && !relativeRealPath.startsWith('..') && !path.isAbsolute(relativeRealPath);
+
+  const relativeBinFilePath = isInsidePhysicalProject ? relativeRealPath : path.relative(baseDir, absBinFilePath);
   // Store project-root-relative paths (with forward slashes) so deployment.toml
   // never leaks machine-specific absolute paths like /Users/<name>/...
   const storedBinFilePath =

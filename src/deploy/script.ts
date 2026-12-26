@@ -13,8 +13,15 @@ export function generateScriptInfoJsonFile(network: Network, myScriptsRecord: My
   // read the output file first if it exists
   if (fs.existsSync(outputFilePath)) {
     const existingScripts: NetworkMyScripts = JSON.parse(fs.readFileSync(outputFilePath, 'utf8')) as NetworkMyScripts;
-    existingScripts[network] = myScriptsRecord;
-    scripts = existingScripts;
+    scripts = {
+      ...existingScripts,
+      devnet: existingScripts.devnet ?? {},
+      testnet: existingScripts.testnet ?? {},
+      mainnet: existingScripts.mainnet ?? {},
+    };
+    // Merge (not replace) the network record so partial/selective deployments
+    // preserve previously recorded contracts that were not part of this run.
+    scripts[network] = { ...scripts[network], ...myScriptsRecord };
   } else {
     scripts[network] = myScriptsRecord;
   }

@@ -234,7 +234,7 @@ describe('deploy command Phase 0 guardrails and filtering', () => {
       const scriptsJson = JSON.parse(fs.readFileSync(path.join(realProjectDir, 'deployment', 'scripts.json'), 'utf8'));
       expect(scriptsJson.devnet['wots-c-lock'].dataHash).toBe(ccc.hashCkb('0x010203'));
 
-      // --only overrides default filter to pick notes.txt
+      // --only overrides default filter to pick notes.txt (partial deployment)
       mockDeployBinaries.mockClear();
       await deploy({
         network: Network.devnet,
@@ -251,8 +251,41 @@ describe('deploy command Phase 0 guardrails and filtering', () => {
         expect.anything(),
         undefined,
       );
+
+      // Partial deployment must merge into scripts.json instead of wiping previously deployed contracts
+      const mergedScriptsJson = JSON.parse(
+        fs.readFileSync(path.join(realProjectDir, 'deployment', 'scripts.json'), 'utf8'),
+      );
+      expect(mergedScriptsJson.devnet['wots-c-lock'].dataHash).toBe(ccc.hashCkb('0x010203'));
+      expect(mergedScriptsJson.devnet['notes.txt'].dataHash).toBe(ccc.hashCkb('0x010203'));
     } finally {
       process.chdir(prevCwd);
+    }
+  });
+
+  it('fails preflight readability before prompting or broadcasting any batch transactions', async () => {
+    fs.writeFileSync(path.join(tmpDir, 'a.bc'), Buffer.from([1]));
+    fs.writeFileSync(path.join(tmpDir, 'b.bc'), Buffer.from([2]));
+
+    const realReadFileSync = fs.readFileSync.bind(fs);
+    const readSpy = jest.spyOn(fs, 'readFileSync').mockImplementation(((
+      file: fs.PathOrFileDescriptor,
+      ...rest: unknown[]
+    ) => {
+      if (file === path.join(tmpDir, 'b.bc')) {
+        throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+      }
+      return (realReadFileSync as (...args: unknown[]) => unknown)(file, ...rest);
+    }) as typeof fs.readFileSync);
+
+    try {
+      await expect(deploy({ network: Network.devnet, target: tmpDir, privkey: CUSTOM_KEY, yes: true })).rejects.toThrow(
+        /Preflight readability/,
+      );
+      expect(mockDeployBinaries).not.toHaveBeenCalled();
+      expect(mockConfirm).not.toHaveBeenCalled();
+    } finally {
+      readSpy.mockRestore();
     }
   });
 });

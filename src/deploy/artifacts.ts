@@ -66,10 +66,30 @@ export function defaultArtifactSkipReason(entryPath: string): string | null {
   }
 }
 
+function splitPatternList(input: string): string[] {
+  // Split on commas outside bracket glob classes so classes like [a,b] stay intact.
+  const parts: string[] = [];
+  let current = '';
+  let inBracket = false;
+  for (const ch of input) {
+    if (ch === '[') inBracket = true;
+    else if (ch === ']') inBracket = false;
+
+    if (ch === ',' && !inBracket) {
+      parts.push(current);
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  parts.push(current);
+  return parts;
+}
+
 function normalizePatterns(patterns?: string[]): string[] {
   if (!patterns || patterns.length === 0) return [];
   return patterns
-    .flatMap((p) => p.split(','))
+    .flatMap(splitPatternList)
     .map((p) => p.trim().replace(/\\/g, '/'))
     .filter((p) => p.length > 0);
 }
@@ -220,5 +240,23 @@ export function selectDeployArtifacts(
     selected.push(candidate);
   }
 
-  return { selected, skipped };
+  return { selected: preflightReadableArtifacts(selected), skipped };
+}
+
+/**
+ * Verifies every selected artifact can be fully read BEFORE any deployment starts,
+ * so a late unreadable file cannot leave earlier deployed contracts without records.
+ * Excluded/skipped entries are never opened here.
+ */
+function preflightReadableArtifacts(selected: string[]): string[] {
+  for (const filePath of selected) {
+    try {
+      fs.readFileSync(filePath);
+    } catch (error) {
+      throw new Error(
+        `Preflight readability check failed for selected artifact ${filePath}: ${(error as Error).message}`,
+      );
+    }
+  }
+  return selected;
 }

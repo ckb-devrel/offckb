@@ -265,7 +265,7 @@ offckb deploy --network <devnet/testnet> --target <path-to-your-contract-binary-
 - **500 KiB size limit**: selected binaries larger than 500 KiB (`512000` bytes) are skipped with a prominent warning instead of being silently deployed or silently dropped.
 - `--only <patterns>` and `--exclude <patterns>` fine-tune selection (repeatable or comma-separated, e.g. `--only 'my-*' --exclude '*.bc'`):
   - Patterns are matched against the **file name** (both its basename and its path relative to the scanned directory, which are identical for top-level files; using `/` separators). To deploy a contract in a subdirectory, point `--target` at that directory instead of using a nested pattern.
-  - Plain patterns without wildcards match exactly (e.g. `my-contract` or `my-contract.bc`); `*`, `?` and `[...]` globs are supported (e.g. `--only '*.bc'`, `--only 'my-?.bc'`). Patterns are not recursive — subdirectory entries themselves are skipped before pattern matching.
+  - Plain patterns without wildcards match exactly (e.g. `my-contract` or `my-contract.bc`); `*`, `?` and `[...]` globs are supported (e.g. `--only '*.bc'`, `--only 'my-?.bc'`, or `--only 'my-[a,b].bc'` where commas inside `[...]` belong to the bracket class). Patterns are not recursive — subdirectory entries themselves are skipped before pattern matching.
   - `--only` **replaces** the default include filter, so an explicit `--only` pattern can opt back in files skipped by default filtering; the 500 KiB size limit and `--exclude` still apply. Passing `--only` with only empty or whitespace-only patterns (e.g. `--only ''`) is rejected with an error rather than falling back to selecting all default artifacts.
   - `--exclude` filters out matching files from the selected set (including explicit `--only` matches).
   - On an explicit single-file `--target`, default type/debug filters are bypassed, while explicitly passed `--only` / `--exclude` patterns still apply.
@@ -281,7 +281,7 @@ offckb deploy --network <devnet/testnet> --target <path-to-your-contract-binary-
   - `min_cell_capacity`: minimum full Cell capacity in shannons as a decimal string, including the capacity field (8 bytes), lock script, optional type script and data (e.g. a secp256k1 lock needs 61 CKB overhead, and adding a Type ID script brings overhead to **126 CKB** before contract data bytes).
   - `cell_capacity`: actual capacity assigned to the deployed output Cell (shannons, decimal string).
   - Pre-deployment preview shows the estimated minimum full Cell capacity per contract and in total (assuming standard secp256k1 lock + optional Type ID). Post-deployment logs show the exact minimum full Cell capacity, actual output Cell capacity and estimated transaction fee from the built transaction, so you can budget testnet faucet CKB accurately.
-- `scripts.json` entries include `codeHash` and `hashType` as before, plus an optional `dataHash` (the underlying code Cell's data hash, useful when combining `--type-id` deployments with `data2` verification).
+- `scripts.json` entries include `codeHash` and `hashType` as before, plus an optional `dataHash` (the underlying code Cell's data hash, useful when combining `--type-id` deployments with `data2` verification). Partial/selective deployments merge into the target network's existing entries in `scripts.json` instead of wiping other previously deployed contracts on that network.
 
 **Upgradable Scripts with `--type-id`**
 Pass the `--type-id` option if you want your Scripts to be upgradable:

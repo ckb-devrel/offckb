@@ -4,6 +4,7 @@ import path from 'path';
 import toml from '@iarna/toml';
 import { ccc } from '@ckb-ccc/core';
 import { generateDeploymentTomlInPath, readDeploymentTomlInPath, DeploymentOptions } from '../src/deploy/toml';
+import { generateScriptInfoJsonFile } from '../src/deploy/script';
 import {
   deploymentRecipeToJson,
   deploymentRecipeFromJson,
@@ -96,6 +97,93 @@ describe('deployment.toml relative paths', () => {
 
     const readBack = readDeploymentTomlInPath(tomlPath, projectRoot);
     expect(readBack.cells[0].location.file).toBe(outsideAbs);
+  });
+
+  it('stores clean in-project relative paths when target goes through a symlink alias and round-trips elsewhere', () => {
+    if (process.platform === 'win32') return;
+    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'offckb symlink test '));
+    try {
+      const physicalProject = path.join(baseDir, 'physical project');
+      const aliasPath = path.join(baseDir, 'project-alias');
+      fs.mkdirSync(path.join(physicalProject, 'build'), { recursive: true });
+      fs.writeFileSync(path.join(physicalProject, 'build', 'my contract'), 'bin');
+      fs.symlinkSync(physicalProject, aliasPath, 'dir');
+
+      const tomlPath = path.join(physicalProject, 'deployment.toml');
+      // Target passed via absolute symlink alias while baseDir is physical cwd
+      generateDeploymentTomlInPath(
+        {
+          name: 'my contract',
+          binFilePath: path.join(aliasPath, 'build', 'my contract'),
+          enableTypeId: false,
+          lockScript: LOCK_SCRIPT,
+        },
+        tomlPath,
+        physicalProject,
+      );
+      const parsed = toml.parse(fs.readFileSync(tomlPath, 'utf8')) as unknown as {
+        cells: { location: { file: string } }[];
+      };
+      expect(parsed.cells[0].location.file).toBe('build/my contract');
+
+      // And inverse: physical target with alias baseDir
+      generateDeploymentTomlInPath(
+        {
+          name: 'my contract',
+          binFilePath: path.join(physicalProject, 'build', 'my contract'),
+          enableTypeId: false,
+          lockScript: LOCK_SCRIPT,
+        },
+        tomlPath,
+        aliasPath,
+      );
+      expect(readDeploymentTomlInPath(tomlPath, physicalProject).cells[0].location.file).toBe(
+        path.join(physicalProject, 'build', 'my contract'),
+      );
+
+      // Round-trip on a different project location (e.g. teammate checkout) resolves cleanly there
+      const otherCheckout = path.join(baseDir, 'other teammate checkout');
+      fs.mkdirSync(path.join(otherCheckout, 'build'), { recursive: true });
+      const expectedBin = path.join(otherCheckout, 'build', 'my contract');
+      fs.writeFileSync(expectedBin, 'bin');
+      expect(readDeploymentTomlInPath(tomlPath, otherCheckout).cells[0].location.file).toBe(expectedBin);
+    } finally {
+      fs.rmSync(baseDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('generateScriptInfoJsonFile merging', () => {
+  it('merges same-network records and preserves other networks on partial deployments', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'offckb scripts json '));
+    try {
+      const file = path.join(tmp, 'scripts.json');
+      const baseEntry = (hash: string) => ({
+        codeHash: hash as `0x${string}`,
+        hashType: 'data2' as const,
+        cellDeps: [],
+      });
+      generateScriptInfoJsonFile(
+        Network.devnet,
+        { alpha: baseEntry('0x' + '11'.repeat(32)), beta: baseEntry('0x' + '22'.repeat(32)) },
+        file,
+      );
+      generateScriptInfoJsonFile(Network.testnet, { alpha: baseEntry('0x' + 'aa'.repeat(32)) }, file);
+      // Partial run only updates beta (and adds gamma); alpha must stay untouched
+      generateScriptInfoJsonFile(
+        Network.devnet,
+        { beta: baseEntry('0x' + '33'.repeat(32)), gamma: baseEntry('0x' + '44'.repeat(32)) },
+        file,
+      );
+
+      const written = JSON.parse(fs.readFileSync(file, 'utf8'));
+      expect(written.devnet.alpha.codeHash).toBe('0x' + '11'.repeat(32));
+      expect(written.devnet.beta.codeHash).toBe('0x' + '33'.repeat(32));
+      expect(written.devnet.gamma.codeHash).toBe('0x' + '44'.repeat(32));
+      expect(written.testnet.alpha.codeHash).toBe('0x' + 'aa'.repeat(32));
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });
 
