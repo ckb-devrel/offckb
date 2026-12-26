@@ -59,8 +59,11 @@ export function defaultArtifactSkipReason(entryPath: string): string | null {
   if (lowerName.endsWith('.dsym')) return 'debug symbol bundle (*.dSYM)';
   if (lowerName.endsWith('.pdb')) return 'debug symbol file (*.pdb)';
   if (isBytecodeFile(entryPath)) return null;
-  if (isElfFile(entryPath)) return null;
-  return 'not an ELF binary or .bc bytecode file';
+  try {
+    return isElfFile(entryPath) ? null : 'not an ELF binary or .bc bytecode file';
+  } catch {
+    return 'unreadable file (could not open for inspection)';
+  }
 }
 
 function normalizePatterns(patterns?: string[]): string[] {
@@ -143,8 +146,14 @@ export function selectDeployArtifacts(
     throw new Error(`File or Folder does not exist: ${targetPath}`);
   }
   const maxSizeBytes = options.maxSizeBytes ?? MAX_DEPLOY_ARTIFACT_BYTES;
+  // Distinguish an omitted --only from an explicitly supplied but empty/whitespace-only --only:
+  // the latter must fail closed rather than falling back to selecting all default artifacts.
+  const onlyProvided = options.only != null;
   const onlyPatterns = normalizePatterns(options.only);
   const excludePatterns = normalizePatterns(options.exclude);
+  if (onlyProvided && onlyPatterns.length === 0) {
+    throw new Error('--only was provided but contained no non-empty file patterns.');
+  }
 
   const targetStat = fs.statSync(targetPath);
   const isDirScan = targetStat.isDirectory();
@@ -168,16 +177,21 @@ export function selectDeployArtifacts(
       continue;
     }
     const sizeBytes = stats.size;
-    const defaultReason = isDirScan ? defaultArtifactSkipReason(candidate) : null;
 
+    // Reject non-regular entries without opening them for type detection.
     if (!stats.isFile()) {
       skipped.push({
         path: candidate,
-        reason: defaultReason ?? 'not a regular file',
+        reason: stats.isDirectory()
+          ? 'directory (e.g. *.dSYM bundle or subfolder); only top-level files are scanned'
+          : 'not a regular file (e.g. FIFO or socket)',
       });
       continue;
     }
-    if (onlyPatterns.length > 0 && !matchesAnyPattern(candidate, baseDir, onlyPatterns)) {
+
+    // Apply explicit --only/--exclude patterns BEFORE opening files for default type detection,
+    // so excluded/non-matching unreadable files cannot abort selection.
+    if (onlyProvided && !matchesAnyPattern(candidate, baseDir, onlyPatterns)) {
       skipped.push({ path: candidate, reason: 'does not match --only patterns', sizeBytes });
       continue;
     }
@@ -185,10 +199,15 @@ export function selectDeployArtifacts(
       skipped.push({ path: candidate, reason: 'matched by --exclude pattern', sizeBytes });
       continue;
     }
-    // --only explicitly overrides default type/debug filtering; otherwise apply defaultReason in directory scans.
-    if (isDirScan && defaultReason != null && onlyPatterns.length === 0) {
-      skipped.push({ path: candidate, reason: defaultReason, sizeBytes });
-      continue;
+
+    // Default type check (ELF/.bc and debug suffix rules) only runs on surviving directory entries.
+    // --only explicitly overrides default type/debug filtering; single-file targets bypass it too.
+    if (isDirScan && !onlyProvided) {
+      const defaultReason = defaultArtifactSkipReason(candidate);
+      if (defaultReason != null) {
+        skipped.push({ path: candidate, reason: defaultReason, sizeBytes });
+        continue;
+      }
     }
     if (sizeBytes > maxSizeBytes) {
       skipped.push({

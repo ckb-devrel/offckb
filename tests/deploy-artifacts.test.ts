@@ -114,18 +114,62 @@ describe('selectDeployArtifacts', () => {
     expect(huge.skipped[0].reason).toMatch(/exceeds/);
   });
 
+  it('rejects explicitly empty or whitespace/comma-only --only instead of falling back to all defaults', () => {
+    writeElf(path.join(tmpDir, 'contract'));
+
+    expect(() => selectDeployArtifacts(tmpDir, { only: [''] })).toThrow(/--only/);
+    expect(() => selectDeployArtifacts(tmpDir, { only: ['  ', ' , '] })).toThrow(/--only/);
+    expect(() => selectDeployArtifacts(tmpDir, { only: [] })).toThrow(/--only/);
+
+    // Omitted --only (or undefined) still applies normal default selection
+    expect(selectDeployArtifacts(tmpDir, { only: undefined }).selected).toEqual([path.join(tmpDir, 'contract')]);
+  });
+
+  it('applies --only/--exclude before opening entries and skips unreadable candidates without aborting', () => {
+    const goodBc = path.join(tmpDir, 'good.bc');
+    fs.writeFileSync(goodBc, Buffer.from([1, 2, 3]));
+    const excludedUnreadable = path.join(tmpDir, 'excluded-secret.bin');
+    fs.writeFileSync(excludedUnreadable, Buffer.from('0x7fELF', 'hex'));
+    const defaultScanUnreadable = path.join(tmpDir, 'unknown-unreadable.bin');
+    fs.writeFileSync(defaultScanUnreadable, Buffer.from([0x99, 0x88]));
+    fs.chmodSync(excludedUnreadable, 0o000);
+    fs.chmodSync(defaultScanUnreadable, 0o000);
+
+    try {
+      // Excluded by --only/--exclude: never opened for ELF magic check
+      const onlyResult = selectDeployArtifacts(tmpDir, { only: ['good.bc'] });
+      expect(onlyResult.selected).toEqual([goodBc]);
+      expect(onlyResult.skipped.find((s) => s.path === excludedUnreadable)?.reason).toMatch(/--only/);
+      expect(onlyResult.skipped.find((s) => s.path === defaultScanUnreadable)?.reason).toMatch(/--only/);
+
+      const excludeResult = selectDeployArtifacts(tmpDir, { exclude: ['*.bin'] });
+      expect(excludeResult.selected).toEqual([goodBc]);
+      expect(excludeResult.skipped.find((s) => s.path === excludedUnreadable)?.reason).toMatch(/--exclude/);
+
+      // Default scan: unreadable non-.bc file fails ELF open gracefully with a skip reason, batch continues
+      const defaultResult = selectDeployArtifacts(tmpDir);
+      expect(defaultResult.selected).toEqual([goodBc]);
+      expect(defaultResult.skipped.find((s) => s.path === defaultScanUnreadable)?.reason).toMatch(/unreadable/);
+    } finally {
+      fs.chmodSync(excludedUnreadable, 0o644);
+      fs.chmodSync(defaultScanUnreadable, 0o644);
+    }
+  });
+
   it('handles broken symlinks gracefully with a skip reason instead of aborting the batch', () => {
     if (process.platform === 'win32') return; // symlink creation may require privileges on Windows
     writeElf(path.join(tmpDir, 'good-contract'));
     fs.symlinkSync(path.join(tmpDir, 'does-not-exist'), path.join(tmpDir, 'broken-link'));
+    fs.symlinkSync(path.join(tmpDir, 'good-contract'), path.join(tmpDir, 'linked-contract'));
 
     const { selected, skipped } = selectDeployArtifacts(tmpDir);
-    expect(selected).toEqual([path.join(tmpDir, 'good-contract')]);
+    expect(selected.sort()).toEqual([path.join(tmpDir, 'good-contract'), path.join(tmpDir, 'linked-contract')].sort());
     expect(skipped).toHaveLength(1);
     expect(skipped[0].reason).toMatch(/broken symlink/);
   });
 
   it('supports ** and ? globs and relative paths in matchesArtifactPattern, and isElfFile checks magic bytes', () => {
+    // matchesArtifactPattern matches path strings directly, while selectDeployArtifacts only scans top-level entries.
     const nested = path.join(tmpDir, 'sub dir');
     fs.mkdirSync(nested);
     const elfPath = path.join(nested, 'my-contract');
