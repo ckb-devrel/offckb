@@ -4,7 +4,7 @@ import { CKB } from '../sdk/ckb';
 import { ckbDevnetMinerAccount } from '../cfg/account';
 import { NetworkOption, Network } from '../type/base';
 import { buildTestnetTxLink } from '../util/link';
-import { validateNetworkOpt } from '../util/validator';
+import { validateNetworkOpt, validateTxHash } from '../util/validator';
 import { Request } from '../util/request';
 import { logger } from '../util/logger';
 import { warnIfForkIndexerIsBehind } from '../devnet/readiness';
@@ -222,7 +222,8 @@ async function depositFromTestnetFaucet(
     pollIntervalMs,
     deadline,
     timeoutMs / 1000,
-    isMock ? undefined : webClaimUrl,
+    isMock,
+    webClaimUrl,
   );
 
   const txHash = result.tx_hash as string;
@@ -263,7 +264,10 @@ async function depositFromTestnetFaucet(
     );
     logger.info(`Check balance: offckb balance ${toAddress} --network testnet (udt[].balance is in raw base units).`);
     logger.info(
-      `Transfer cWBTC (amount in base units): offckb transfer <toAddress> ${CWBTC_AMOUNT_BASE} --network testnet --udt-kind xudt --udt-type-args ${CWBTC_TYPE_ARGS}`,
+      `Transfer cWBTC (amount in base units, requires sender key): offckb transfer <toAddress> ${CWBTC_AMOUNT_BASE} --network testnet --udt-kind xudt --udt-type-args ${CWBTC_TYPE_ARGS} --privkey-file <sender-key-file>`,
+    );
+    logger.info(
+      'Sender prerequisite: deposit only funds the address. To transfer afterwards, pass the receiving account private key via --privkey-file or OFFCKB_PRIVATE_KEY (preferred over --privkey; see README Accounts section).',
     );
     logger.info(
       'Tip: transferring UDT needs spare CKB for fees and cell capacity — claim some CKB as well on fresh accounts.',
@@ -367,6 +371,16 @@ async function fetchFaucetResponse(
   return { ...result, json: tryParseJson(result.text) };
 }
 
+function isValidConfirmedTxHash(txHash: string, isMock: boolean): boolean {
+  try {
+    validateTxHash(txHash);
+    return true;
+  } catch {
+    // Mock faucets may emit explicit synthetic identifiers like "0xmock_1" alongside real-shaped hashes.
+    return isMock && /^0xmock[0-9a-zA-Z_-]+$/.test(txHash);
+  }
+}
+
 function isRetryablePostStatus(res: FaucetResponse): boolean {
   if (res.status === 500 || res.status === 502 || res.status === 504) return true;
   // 503 is only retried when it is a non-JSON gateway/edge page; JSON 503 asset_unavailable is not.
@@ -447,7 +461,9 @@ async function submitFaucetClaim(
           return id;
         }
         throw new FaucetTerminalError(
-          `unexpected faucet POST /api/claims response (HTTP 200, missing integer id): ${truncateBody(res.text)}`,
+          `unexpected faucet POST /api/claims response (HTTP 200, missing integer id): ${truncateBody(res.text)} ` +
+            `(request_id=${requestId}). Whether the claim was accepted is uncertain — do NOT assume it succeeded or failed. ` +
+            `Check the existing request at ${webClaimUrl} or the faucet status/logs before submitting again.`,
         );
       }
 
@@ -457,6 +473,10 @@ async function submitFaucetClaim(
         throw new FaucetTerminalError(`faucet claim request failed (${asset}): ${lastFailure}.${quotaHint}`);
       }
     } catch (error) {
+      // Preserve definitive server/terminal failures before classifying deadline timeouts.
+      if (error instanceof FaucetTerminalError) {
+        throw error;
+      }
       if (error instanceof OverallDeadlineError || Date.now() >= deadline) {
         throw new Error(
           `timed out submitting faucet claim (request_id=${requestId}) after waiting for the faucet response. ` +
@@ -497,7 +517,8 @@ async function pollFaucetClaim(
   pollIntervalMs: number,
   deadline: number,
   timeoutSeconds: number,
-  webClaimUrl: string | undefined,
+  isMock: boolean,
+  webClaimUrl: string,
 ): Promise<FaucetClaimStatus> {
   let lastStatus: string | undefined;
   let lastBatchStatus: string | null | undefined;
@@ -505,14 +526,19 @@ async function pollFaucetClaim(
   let consecutive404 = 0;
 
   const buildTimeoutError = () => {
-    const where = webClaimUrl
-      ? `Check ${webClaimUrl} and ${PUDGE_EXPLORER_BASE_URL} manually.`
-      : `Check ${PUDGE_EXPLORER_BASE_URL} manually (local mock mode: simulated claims do not settle on-chain).`;
+    const state = `claimId=${claimId}, requestId=${requestId}, status=${lastStatus ?? 'unknown'}, batch_status=${lastBatchStatus ?? 'null'}`;
+    if (isMock) {
+      return new Error(
+        `mock faucet claim simulation timed out after ${timeoutSeconds}s (${state}). ` +
+          `Simulated claims do not settle on-chain and no payout occurs. Do NOT submit a duplicate claim — ` +
+          `check the configured mock faucet's status endpoint or server logs (${baseUrl}, claim #${claimId}) manually.`,
+      );
+    }
     const txInfo = lastTxHash ? `, tx_hash=${lastTxHash}` : '';
     return new Error(
-      `faucet claim confirmation timed out after ${timeoutSeconds}s ` +
-        `(claimId=${claimId}, requestId=${requestId}, status=${lastStatus ?? 'unknown'}, batch_status=${lastBatchStatus ?? 'null'}${txInfo}). ` +
-        `The queued claim may still pay out — do NOT submit a duplicate claim. ${where}`,
+      `faucet claim confirmation timed out after ${timeoutSeconds}s (${state}${txInfo}). ` +
+        `The queued claim may still pay out — do NOT submit a duplicate claim. ` +
+        `Check ${webClaimUrl} and ${PUDGE_EXPLORER_BASE_URL} manually.`,
     );
   };
 
@@ -531,7 +557,7 @@ async function pollFaucetClaim(
         if (consecutive404 >= MAX_CONSECUTIVE_404S) {
           throw new FaucetTerminalError(
             `faucet claim #${claimId} not found after ${consecutive404} consecutive HTTP 404 responses (requestId=${requestId}). ` +
-              `Check ${webClaimUrl ?? baseUrl} or the faucet logs.`,
+              `Check ${webClaimUrl} or the faucet logs.`,
           );
         }
       } else if (res.status === 200) {
@@ -552,9 +578,11 @@ async function pollFaucetClaim(
           const isSuccess = isTerminal && data.batch_status !== 'rejected' && data.status === 'confirmed';
 
           if (isSuccess) {
-            if (typeof data.tx_hash !== 'string' || !data.tx_hash.startsWith('0x')) {
+            const validTxHash = typeof data.tx_hash === 'string' && isValidConfirmedTxHash(data.tx_hash, isMock);
+            if (!validTxHash) {
               throw new FaucetTerminalError(
-                `faucet reported claim #${claimId} confirmed without a valid tx_hash (got ${JSON.stringify(data.tx_hash)})`,
+                `faucet reported claim #${claimId} confirmed with invalid tx_hash ${JSON.stringify(data.tx_hash)} ` +
+                  `for ${isMock ? 'mock' : 'real'} mode (requestId=${requestId})`,
               );
             }
             return data;
@@ -571,8 +599,9 @@ async function pollFaucetClaim(
         logger.info(`Transient faucet status check error (HTTP ${res.status}) for claim #${claimId}; will retry...`);
       }
     } catch (error) {
-      if (error instanceof OverallDeadlineError || Date.now() >= deadline) throw buildTimeoutError();
+      // Preserve definitive server/terminal failures before classifying deadline timeouts.
       if (error instanceof FaucetTerminalError) throw error;
+      if (error instanceof OverallDeadlineError || Date.now() >= deadline) throw buildTimeoutError();
       consecutive404 = 0;
       logger.info(`Transient faucet status check error for claim #${claimId}: ${(error as Error).message}`);
     }

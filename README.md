@@ -525,10 +525,14 @@ offckb deposit <ckt1-address> 100000 --network testnet   # tiers: 10000, 100000,
 offckb deposit <ckt1-address> --network testnet --asset cwbtc
 
 # Check balance and transfer cWBTC afterwards (amounts below are raw base units: 100 cWBTC = 10000000000)
+# Sender prerequisite: transfer requires a signing key for the funded address; deposit does not configure one.
 offckb --json balance <ckt1-address> --network testnet
-offckb transfer <ckt1-address> 10000000000 --network testnet --udt-kind xudt \
-  --udt-type-args 0x9a1086531ed6dc69e0bd44cef5278e03faf3015b31aff60b08fb87663ce8507100000000
+offckb transfer <to-address> 10000000000 --network testnet --udt-kind xudt \
+  --udt-type-args 0x9a1086531ed6dc69e0bd44cef5278e03faf3015b31aff60b08fb87663ce8507100000000 \
+  --privkey-file <path-to-private-key-of-ckt1-address>
 ```
+
+`offckb deposit` only funds `toAddress` — it does not set up sender credentials for subsequent commands. For the `offckb transfer` example above to run on a fresh install, supply the private key of `<ckt1-address>` via `--privkey-file` (or `OFFCKB_PRIVATE_KEY`), consistent with the sender key guidance in the [Accounts](#accounts) section (prefer `--privkey-file` or `OFFCKB_PRIVATE_KEY` over `--privkey`, which is visible in shell history and process listings).
 
 `offckb deposit --help` options:
 
@@ -587,7 +591,7 @@ On testnet, `logger.result` (emitted as `{ "ok": true, ... }` on stdout with `--
 - `asset` is `ckb` or `cwbtc`. `amount` is display units as a string (`"10000"` CKB or `"100"` cWBTC). **`amountBase` depends on `asset`**, following the faucet convention: for `ckb` it is CKB units (`"10000"`, not shannons); for `cwbtc` it is 8-decimal base units (`"10000000000"`).
 - For `cwbtc`, the result also includes `udtKind: "xudt"`, `udtTypeArgs`, and `decimals: 8`.
 - `txHash` is now the faucet's direct payout transaction hash (previously it was the relay sweep transaction hash). `source` changed from `'fixed-testnet-faucet-claim'` to `'pudge-faucet'`, and the old `requestedAmount`/`faucetClaimAmount` fields were replaced by `amount`/`amountBase`/`asset` (a minor release change). `claimId`, `requestId`, `status`, and `mode` are new.
-- When a local faucet runs in mock mode (`config.mode !== "pudge-real"` or `explorer` is null), `mode` in the result is `"mock"`, logs label the result as simulated, and no live explorer transaction link is printed.
+- When a local faucet runs in mock mode (`config.mode !== "pudge-real"` or `explorer` is null), `mode` in the result is `"mock"`, logs label the result as simulated, and no live explorer transaction link is printed. Confirmed `tx_hash` values must be a standard `0x`-prefixed 32-byte hex hash (`validateTxHash`) or, in mock mode only, an explicit synthetic identifier matching `^0xmock[0-9a-zA-Z_-]+$`. Timeouts in mock mode point to the configured local faucet's status/logs rather than a live explorer or on-chain payout.
 
 Manual real-network smoke test (consumes real shared testnet faucet quota on your IP — run deliberately, never in CI):
 

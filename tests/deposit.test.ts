@@ -529,6 +529,136 @@ describe('deposit command', () => {
     });
   });
 
+  describe('review boundary, diagnostic, and tx hash validation cases', () => {
+    it('preserves definitive POST failure responses received at the deadline instead of reporting timeout', async () => {
+      const realNow = Date.now();
+      let offsetMs = 0;
+      jest.spyOn(Date, 'now').mockImplementation(() => realNow + offsetMs);
+
+      mockFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
+        if (url.endsWith('/api/config')) return fakeResponse(200, CONFIG_OK);
+        if (init?.method === 'POST') {
+          // Cross the 10s overall deadline right as the server delivers a definitive 429.
+          offsetMs = 10_050;
+          return fakeResponse(429, { error: 'quota_exceeded', detail: 'quota exceeded: monthly address limit' });
+        }
+        return fakeResponse(200, confirmedClaim());
+      });
+
+      let caught: Error | undefined;
+      await deposit(ADDR, undefined, { network: Network.testnet, timeout: 10 }).catch((e: Error) => {
+        caught = e;
+      });
+      expect(caught).toBeDefined();
+      expect(caught!.message).toContain('HTTP 429');
+      expect(caught!.message).toContain('quota exceeded: monthly address limit');
+      expect(caught!.message).not.toContain('timed out');
+    });
+
+    it('preserves definitive poll failure/rejected responses received at the deadline instead of timeout', async () => {
+      const realNow = Date.now();
+      let offsetMs = 0;
+      jest.spyOn(Date, 'now').mockImplementation(() => realNow + offsetMs);
+
+      setupMockFetch();
+      mockFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
+        if (url.endsWith('/api/config')) return fakeResponse(200, CONFIG_OK);
+        if (init?.method === 'POST') return fakeResponse(200, { id: 55, status: 'queued', deduped: false });
+        offsetMs = 10_050;
+        return fakeResponse(
+          200,
+          confirmedClaim({ status: 'failed', batch_status: 'rejected', rejection_reason: 'batch rejected on-chain' }),
+        );
+      });
+
+      let caught: Error | undefined;
+      await deposit(ADDR, undefined, { network: Network.testnet, timeout: 10 }).catch((e: Error) => {
+        caught = e;
+      });
+      expect(caught).toBeDefined();
+      expect(caught!.message).toContain('batch rejected on-chain');
+      expect(caught!.message).toContain('batch_status=rejected');
+      expect(caught!.message).not.toContain('timed out');
+    });
+
+    it('includes request_id and uncertainty guidance when POST 200 lacks an integer claim id', async () => {
+      setupMockFetch({ postResponses: [fakeResponse(200, { status: 'queued', deduped: false })] });
+      let caught: Error | undefined;
+      await deposit(ADDR, undefined, { network: Network.testnet }).catch((e: Error) => {
+        caught = e;
+      });
+      expect(caught).toBeDefined();
+      expect(caught!.message).toMatch(/request_id=[0-9a-f-]{36}/);
+      expect(caught!.message).toContain('uncertain');
+      expect(caught!.message).toContain('before submitting again');
+      expect(callsTo('/api/claims', 'POST')).toHaveLength(1);
+    });
+
+    it('uses a mock-specific timeout diagnostic without explorer links or payout language', async () => {
+      jest.useFakeTimers();
+      const mockBase = 'http://127.0.0.1:3999';
+      setupMockFetch({
+        config: { mode: 'mock', explorer: null, assets: ['ckb', 'cwbtc'] },
+        polls: [fakeResponse(200, { status: 'queued', batch_status: null, tx_hash: '0xmock_1' })],
+      });
+
+      let caught: Error | undefined;
+      const p = deposit(ADDR, undefined, {
+        network: Network.testnet,
+        faucetUrl: mockBase,
+        timeout: 10,
+      }).catch((e: Error) => {
+        caught = e;
+      });
+
+      await jest.advanceTimersByTimeAsync(0);
+      await jest.advanceTimersByTimeAsync(10_500);
+      await p;
+
+      expect(caught).toBeDefined();
+      expect(caught!.message).toContain('claimId=123');
+      expect(caught!.message).toContain('mock faucet');
+      expect(caught!.message).toContain(mockBase);
+      expect(caught!.message).toMatch(/logs|status endpoint/);
+      expect(caught!.message).toContain('Do NOT submit a duplicate claim');
+      expect(caught!.message).not.toContain('explorer.nervos.org');
+      expect(caught!.message).not.toMatch(/may still pay out/i);
+    });
+
+    it.each([
+      { isMock: false, txHash: TX_HASH, ok: true },
+      { isMock: false, txHash: '0x1234', ok: false },
+      { isMock: false, txHash: '0x' + 'zz'.repeat(32), ok: false },
+      { isMock: false, txHash: '0x' + 'ab'.repeat(31), ok: false },
+      { isMock: true, txHash: TX_HASH, ok: true },
+      { isMock: true, txHash: '0xmock_1', ok: true },
+      { isMock: true, txHash: '0x1234', ok: false },
+      { isMock: true, txHash: '0xdeadbeef', ok: false },
+    ])('validates confirmed tx_hash ($txHash) in isMock=$isMock', async ({ isMock, txHash, ok }) => {
+      setupMockFetch({
+        config: isMock ? { mode: 'mock', explorer: null, assets: ['ckb', 'cwbtc'] } : CONFIG_OK,
+        polls: [fakeResponse(200, confirmedClaim({ tx_hash: txHash }))],
+      });
+      const p = deposit(ADDR, undefined, { network: Network.testnet, pollIntervalMs: 5 });
+      if (ok) {
+        await expect(p).resolves.toBe(txHash);
+      } else {
+        await expect(p).rejects.toThrow(/invalid tx_hash/);
+        expect(logger.result).not.toHaveBeenCalled();
+      }
+    });
+
+    it('mentions sender key prerequisite (--privkey-file / OFFCKB_PRIVATE_KEY) in cWBTC transfer hints', async () => {
+      await expect(deposit(ADDR, '100', { network: Network.testnet, asset: 'cwbtc', pollIntervalMs: 5 })).resolves.toBe(
+        TX_HASH,
+      );
+      const logs = (logger.info as jest.Mock).mock.calls.map((args) => args.join(' ')).join('\n');
+      expect(logs).toContain('--privkey-file');
+      expect(logs).toContain('OFFCKB_PRIVATE_KEY');
+      expect(logs).toMatch(/Sender prerequisite/);
+    });
+  });
+
   describe('devnet miner deposits', () => {
     it('keeps devnet miner transfer path unchanged (and does not touch faucet HTTP)', async () => {
       mockValidateMainnetForkSigning.mockReturnValue(100n);
