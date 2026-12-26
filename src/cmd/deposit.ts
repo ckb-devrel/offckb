@@ -210,7 +210,7 @@ async function depositFromTestnetFaucet(
   const toAddress = await validateTestnetAddress(rawToAddress);
   const { amount, amountDisplay, amountBase } = validateFaucetAmount(asset, amountInput);
 
-  const deadline = Date.now() + timeoutMs;
+  const deadline = performance.now() + timeoutMs;
   const webClaimUrl = `${baseUrl}/?asset=${asset}`;
   const assetLabel = asset === 'ckb' ? 'CKB' : 'cWBTC';
 
@@ -223,17 +223,19 @@ async function depositFromTestnetFaucet(
 
   const requestId = randomUUID();
   const body = JSON.stringify({ asset, address: toAddress, amount, request_id: requestId });
-  const claimId = await submitFaucetClaim(baseUrl, body, requestId, asset, webClaimUrl, deadline);
+  const submission = await submitFaucetClaim(baseUrl, body, requestId, asset, webClaimUrl, deadline);
+  const claimId = submission.claimId;
 
   logger.info(
     isMock
-      ? `Mock faucet accepted simulated claim #${claimId} (queued); waiting for simulated confirmation...`
-      : `Faucet accepted claim #${claimId} (queued); waiting for payout confirmation...`,
+      ? `Mock faucet accepted simulated claim #${claimId}${submission.status ? ` (status: ${submission.status})` : ''}; waiting for simulated confirmation...`
+      : `Faucet accepted claim #${claimId}${submission.status ? ` (status: ${submission.status})` : ''}; waiting for payout confirmation...`,
   );
 
   const result = await pollFaucetClaim(
     baseUrl,
     claimId,
+    submission.status,
     requestId,
     asset,
     pollIntervalMs,
@@ -368,7 +370,7 @@ async function fetchFaucetResponse(
   deadline: number,
   body?: string,
 ): Promise<FaucetResponse> {
-  const remainingMs = deadline - Date.now();
+  const remainingMs = deadline - performance.now();
   if (remainingMs <= 0) {
     throw new OverallDeadlineError(`overall timeout reached before ${method} ${url}`);
   }
@@ -451,7 +453,7 @@ async function fetchFaucetConfig(baseUrl: string, asset: FaucetAsset, deadline: 
   try {
     res = await fetchFaucetResponse(`${baseUrl}/api/config`, 'GET', CONFIG_REQUEST_TIMEOUT_MS, deadline);
   } catch (error) {
-    if (error instanceof OverallDeadlineError || Date.now() >= deadline) {
+    if (error instanceof OverallDeadlineError || performance.now() >= deadline) {
       throw new Error(`faucet unreachable at ${baseUrl}: GET /api/config timed out`);
     }
     throw new Error(`faucet unreachable at ${baseUrl} (GET /api/config failed: ${(error as Error).message})`);
@@ -471,13 +473,13 @@ async function fetchFaucetConfig(baseUrl: string, asset: FaucetAsset, deadline: 
 }
 
 async function sleepWithBudget(ms: number, deadline: number): Promise<void> {
-  const remainingMs = deadline - Date.now();
+  const remainingMs = deadline - performance.now();
   if (remainingMs <= 0) throw new OverallDeadlineError('overall timeout reached during backoff');
   const sleepMs = Math.min(ms, remainingMs);
   const isOverallBudget = remainingMs <= ms;
   await new Promise<void>((resolve, reject) => {
     setTimeout(() => {
-      if (isOverallBudget || Date.now() >= deadline) {
+      if (isOverallBudget || performance.now() >= deadline) {
         reject(new OverallDeadlineError('overall timeout reached during backoff'));
       } else {
         resolve();
@@ -493,14 +495,15 @@ async function submitFaucetClaim(
   asset: FaucetAsset,
   webClaimUrl: string,
   deadline: number,
-): Promise<number> {
+): Promise<{ claimId: number; status?: string }> {
   let lastFailure = 'unknown error';
+  let earlierOutcomeUncertain = false;
 
   for (let attempt = 0; attempt <= POST_RETRY_BACKOFF_MS.length; attempt++) {
-    if (Date.now() >= deadline) {
+    if (performance.now() >= deadline) {
       throw new Error(
         `timed out submitting faucet claim (request_id=${requestId}) before the overall deadline; ` +
-          `the request may not have been sent. Check ${webClaimUrl} before retrying.`,
+          `last result: ${lastFailure}. Outcome may be uncertain — check ${webClaimUrl} or faucet status/logs before retrying.`,
       );
     }
 
@@ -508,11 +511,12 @@ async function submitFaucetClaim(
       const res = await fetchFaucetResponse(`${baseUrl}/api/claims`, 'POST', POST_REQUEST_TIMEOUT_MS, deadline, body);
       if (res.status === 200) {
         const id = res.json?.id;
-        if (typeof id === 'number' && Number.isInteger(id)) {
-          return id;
+        if (typeof id === 'number' && Number.isSafeInteger(id) && id >= 0) {
+          const status = typeof res.json?.status === 'string' ? res.json.status : undefined;
+          return { claimId: id, status };
         }
         throw new FaucetTerminalError(
-          `unexpected faucet POST /api/claims response (HTTP 200, missing integer id): ${truncateBody(res.text)} ` +
+          `unexpected faucet POST /api/claims response (HTTP 200, missing safe integer id): ${truncateBody(res.text)} ` +
             `(request_id=${requestId}). Whether the claim was accepted is uncertain — do NOT assume it succeeded or failed. ` +
             `Check the existing request at ${webClaimUrl} or the faucet status/logs before submitting again.`,
         );
@@ -520,6 +524,14 @@ async function submitFaucetClaim(
 
       lastFailure = formatHttpError(res);
       if (!isRetryablePostStatus(res)) {
+        if (earlierOutcomeUncertain) {
+          throw new FaucetTerminalError(
+            `faucet claim request rejected on a later attempt (${asset}): ${lastFailure} ` +
+              `(original request_id=${requestId}). An earlier submission attempt had an uncertain outcome, and this later rejection ` +
+              `does not establish its result — do NOT assume the claim succeeded or failed overall. ` +
+              `Check the existing request_id=${requestId} at ${webClaimUrl} or faucet status/logs before submitting again.`,
+          );
+        }
         const quotaHint = res.status === 429 ? ` Shared quota/cooldown details and web claims: ${webClaimUrl}` : '';
         throw new FaucetTerminalError(`faucet claim request failed (${asset}): ${lastFailure}.${quotaHint}`);
       }
@@ -528,15 +540,27 @@ async function submitFaucetClaim(
       if (error instanceof FaucetTerminalError) {
         throw error;
       }
-      if (error instanceof OverallDeadlineError || Date.now() >= deadline) {
+      if (error instanceof OverallDeadlineError || performance.now() >= deadline) {
         throw new Error(
           `timed out submitting faucet claim (request_id=${requestId}) after waiting for the faucet response. ` +
-            `The claim may still be processed by the server; do NOT submit a new request immediately. Check ${webClaimUrl} manually.`,
+            `Last reason: ${lastFailure}. The claim outcome is uncertain — do NOT submit a new request immediately; ` +
+            `check ${webClaimUrl} or faucet status/logs manually.`,
         );
       }
       // HTTP 200 body-read failures (and ambiguous transport errors) retry with the same request_id;
       // non-200 statuses were already normalized into FaucetResponse by fetchFaucetResponse.
       lastFailure = (error as Error).message;
+    }
+
+    // Reaching here means the attempt ended ambiguously (network error, timeout, 200 body failure, or 5xx).
+    earlierOutcomeUncertain = true;
+
+    if (performance.now() >= deadline) {
+      throw new Error(
+        `timed out submitting faucet claim after attempt ${attempt + 1} (request_id=${requestId}). ` +
+          `Last reason: ${lastFailure}. The claim outcome is uncertain — do NOT submit a duplicate request; ` +
+          `check the existing request at ${webClaimUrl} or faucet status/logs manually.`,
+      );
     }
 
     if (attempt < POST_RETRY_BACKOFF_MS.length) {
@@ -548,8 +572,8 @@ async function submitFaucetClaim(
         await sleepWithBudget(backoff, deadline);
       } catch {
         throw new Error(
-          `timed out submitting faucet claim (request_id=${requestId}) during retry backoff. ` +
-            `Check ${webClaimUrl} manually before retrying.`,
+          `timed out submitting faucet claim during retry backoff (request_id=${requestId}, last reason: ${lastFailure}). ` +
+            `The claim outcome is uncertain — check ${webClaimUrl} or faucet status/logs manually before retrying.`,
         );
       }
     }
@@ -566,6 +590,7 @@ async function submitFaucetClaim(
 async function pollFaucetClaim(
   baseUrl: string,
   claimId: number,
+  initialStatus: string | undefined,
   requestId: string,
   asset: FaucetAsset,
   pollIntervalMs: number,
@@ -574,7 +599,7 @@ async function pollFaucetClaim(
   isMock: boolean,
   webClaimUrl: string,
 ): Promise<FaucetClaimStatus> {
-  let lastStatus: string | undefined;
+  let lastStatus: string | undefined = initialStatus;
   let lastBatchStatus: string | null | undefined;
   let lastTxHash: string | undefined;
   let consecutive404 = 0;
@@ -597,7 +622,7 @@ async function pollFaucetClaim(
   };
 
   while (true) {
-    if (Date.now() >= deadline) throw buildTimeoutError();
+    if (performance.now() >= deadline) throw buildTimeoutError();
 
     try {
       const res = await fetchFaucetResponse(
@@ -620,14 +645,14 @@ async function pollFaucetClaim(
         if (!data || typeof data.status !== 'string') {
           logger.info(`Ignoring malformed faucet status response for claim #${claimId}; retrying...`);
         } else {
-          if (data.id != null && Number(data.id) !== claimId) {
+          if (data.id !== undefined && (!Number.isSafeInteger(data.id) || data.id !== claimId)) {
             throw new FaucetTerminalError(
               `faucet status response claim id mismatch: expected #${claimId}, got ${JSON.stringify(data.id)} (requestId=${requestId})`,
             );
           }
-          if (typeof data.asset === 'string' && data.asset !== asset) {
+          if (data.asset !== undefined && data.asset !== asset) {
             throw new FaucetTerminalError(
-              `faucet status response asset mismatch for claim #${claimId}: expected ${asset}, got ${data.asset} (requestId=${requestId})`,
+              `faucet status response asset mismatch for claim #${claimId}: expected ${asset}, got ${JSON.stringify(data.asset)} (requestId=${requestId})`,
             );
           }
           if (data.status !== lastStatus || (data.batch_status ?? null) !== (lastBatchStatus ?? null)) {
@@ -665,7 +690,7 @@ async function pollFaucetClaim(
     } catch (error) {
       // Preserve definitive server/terminal failures before classifying deadline timeouts.
       if (error instanceof FaucetTerminalError) throw error;
-      if (error instanceof OverallDeadlineError || Date.now() >= deadline) throw buildTimeoutError();
+      if (error instanceof OverallDeadlineError || performance.now() >= deadline) throw buildTimeoutError();
       consecutive404 = 0;
       logger.info(`Transient faucet status check error for claim #${claimId}: ${(error as Error).message}`);
     }

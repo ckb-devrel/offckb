@@ -542,9 +542,9 @@ describe('deposit command', () => {
 
   describe('review boundary, diagnostic, and tx hash validation cases', () => {
     it('preserves definitive POST failure responses received at the deadline instead of reporting timeout', async () => {
-      const realNow = Date.now();
+      const realNow = performance.now();
       let offsetMs = 0;
-      jest.spyOn(Date, 'now').mockImplementation(() => realNow + offsetMs);
+      jest.spyOn(performance, 'now').mockImplementation(() => realNow + offsetMs);
 
       mockFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
         if (url.endsWith('/api/config')) return fakeResponse(200, CONFIG_OK);
@@ -567,9 +567,9 @@ describe('deposit command', () => {
     });
 
     it('preserves definitive poll failure/rejected responses received at the deadline instead of timeout', async () => {
-      const realNow = Date.now();
+      const realNow = performance.now();
       let offsetMs = 0;
-      jest.spyOn(Date, 'now').mockImplementation(() => realNow + offsetMs);
+      jest.spyOn(performance, 'now').mockImplementation(() => realNow + offsetMs);
 
       setupMockFetch();
       mockFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
@@ -761,6 +761,128 @@ describe('deposit command', () => {
         /asset mismatch/,
       );
       expect(logger.result).not.toHaveBeenCalled();
+    });
+
+    it('keeps mixed-outcome later rejection distinct with original request_id and uncertainty, and avoids post-deadline retry logs', async () => {
+      jest.useFakeTimers();
+      setupMockFetch({
+        postResponses: [
+          new Error('socket hang up'),
+          fakeResponse(400, { error: 'invalid_request', detail: 'bad amount or address' }),
+        ],
+      });
+      let mixedErr: Error | undefined;
+      const p1 = deposit(ADDR, undefined, { network: Network.testnet }).catch((e: Error) => {
+        mixedErr = e;
+      });
+      await jest.advanceTimersByTimeAsync(0);
+      await jest.advanceTimersByTimeAsync(1200);
+      await p1;
+      expect(mixedErr).toBeDefined();
+      expect(mixedErr!.message).toContain('HTTP 400');
+      expect(mixedErr!.message).toContain('bad amount or address');
+      expect(mixedErr!.message).toMatch(/original request_id=[0-9a-f-]{36}/);
+      expect(mixedErr!.message).toContain('uncertain outcome');
+      expect(mixedErr!.message).toContain('before submitting again');
+
+      // Single-attempt 400 stays distinct (no uncertain-outcome language).
+      mockFetch.mockClear();
+      jest.useRealTimers();
+      setupMockFetch({
+        postResponses: [fakeResponse(400, { error: 'invalid_request', detail: 'first attempt bad input' })],
+      });
+      await expect(deposit(ADDR, undefined, { network: Network.testnet })).rejects.toThrow(/first attempt bad input/);
+      await expect(deposit(ADDR, undefined, { network: Network.testnet })).rejects.not.toThrow(/uncertain outcome/);
+
+      // Retryable 502 whose body hangs past overall deadline: retains 502 reason and never logs a retry.
+      jest.useFakeTimers();
+      (logger.info as jest.Mock).mockClear();
+      mockFetch.mockClear();
+      mockFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
+        if (url.endsWith('/api/config')) return fakeResponse(200, CONFIG_OK);
+        if (init?.method === 'POST') {
+          return { status: 502, statusText: 'Bad Gateway', text: () => new Promise(() => {}) };
+        }
+        return fakeResponse(200, confirmedClaim());
+      });
+      let timeoutErr: Error | undefined;
+      const p2 = deposit(ADDR, undefined, { network: Network.testnet, timeout: 10 }).catch((e: Error) => {
+        timeoutErr = e;
+      });
+      await jest.advanceTimersByTimeAsync(0);
+      await jest.advanceTimersByTimeAsync(10_500);
+      await p2;
+      expect(timeoutErr).toBeDefined();
+      expect(timeoutErr!.message).toContain('502');
+      expect(timeoutErr!.message).toContain('request_id=');
+      expect(timeoutErr!.message).toContain('uncertain');
+      const retryLogs = (logger.info as jest.Mock).mock.calls.filter((c) => String(c[0]).includes('retrying in'));
+      expect(retryLogs).toHaveLength(0);
+      expect(callsTo('/api/claims', 'POST')).toHaveLength(1);
+    });
+
+    it('reports the initial POST status (or unknown if omitted) when first poll never yields a usable response', async () => {
+      for (const [postStatus, expectedStatus] of [
+        ['batched', 'status=batched'],
+        [undefined, 'status=unknown'],
+      ] as const) {
+        jest.useFakeTimers();
+        mockFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
+          if (url.endsWith('/api/config')) return fakeResponse(200, CONFIG_OK);
+          if (init?.method === 'POST') {
+            return fakeResponse(200, {
+              id: 77,
+              ...(postStatus ? { status: postStatus } : {}),
+              deduped: false,
+            });
+          }
+          return new Promise(() => {}); // poll never yields a usable response
+        });
+        let caught: Error | undefined;
+        const p = deposit(ADDR, undefined, { network: Network.testnet, timeout: 10 }).catch((e: Error) => {
+          caught = e;
+        });
+        await jest.advanceTimersByTimeAsync(0);
+        await jest.advanceTimersByTimeAsync(10_500);
+        await p;
+        expect(caught).toBeDefined();
+        expect(caught!.message).toContain('claimId=77');
+        expect(caught!.message).toContain(expectedStatus);
+        jest.useRealTimers();
+      }
+    });
+
+    it('enforces hard overall timeout with monotonic clock even if wall-clock Date.now jumps backward', async () => {
+      jest.useFakeTimers();
+      jest.spyOn(Date, 'now').mockImplementation(() => 1_000_000); // wall clock frozen/far behind
+      setupMockFetch({ polls: [fakeResponse(200, { status: 'queued', batch_status: null })] });
+
+      let caught: Error | undefined;
+      const p = deposit(ADDR, undefined, { network: Network.testnet, timeout: 10 }).catch((e: Error) => {
+        caught = e;
+      });
+      await jest.advanceTimersByTimeAsync(0);
+      await jest.advanceTimersByTimeAsync(10_500);
+      await p;
+      expect(caught).toBeDefined();
+      expect(caught!.message).toContain('timed out');
+      expect(caught!.message).toContain('claimId=123');
+    });
+
+    it('rejects malformed or lossy identity fields on poll and POST ids', async () => {
+      for (const overrides of [{ id: '123' }, { id: Number.MAX_SAFE_INTEGER + 1 }, { asset: 123 }, { asset: null }]) {
+        jest.clearAllMocks();
+        setupMockFetch({
+          polls: [fakeResponse(200, confirmedClaim(overrides))],
+        });
+        await expect(deposit(ADDR, undefined, { network: Network.testnet, pollIntervalMs: 5 })).rejects.toThrow(
+          /mismatch/,
+        );
+        expect(logger.result).not.toHaveBeenCalled();
+      }
+
+      setupMockFetch({ postResponses: [fakeResponse(200, { id: Number.MAX_SAFE_INTEGER + 1 })] });
+      await expect(deposit(ADDR, undefined, { network: Network.testnet })).rejects.toThrow(/missing safe integer id/);
     });
 
     it('omits live balance/transfer instructions in mock cWBTC mode and labels progress as simulated', async () => {
