@@ -920,8 +920,65 @@ describe('deposit command', () => {
         };
       });
 
-      await expect(deposit(ADDR, undefined, { network: Network.testnet, timeout: 10 })).rejects.toThrow(/timed out/);
+      let caught: Error | undefined;
+      await deposit(ADDR, undefined, { network: Network.testnet, timeout: 10 }).catch((e: Error) => {
+        caught = e;
+      });
+      expect(caught).toBeDefined();
+      expect(caught!.message).toContain('timed out');
+      expect(caught!.message).toContain('status=confirmed');
+      expect(caught!.message).toContain('already confirmed');
+      expect(caught!.message).not.toContain('may still pay out');
       expect(logger.result).not.toHaveBeenCalled();
+    });
+
+    it('reports a clean pre-submission timeout when config consumes the budget without dispatching POST', async () => {
+      const basePerf = performance.now();
+      let offsetMs = 0;
+      jest.spyOn(performance, 'now').mockImplementation(() => basePerf + offsetMs);
+
+      mockFetch.mockImplementation(async (url: string) => {
+        return {
+          status: 200,
+          statusText: 'OK',
+          text: async () => {
+            offsetMs = 10_500; // config body arrives after 10s deadline
+            return JSON.stringify(CONFIG_OK);
+          },
+        };
+      });
+
+      let caught: Error | undefined;
+      await deposit(ADDR, undefined, { network: Network.testnet, timeout: 10 }).catch((e: Error) => {
+        caught = e;
+      });
+      expect(caught).toBeDefined();
+      expect(caught!.message).toContain('Pre-submission timeout');
+      expect(caught!.message).toContain('No claim was submitted');
+      expect(caught!.message).not.toMatch(/unknown error|uncertain/);
+      expect(callsTo('/api/claims', 'POST')).toHaveLength(0);
+    });
+
+    it('does not describe a terminal failure status from submission as still paying out on timeout', async () => {
+      jest.useFakeTimers();
+      mockFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
+        if (url.endsWith('/api/config')) return fakeResponse(200, CONFIG_OK);
+        if (init?.method === 'POST') {
+          return fakeResponse(200, { id: 123, status: 'failed', deduped: false });
+        }
+        return new Promise(() => {});
+      });
+      let caught: Error | undefined;
+      const p = deposit(ADDR, undefined, { network: Network.testnet, timeout: 10 }).catch((e: Error) => {
+        caught = e;
+      });
+      await jest.advanceTimersByTimeAsync(0);
+      await jest.advanceTimersByTimeAsync(10_500);
+      await p;
+      expect(caught).toBeDefined();
+      expect(caught!.message).toContain('status=failed');
+      expect(caught!.message).toContain('terminal failure');
+      expect(caught!.message).not.toContain('may still pay out');
     });
 
     it('reports current timeout cause instead of stale/unknown reason and skips backoff that cannot fit', async () => {
@@ -981,6 +1038,8 @@ describe('deposit command', () => {
       { isMock: false, txHash: '0x1234', ok: false },
       { isMock: false, txHash: '0x' + 'zz'.repeat(32), ok: false },
       { isMock: false, txHash: '0x' + 'ab'.repeat(31), ok: false },
+      { isMock: false, txHash: 'ab'.repeat(32), ok: false },
+      { isMock: true, txHash: 'ab'.repeat(32), ok: true },
       { isMock: true, txHash: TX_HASH, ok: true },
       { isMock: true, txHash: '0xmock_1', ok: true },
       { isMock: true, txHash: '0x1234', ok: false },

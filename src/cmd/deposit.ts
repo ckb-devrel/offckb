@@ -430,8 +430,9 @@ function isValidConfirmedTxHash(txHash: string, isMock: boolean): boolean {
     validateTxHash(txHash);
     return true;
   } catch {
-    // Mock faucets may emit explicit synthetic identifiers like "0xmock_1" alongside real-shaped hashes.
-    return isMock && /^0xmock[0-9a-zA-Z_-]+$/.test(txHash);
+    if (!isMock) return false;
+    // Mock mode accepts reference mock_engine bare 64-hex digests or explicit 0xmock synthetic IDs.
+    return /^[0-9a-fA-F]{64}$/.test(txHash) || /^0xmock[0-9a-zA-Z_-]+$/.test(txHash);
   }
 }
 
@@ -503,9 +504,15 @@ async function submitFaucetClaim(
 
   for (let attempt = 0; attempt <= POST_RETRY_BACKOFF_MS.length; attempt++) {
     if (performance.now() >= deadline) {
+      if (attempt === 0) {
+        throw new Error(
+          `Pre-submission timeout: preflight consumed the overall timeout budget before any POST /api/claims request ` +
+            `was dispatched (0 submission requests sent). No claim was submitted — it is safe to retry with a larger --timeout.`,
+        );
+      }
       throw new Error(
-        `timed out submitting faucet claim (request_id=${requestId}) before the overall deadline; ` +
-          `last result: ${lastFailure}. Outcome may be uncertain — check ${webClaimUrl} or faucet status/logs before retrying.`,
+        `timed out submitting faucet claim (request_id=${requestId}) before the next retry attempt; ` +
+          `last result: ${lastFailure}. Outcome is uncertain — check ${webClaimUrl} or faucet status/logs before retrying.`,
       );
     }
 
@@ -621,10 +628,17 @@ async function pollFaucetClaim(
       );
     }
     const txInfo = lastTxHash ? `, tx_hash=${lastTxHash}` : '';
+    const outcomeNote =
+      lastStatus === 'confirmed'
+        ? `Last observed status was already confirmed (${state}${txInfo}) but arrived after the --timeout budget — ` +
+          `do NOT submit a duplicate claim; verify the transaction at ${PUDGE_EXPLORER_BASE_URL} instead.`
+        : lastStatus === 'failed' || lastBatchStatus === 'rejected'
+          ? `Last observed status is a terminal failure (${state}) — no payout is expected from this claim and no duplicate claim should be submitted. ` +
+            `Check ${webClaimUrl} for details.`
+          : `The claim may still be pending or pay out — do NOT submit a duplicate claim. ` +
+            `Check ${webClaimUrl} and ${PUDGE_EXPLORER_BASE_URL} manually.`;
     return new Error(
-      `faucet claim confirmation timed out after ${timeoutSeconds}s (${state}${txInfo}). ` +
-        `The queued claim may still pay out — do NOT submit a duplicate claim. ` +
-        `Check ${webClaimUrl} and ${PUDGE_EXPLORER_BASE_URL} manually.`,
+      `faucet claim confirmation timed out after ${timeoutSeconds}s (${state}${txInfo}). ${outcomeNote}`,
     );
   };
 
