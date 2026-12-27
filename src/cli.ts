@@ -57,6 +57,10 @@ function commandPath(command: Command): string {
   return names.join('.') || 'offckb';
 }
 
+function collectRepeatableOption(value: string, previous: string[] = []): string[] {
+  return [...previous, value];
+}
+
 // Registers the Mainnet-fork override flag plus the 0.4.9 name as a hidden
 // deprecated alias; resolveMainnetForkOverride folds the alias into the new
 // option before the command handler runs.
@@ -268,6 +272,16 @@ mainnetForkOverrideOption(
     .option('-t, --type-id', 'Specify if use upgradable type id to deploy the script')
     .option('--privkey <privkey>', 'Specify the private key to deploy scripts (visible in shell history)')
     .option('--privkey-file <path>', 'Read the private key from a local file')
+    .option(
+      '--only <patterns>',
+      'Only deploy artifacts matching file name or glob patterns (repeatable or comma-separated; overrides default ELF/.bc filter)',
+      collectRepeatableOption,
+    )
+    .option(
+      '--exclude <patterns>',
+      'Exclude artifacts matching file name or glob patterns (repeatable or comma-separated)',
+      collectRepeatableOption,
+    )
     .option('-y, --yes', 'Skip confirmation prompt and deploy immediately'),
 ).action((options: DeployOptions) => deploy(resolveMainnetForkOverride(options)));
 

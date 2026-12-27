@@ -29,6 +29,8 @@ export enum SystemScriptName {
 export interface ScriptInfo {
   codeHash: `0x${string}`;
   hashType: HashType;
+  /** Blake2b hash of the deployed code cell data; complements codeHash (which is the type script hash for --type-id). */
+  dataHash?: `0x${string}`;
   cellDeps: {
     cellDep: {
       outPoint: {
