@@ -200,17 +200,59 @@ describe('CKB SDK UDT helpers', () => {
       ).rejects.toThrow('at or before the Mainnet fork boundary');
     });
 
-    it('allows an input mined after the fork boundary', async () => {
-      mockGetTransactionNoCache.mockResolvedValue({ blockNumber: 101n });
-      const ckb = createCKB();
-
-      await expect(
-        (
-          ckb as unknown as {
-            assertInputsCreatedAfter: (tx: { inputs: (typeof input)[] }, block: bigint) => Promise<void>;
+    describe('with cells created on the fork', () => {
+      const hash = (byte: string) => '0x' + byte.repeat(32);
+      const spends = (...txHashes: string[]) => ({
+        inputs: txHashes.map((txHash) => ({ previousOutput: { txHash, index: 0 } })),
+      });
+      const cellbase = { blockNumber: 101n, transaction: spends(hash('00')) };
+      const copied = { blockNumber: 100n, transaction: spends(hash('99')) };
+      const check = (chain: Record<string, unknown>, ...txHashes: string[]) => {
+        mockGetTransactionNoCache.mockImplementation(async (txHash: string) => chain[txHash]);
+        return (
+          createCKB() as unknown as {
+            assertInputsCreatedAfter: (tx: ReturnType<typeof spends>, block: bigint) => Promise<void>;
           }
-        ).assertInputsCreatedAfter({ inputs: [input] }, 100n),
-      ).resolves.toBeUndefined();
+        ).assertInputsCreatedAfter(spends(...txHashes), 100n);
+      };
+
+      it('allows a cell mined on the fork', async () => {
+        await expect(check({ [hash('a1')]: cellbase }, hash('a1'))).resolves.toBeUndefined();
+      });
+
+      it('allows a cell that depends on a fork-mined cell, even next to a copied one', async () => {
+        const chain = {
+          [hash('a1')]: cellbase,
+          [hash('a2')]: copied,
+          [hash('b1')]: { blockNumber: 102n, transaction: spends(hash('a2'), hash('a1')) },
+          [hash('b2')]: { blockNumber: 103n, transaction: spends(hash('b1')) },
+        };
+        await expect(check(chain, hash('b2'))).resolves.toBeUndefined();
+      });
+
+      it('rejects a cell that comes only from copied cells', async () => {
+        const chain = {
+          [hash('a2')]: copied,
+          [hash('b1')]: { blockNumber: 102n, transaction: spends(hash('a2')) },
+          [hash('b2')]: { blockNumber: 103n, transaction: spends(hash('b1')) },
+        };
+        await expect(check(chain, hash('b1'))).rejects.toThrow('only from cells copied from Mainnet');
+        await expect(check(chain, hash('b2'))).rejects.toThrow('only from cells copied from Mainnet');
+      });
+
+      it('rejects such a cell when another input is fork-mined', async () => {
+        const chain = {
+          [hash('a1')]: cellbase,
+          [hash('a2')]: copied,
+          [hash('b1')]: { blockNumber: 102n, transaction: spends(hash('a2')) },
+        };
+        await expect(check(chain, hash('a1'), hash('b1'))).rejects.toThrow('only from cells copied from Mainnet');
+      });
+
+      it('fails closed when an earlier transaction cannot be verified', async () => {
+        const chain = { [hash('b1')]: { blockNumber: 102n, transaction: spends(hash('a2')) } };
+        await expect(check(chain, hash('b1'))).rejects.toThrow('could not verify the origin block of transaction');
+      });
     });
 
     it('fails closed when an input origin cannot be verified', async () => {

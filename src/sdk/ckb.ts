@@ -22,6 +22,8 @@ interface UdtScriptInfo {
   cellDeps: ccc.CellDepInfoLike[];
 }
 
+const CELLBASE_INPUT_TX_HASH = `0x${'00'.repeat(32)}`;
+
 export class CKBProps {
   network?: Network;
   feeRate?: number;
@@ -419,6 +421,11 @@ export class CKB {
     return txHash;
   }
 
+  /**
+   * CKB transactions carry no chain id, so a transaction signed on a Mainnet fork is
+   * also valid on Mainnet if all of its inputs can exist there. An input can exist there
+   * if it was copied, or if the transaction that created it can itself be replayed.
+   */
   private async assertInputsCreatedAfter(tx: ccc.Transaction, blockNumber?: bigint): Promise<void> {
     if (blockNumber == null) return;
 
@@ -436,7 +443,36 @@ export class CKB {
             `at or before the Mainnet fork boundary ${blockNumber}.`,
         );
       }
+      if (!(await this.dependsOnForkMinedCell(origin.transaction, blockNumber))) {
+        throw new Error(
+          `Refusing to sign: input ${outPoint.txHash}:${outPoint.index} was created on the fork, but only from cells ` +
+            'copied from Mainnet, so the transactions that lead to it can be replayed there.',
+        );
+      }
     }
+  }
+
+  // A single cell mined on the fork anywhere in its history is enough: that cell does
+  // not exist on Mainnet, so the transaction cannot be replayed there.
+  private async dependsOnForkMinedCell(tx: ccc.Transaction, forkBlockNumber: bigint): Promise<boolean> {
+    const pending = [tx];
+    const visited = new Set<string>();
+    for (let current = pending.pop(); current; current = pending.pop()) {
+      for (const { previousOutput } of current.inputs) {
+        if (previousOutput.txHash === CELLBASE_INPUT_TX_HASH) return true;
+        if (visited.has(previousOutput.txHash)) continue;
+        visited.add(previousOutput.txHash);
+
+        const parent = await this.client.getTransactionNoCache(previousOutput.txHash);
+        if (parent?.blockNumber == null) {
+          throw new Error(
+            `Refusing to sign: could not verify the origin block of transaction ${previousOutput.txHash}.`,
+          );
+        }
+        if (parent.blockNumber > forkBlockNumber) pending.push(parent.transaction);
+      }
+    }
+    return false;
   }
 
   async udtIssue({
