@@ -207,13 +207,15 @@ describe('CKB SDK UDT helpers', () => {
       });
       const cellbase = { blockNumber: 101n, transaction: spends(hash('00')) };
       const copied = { blockNumber: 100n, transaction: spends(hash('99')) };
-      const check = (chain: Record<string, unknown>, ...txHashes: string[]) => {
-        mockGetTransactionNoCache.mockImplementation(async (txHash: string) => chain[txHash]);
-        return (
+      const assertInputs = (...txHashes: string[]) =>
+        (
           createCKB() as unknown as {
             assertInputsCreatedAfter: (tx: ReturnType<typeof spends>, block: bigint) => Promise<void>;
           }
         ).assertInputsCreatedAfter(spends(...txHashes), 100n);
+      const check = (chain: Record<string, unknown>, ...txHashes: string[]) => {
+        mockGetTransactionNoCache.mockImplementation(async (txHash: string) => chain[txHash]);
+        return assertInputs(...txHashes);
       };
 
       it('allows a cell mined on the fork', async () => {
@@ -252,6 +254,27 @@ describe('CKB SDK UDT helpers', () => {
       it('fails closed when an earlier transaction cannot be verified', async () => {
         const chain = { [hash('b1')]: { blockNumber: 102n, transaction: spends(hash('a2')) } };
         await expect(check(chain, hash('b1'))).rejects.toThrow('could not verify the origin block of transaction');
+      });
+
+      it('fails closed when looking up an earlier transaction fails', async () => {
+        mockGetTransactionNoCache.mockImplementation(async (txHash: string) => {
+          if (txHash === hash('b1')) return { blockNumber: 102n, transaction: spends(hash('a2')) };
+          throw new Error('rpc unavailable');
+        });
+        await expect(assertInputs(hash('b1'))).rejects.toThrow('rpc unavailable');
+      });
+
+      it('looks up shared ancestors once per input', async () => {
+        // Each level spends the previous one twice, so walking every path would take 2^20 lookups.
+        const depth = 20;
+        const level = (n: number) => '0x' + n.toString(16).padStart(64, '0');
+        const chain: Record<string, unknown> = { [level(1)]: copied };
+        for (let n = 2; n <= depth; n++) {
+          chain[level(n)] = { blockNumber: 101n, transaction: spends(level(n - 1), level(n - 1)) };
+        }
+        mockGetTransactionNoCache.mockClear();
+        await expect(check(chain, level(depth))).rejects.toThrow('only from cells copied from Mainnet');
+        expect(mockGetTransactionNoCache).toHaveBeenCalledTimes(depth);
       });
     });
 

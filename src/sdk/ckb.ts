@@ -422,9 +422,10 @@ export class CKB {
   }
 
   /**
-   * CKB transactions carry no chain id, so a transaction signed on a Mainnet fork is
-   * also valid on Mainnet if all of its inputs can exist there. An input can exist there
-   * if it was copied, or if the transaction that created it can itself be replayed.
+   * CKB transactions carry no chain id, so a transaction signed on a Mainnet fork may
+   * also be valid on Mainnet if all of its inputs can exist there. An input can exist there
+   * if it was copied, or if the transaction that created it can itself be replayed. This
+   * only looks at where inputs come from, not at everything that decides validity.
    */
   private async assertInputsCreatedAfter(tx: ccc.Transaction, blockNumber?: bigint): Promise<void> {
     if (blockNumber == null) return;
@@ -446,7 +447,7 @@ export class CKB {
       if (!(await this.dependsOnForkMinedCell(origin.transaction, blockNumber))) {
         throw new Error(
           `Refusing to sign: input ${outPoint.txHash}:${outPoint.index} was created on the fork, but only from cells ` +
-            'copied from Mainnet, so the transactions that lead to it can be replayed there.',
+            'copied from Mainnet, so the transactions that lead to it could be replayed there.',
         );
       }
     }
