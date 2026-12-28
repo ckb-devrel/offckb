@@ -321,6 +321,11 @@ export function isolateForkCkbConfig(config: Record<string, unknown>): Record<st
   return { ...config, network, logger: loggerConfig };
 }
 
+// TOML arrays and dates are parsed into objects too.
+function isTomlTable(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) && !(value instanceof Date);
+}
+
 /**
  * Compare the fork's ckb.toml with the settings from isolateForkCkbConfig that decide whether CKB
  * connects to other nodes. discovery_local_address is left out because it does not open connections;
@@ -330,8 +335,8 @@ export function readForkNetworkConfig(configPath: string): ForkNetworkConfig {
   let network: Record<string, unknown>;
   try {
     const config = toml.parse(fs.readFileSync(path.join(configPath, 'ckb.toml'), 'utf8'));
-    if (config.network == null || typeof config.network !== 'object') return { status: 'unknown' };
-    network = config.network as unknown as Record<string, unknown>;
+    if (!isTomlTable(config.network)) return { status: 'unknown' };
+    network = config.network;
   } catch {
     return { status: 'unknown' };
   }

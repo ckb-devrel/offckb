@@ -129,6 +129,17 @@ describe('devnet info', () => {
       expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('Fork network config: unknown'));
     });
 
+    it.each(['network = []', 'network = 2026-01-01', 'network = "none"', '[[network]]\nwhitelist_only = true'])(
+      'treats a network value that is not a table as unknown: %s',
+      async (ckbToml) => {
+        fs.writeFileSync(path.join(mockConfigPath, 'ckb.toml'), ckbToml);
+        const result = await infoWith(null, 0);
+
+        expect(result.networkConfig).toBe('unknown');
+        expect(result.networkConfigChanges).toBeUndefined();
+      },
+    );
+
     it('says to never use real private keys on a Mainnet fork only', async () => {
       await infoWith(isolated, 0);
       expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('Never use real private keys'));

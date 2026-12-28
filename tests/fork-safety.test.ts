@@ -1,9 +1,13 @@
 let mockFork: { source: 'mainnet' | 'testnet'; forkBlockNumber?: string } | null = null;
 
 jest.mock('../src/cfg/setting', () => ({
+  ...jest.requireActual('../src/cfg/setting'),
   readSettings: () => ({ devnet: { configPath: '/tmp/offckb-devnet' } }),
 }));
-jest.mock('../src/devnet/fork', () => ({ readForkState: () => mockFork }));
+jest.mock('../src/devnet/fork', () => ({
+  ...jest.requireActual('../src/devnet/fork'),
+  readForkState: () => mockFork,
+}));
 jest.mock('../src/util/logger', () => ({ logger: { warn: jest.fn() } }));
 
 import accountConfig from '../account/account.json';
@@ -25,7 +29,12 @@ describe('Mainnet fork signing warning', () => {
     mockFork = { source: 'mainnet' };
     warnIfMainnetForkSigning(Network.devnet, accountConfig[0].privkey);
     expect(logger.warn).toHaveBeenCalledTimes(1);
-    expect(logger.warn).toHaveBeenCalledWith(expect.arrayContaining([expect.stringContaining('REPLAY RISK')]));
+    expect(logger.warn).toHaveBeenCalledWith([
+      'MAINNET FORK REPLAY RISK: CKB transactions have no chain id.',
+      'A transaction spending cells copied from Mainnet can also be valid on Mainnet.',
+      'Never use real private keys on a Mainnet fork, including in wallets and scripts. ' +
+        'Use only built-in dev keys and fork-mined cells.',
+    ]);
   });
 
   it('adds a high-signal warning for an external key', () => {
