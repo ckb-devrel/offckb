@@ -203,7 +203,7 @@ describe('CKB SDK UDT helpers', () => {
     describe('with cells created on the fork', () => {
       const hash = (byte: string) => '0x' + byte.repeat(32);
       const spends = (...txHashes: string[]) => ({
-        inputs: txHashes.map((txHash) => ({ previousOutput: { txHash, index: 0 } })),
+        inputs: txHashes.map((txHash, index) => ({ previousOutput: { txHash, index } })),
       });
       const cellbase = { blockNumber: 101n, transaction: spends(hash('00')) };
       const copied = { blockNumber: 100n, transaction: spends(hash('99')) };
@@ -265,7 +265,7 @@ describe('CKB SDK UDT helpers', () => {
       });
 
       it('looks up shared ancestors once per input', async () => {
-        // Each level spends the previous one twice, so walking every path would take 2^20 lookups.
+        // Each level spends two outputs of the previous one, so walking every path would take 2^20 lookups.
         const depth = 20;
         const level = (n: number) => '0x' + n.toString(16).padStart(64, '0');
         const chain: Record<string, unknown> = { [level(1)]: copied };
