@@ -106,6 +106,27 @@ describe('devnet info', () => {
       expect(result).toMatchObject({ networkConfig: 'changed', networkConfigChanges: ['whitelist_peers'] });
     });
 
+    it.each([
+      ['whitelist_only', 'bootnodes = []\nmax_outbound_peers = 0\n'],
+      ['bootnodes', 'whitelist_only = true\nmax_outbound_peers = 0\n'],
+      ['max_outbound_peers', 'whitelist_only = true\nbootnodes = []\n'],
+    ])('reports a missing %s setting as changed', async (setting, networkToml) => {
+      const result = await infoWith(networkToml, 0);
+
+      expect(result).toMatchObject({ networkConfig: 'changed', networkConfigChanges: [setting] });
+    });
+
+    it.each([
+      ['whitelist_only', 'whitelist_only = "true"\nbootnodes = []\nmax_outbound_peers = 0\n'],
+      ['whitelist_peers', `${isolated}whitelist_peers = ""\n`],
+      ['bootnodes', 'whitelist_only = true\nbootnodes = ""\nmax_outbound_peers = 0\n'],
+      ['max_outbound_peers', 'whitelist_only = true\nbootnodes = []\nmax_outbound_peers = "0"\n'],
+    ])('reports a %s setting of the wrong type as changed', async (setting, networkToml) => {
+      const result = await infoWith(networkToml, 0);
+
+      expect(result).toMatchObject({ networkConfig: 'changed', networkConfigChanges: [setting] });
+    });
+
     it('is not isolated while a peer is connected, whatever the config says', async () => {
       const result = await infoWith(isolated, 1);
 

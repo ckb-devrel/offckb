@@ -330,6 +330,9 @@ function isTomlTable(value: unknown): value is Record<string, unknown> {
  * Compare the fork's ckb.toml with the settings from isolateForkCkbConfig that decide whether CKB
  * connects to other nodes. discovery_local_address is left out because it does not open connections;
  * whitelist_peers is added because CKB dials those peers even in whitelist-only mode.
+ *
+ * This compares parsed values and does not validate the file: the parser returns 0 for both 0 and 0.0,
+ * although CKB refuses to start with 0.0.
  */
 export function readForkNetworkConfig(configPath: string): ForkNetworkConfig {
   let network: Record<string, unknown>;
@@ -341,10 +344,11 @@ export function readForkNetworkConfig(configPath: string): ForkNetworkConfig {
     return { status: 'unknown' };
   }
 
-  const isEmptyList = (value: unknown) => value === undefined || (Array.isArray(value) && value.length === 0);
+  const isEmptyList = (value: unknown) => Array.isArray(value) && value.length === 0;
   const changedSettings = [
     network.whitelist_only === true ? null : 'whitelist_only',
-    isEmptyList(network.whitelist_peers) ? null : 'whitelist_peers',
+    // Optional: CKB uses an empty list when it is missing.
+    network.whitelist_peers === undefined || isEmptyList(network.whitelist_peers) ? null : 'whitelist_peers',
     isEmptyList(network.bootnodes) ? null : 'bootnodes',
     network.max_outbound_peers === 0 ? null : 'max_outbound_peers',
   ].filter((name): name is string => name !== null);
