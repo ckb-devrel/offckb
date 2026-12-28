@@ -488,9 +488,9 @@ offckb devnet info
 On a forked devnet, `offckb system-scripts`, transfers, deploys and `offckb debug --tx-hash <hash>` work against the real source-chain state, e.g. debugging a failed mainnet transaction fully locally.
 
 > [!CAUTION]
-> CKB transactions carry no chain id, so a transaction built on a mainnet fork that spends copied mainnet cells is also valid on mainnet (CKB provides no replay protection). offckb's own flows only use dev keys and fork-mined cells, which cannot replay. Never sign transactions with real mainnet keys against a fork unless you intend to broadcast them yourself.
+> CKB transactions carry no chain id, so a transaction built on a mainnet fork that spends copied mainnet cells may also be valid on mainnet (CKB provides no replay protection). Never use real private keys on a mainnet fork; use the built-in dev keys and fork-mined cells only. offckb only checks where the inputs of the transactions it signs itself come from; it cannot check what a wallet, script or other tool signs against the fork's RPC.
 
-`offckb transfer` fails closed on a Mainnet fork: non-built-in keys require `--allow-external-key-on-mainnet-fork`, and inputs copied from Mainnet are rejected even with that override. (`--allow-mainnet-replay-risk` from 0.4.9 remains as a deprecated alias.)
+`offckb transfer`, `transfer-all`, `deploy`, `udt issue` and `udt destroy` fail closed on a Mainnet fork: non-built-in keys require `--allow-external-key-on-mainnet-fork`, and inputs copied from Mainnet are rejected even with that override, including cells created on the fork only from copied ones. `offckb deposit` checks its inputs the same way. (`--allow-mainnet-replay-risk` from 0.4.9 remains as a deprecated alias.)
 
 ### 8. Run a Fiber Devnet {#fiber-devnet}
 
