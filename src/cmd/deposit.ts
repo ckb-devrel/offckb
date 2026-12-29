@@ -101,7 +101,7 @@ export async function deposit(
   // deposit from devnet miner
   const ckb = new CKB({ network, isEnableProxyRpc: opt.proxyRpc ?? true });
   const privateKey = ckbDevnetMinerAccount.privkey;
-  const rejectInputsAtOrBeforeBlock = validateMainnetForkSigning(network, privateKey);
+  const rejectInputsAtOrBeforeBlock = await validateMainnetForkSigning(network, privateKey);
   await warnIfForkIndexerIsBehind(network);
   const txHash = await ckb.transfer({
     toAddress,

@@ -2,12 +2,14 @@ let mockFork: { source: 'mainnet' | 'testnet'; forkBlockNumber?: string } | null
 
 jest.mock('../src/cfg/setting', () => ({
   ...jest.requireActual('../src/cfg/setting'),
-  readSettings: () => ({ devnet: { configPath: '/tmp/offckb-devnet' } }),
+  readSettings: () => ({ devnet: { configPath: '/tmp/offckb-devnet', rpcUrl: 'http://127.0.0.1:8114' } }),
 }));
 jest.mock('../src/devnet/fork', () => ({
   ...jest.requireActual('../src/devnet/fork'),
   readForkState: () => mockFork,
 }));
+const mockCallJsonRpc = jest.fn();
+jest.mock('../src/util/json-rpc', () => ({ callJsonRpc: (...args: unknown[]) => mockCallJsonRpc(...args) }));
 jest.mock('../src/util/logger', () => ({ logger: { warn: jest.fn() } }));
 
 import accountConfig from '../account/account.json';
@@ -23,6 +25,7 @@ describe('Mainnet fork signing warning', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     mockFork = null;
+    mockCallJsonRpc.mockResolvedValue({ permanent_difficulty_in_dummy: true });
   });
 
   it('shows the replay warning for a built-in dev key', () => {
@@ -51,30 +54,61 @@ describe('Mainnet fork signing warning', () => {
     expect(logger.warn).not.toHaveBeenCalled();
   });
 
-  it('requires an explicit override for an external key', () => {
+  it('requires an explicit override for an external key', async () => {
     mockFork = { source: 'mainnet', forkBlockNumber: '100' };
-    expect(() => validateMainnetForkSigning(Network.devnet, '0x' + '11'.repeat(32))).toThrow(
+    await expect(validateMainnetForkSigning(Network.devnet, '0x' + '11'.repeat(32))).rejects.toThrow(
       '--allow-external-key-on-mainnet-fork',
     );
   });
 
-  it('returns the fork boundary after an explicit external-key override', () => {
+  it('returns the fork boundary after an explicit external-key override', async () => {
     mockFork = { source: 'mainnet', forkBlockNumber: '100' };
-    expect(validateMainnetForkSigning(Network.devnet, '0x' + '11'.repeat(32), true)).toBe(100n);
+    await expect(validateMainnetForkSigning(Network.devnet, '0x' + '11'.repeat(32), true)).resolves.toBe(100n);
   });
 
-  it('fails closed when fork boundary metadata is missing', () => {
+  it('fails closed when fork boundary metadata is missing', async () => {
     mockFork = { source: 'mainnet' };
-    expect(() => validateMainnetForkSigning(Network.devnet, accountConfig[0].privkey)).toThrow(
+    await expect(validateMainnetForkSigning(Network.devnet, accountConfig[0].privkey)).rejects.toThrow(
       'boundary metadata is missing',
     );
   });
 
-  it('rejects a negative fork boundary', () => {
+  it('rejects a negative fork boundary', async () => {
     mockFork = { source: 'mainnet', forkBlockNumber: '-1' };
-    expect(() => validateMainnetForkSigning(Network.devnet, accountConfig[0].privkey)).toThrow(
+    await expect(validateMainnetForkSigning(Network.devnet, accountConfig[0].privkey)).rejects.toThrow(
       'Invalid Mainnet fork boundary metadata',
     );
+  });
+
+  it.each([
+    ['a real Mainnet node', { permanent_difficulty_in_dummy: false }],
+    ['a node that does not report the setting', {}],
+    ['an empty response', null],
+  ])('refuses to sign when the RPC is %s', async (_name, consensus) => {
+    mockFork = { source: 'mainnet', forkBlockNumber: '100' };
+    mockCallJsonRpc.mockResolvedValue(consensus);
+    await expect(validateMainnetForkSigning(Network.devnet, '0x' + '11'.repeat(32), true)).rejects.toThrow(
+      'http://127.0.0.1:8114 is not the Mainnet fork',
+    );
+    expect(mockCallJsonRpc).toHaveBeenCalledWith('http://127.0.0.1:8114', 'get_consensus', [], expect.any(Number));
+  });
+
+  it('refuses to sign when the RPC cannot be checked', async () => {
+    mockFork = { source: 'mainnet', forkBlockNumber: '100' };
+    mockCallJsonRpc.mockRejectedValue(new Error('connect ECONNREFUSED'));
+    await expect(validateMainnetForkSigning(Network.devnet, accountConfig[0].privkey)).rejects.toThrow(
+      'connect ECONNREFUSED',
+    );
+  });
+
+  it('does not check the RPC outside a Mainnet fork', async () => {
+    mockCallJsonRpc.mockResolvedValue({ permanent_difficulty_in_dummy: false });
+    await expect(validateMainnetForkSigning(Network.devnet, accountConfig[0].privkey)).resolves.toBeUndefined();
+    mockFork = { source: 'testnet', forkBlockNumber: '100' };
+    await expect(validateMainnetForkSigning(Network.devnet, accountConfig[0].privkey)).resolves.toBeUndefined();
+    mockFork = { source: 'mainnet', forkBlockNumber: '100' };
+    await expect(validateMainnetForkSigning(Network.testnet, accountConfig[0].privkey)).resolves.toBeUndefined();
+    expect(mockCallJsonRpc).not.toHaveBeenCalled();
   });
 });
 

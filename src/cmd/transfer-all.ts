@@ -20,7 +20,7 @@ export async function transferAll(toAddress: string, opt: TransferAllOptions = {
   const privateKey = resolvePrivateKey(opt);
   // transfer-all sweeps the whole balance, which makes it the most likely
   // command to pick up copied pre-fork Mainnet cells — enforce, not just warn.
-  const rejectInputsAtOrBeforeBlock = validateMainnetForkSigning(
+  const rejectInputsAtOrBeforeBlock = await validateMainnetForkSigning(
     network,
     privateKey,
     opt.allowExternalKeyOnMainnetFork,

@@ -3,6 +3,7 @@ import { ckbDevnetMinerAccount } from '../cfg/account';
 import { readSettings } from '../cfg/setting';
 import { ForkState, MAINNET_FORK_KEY_WARNING, readForkState } from '../devnet/fork';
 import { Network } from '../type/base';
+import { callJsonRpc } from './json-rpc';
 import { normalizePrivKey } from './validator';
 import { logger } from './logger';
 
@@ -61,11 +62,11 @@ export function warnIfMainnetForkSigning(network: Network, privateKey: string): 
  * Returns the copied-chain tip so the transaction layer can reject inputs
  * created at or before the fork boundary after input selection.
  */
-export function validateMainnetForkSigning(
+export async function validateMainnetForkSigning(
   network: Network,
   privateKey: string,
   allowExternalKeyOnMainnetFork = false,
-): bigint | undefined {
+): Promise<bigint | undefined> {
   const fork = readMainnetForkState(network);
   if (!fork) return undefined;
 
@@ -81,12 +82,38 @@ export function validateMainnetForkSigning(
       'Mainnet fork boundary metadata is missing. Restart or recreate the fork before signing so input origins can be verified.',
     );
   }
+  let blockNumber: bigint;
   try {
-    const blockNumber = BigInt(fork.forkBlockNumber);
+    blockNumber = BigInt(fork.forkBlockNumber);
     if (blockNumber < BigInt(0)) throw new Error('negative block number');
-    return blockNumber;
   } catch {
     throw new Error(`Invalid Mainnet fork boundary metadata: ${fork.forkBlockNumber}`);
+  }
+  await assertRpcIsMainnetFork(readSettings().devnet.rpcUrl);
+  return blockNumber;
+}
+
+/**
+ * A real Mainnet node may answer at the devnet RPC URL, for example the node the
+ * fork was copied from. It has the same genesis, and its cells created after the
+ * fork height would pass the input check. Only the fork's chain spec enables
+ * permanent_difficulty_in_dummy (see patchDevSpecForFork).
+ */
+async function assertRpcIsMainnetFork(rpcUrl: string): Promise<void> {
+  let consensus: { permanent_difficulty_in_dummy?: boolean } | null;
+  try {
+    consensus = await callJsonRpc(rpcUrl, 'get_consensus', [], 5000);
+  } catch (error) {
+    throw new Error(
+      `Refusing to sign: could not check that ${rpcUrl} is the Mainnet fork (${(error as Error).message}). ` +
+        'Start the fork with `offckb node` first.',
+    );
+  }
+  if (consensus?.permanent_difficulty_in_dummy !== true) {
+    throw new Error(
+      `Refusing to sign: the node at ${rpcUrl} is not the Mainnet fork and may be a real Mainnet node. ` +
+        'Stop it and start the fork with `offckb node`.',
+    );
   }
 }
 
