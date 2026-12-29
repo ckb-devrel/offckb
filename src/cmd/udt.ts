@@ -32,7 +32,7 @@ export async function udtIssue(amount: string, opt: UdtIssueOption = { network: 
   const typeArgs = opt.typeArgs ? validateUdtTypeArgs(opt.udtKind, opt.typeArgs) : undefined;
 
   const privateKey = resolvePrivateKey(opt);
-  const rejectInputsAtOrBeforeBlock = await validateMainnetForkSigning(
+  const rejectInputsAtOrBeforeBlock = validateMainnetForkSigning(
     network,
     privateKey,
     opt.allowExternalKeyOnMainnetFork,
@@ -77,7 +77,7 @@ export async function udtDestroy(
   const typeArgs = validateUdtTypeArgs(opt.udtKind, opt.typeArgs);
 
   const privateKey = resolvePrivateKey(opt);
-  const rejectInputsAtOrBeforeBlock = await validateMainnetForkSigning(
+  const rejectInputsAtOrBeforeBlock = validateMainnetForkSigning(
     network,
     privateKey,
     opt.allowExternalKeyOnMainnetFork,

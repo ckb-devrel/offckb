@@ -154,12 +154,12 @@ export function buildCCCDevnetKnownScripts() {
 // chain's genesis, so a mainnet fork must use the `ckb` address prefix
 // (ClientPublicMainnet); everything else uses the `ckt` prefix. Known scripts
 // always come from the fork-aware resolver above.
-export function buildDevnetCCCClient(url: string, fallbacks: string[] = []) {
+export function buildDevnetCCCClient(url: string, fallbacks: string[] = [], cache?: ccc.ClientCache) {
   const resolved = resolveDevnetSystemScripts();
   if (resolved == null) {
     throw new Error('can not getSystemScriptsFromListHashes in devnet');
   }
   const scripts = toCCCKnownScripts(resolved.scripts);
   const ClientCtor = resolved.forkedFrom === 'mainnet' ? ccc.ClientPublicMainnet : ccc.ClientPublicTestnet;
-  return new ClientCtor({ url, scripts, fallbacks });
+  return new ClientCtor({ url, scripts, fallbacks, cache });
 }

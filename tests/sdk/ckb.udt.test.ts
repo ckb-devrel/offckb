@@ -1,14 +1,20 @@
 import { ccc } from '@ckb-ccc/core';
 import { CKB, UdtKind } from '../../src/sdk/ckb';
+import { buildDevnetCCCClient } from '../../src/scripts/private';
 import { Network } from '../../src/type/base';
 import { logger } from '../../src/util/logger';
 
 jest.mock('../../src/sdk/network', () => ({
   networks: {
-    devnet: { rpc_url: 'http://localhost:8114', proxy_rpc_url: 'http://localhost:8114' },
+    devnet: { rpc_url: 'http://localhost:8114', proxy_rpc_url: 'http://localhost:28114' },
     testnet: { rpc_url: 'http://testnet', proxy_rpc_url: 'http://testnet' },
     mainnet: { rpc_url: 'http://mainnet', proxy_rpc_url: 'http://mainnet' },
   },
+}));
+
+const mockFindMainnetForkRpc = jest.fn();
+jest.mock('../../src/util/fork-safety', () => ({
+  findMainnetForkRpc: (...args: unknown[]) => mockFindMainnetForkRpc(...args),
 }));
 
 jest.mock('../../src/scripts/private', () => ({
@@ -194,9 +200,13 @@ describe('CKB SDK UDT helpers', () => {
       await expect(
         (
           ckb as unknown as {
-            assertInputsCreatedAfter: (tx: { inputs: (typeof input)[] }, block: bigint) => Promise<void>;
+            assertInputsCreatedAfter: (
+              client: unknown,
+              tx: { inputs: (typeof input)[] },
+              block: bigint,
+            ) => Promise<void>;
           }
-        ).assertInputsCreatedAfter({ inputs: [input] }, 100n),
+        ).assertInputsCreatedAfter(mockClient, { inputs: [input] }, 100n),
       ).rejects.toThrow('at or before the Mainnet fork boundary');
     });
 
@@ -210,9 +220,9 @@ describe('CKB SDK UDT helpers', () => {
       const assertInputs = (...txHashes: string[]) =>
         (
           createCKB() as unknown as {
-            assertInputsCreatedAfter: (tx: ReturnType<typeof spends>, block: bigint) => Promise<void>;
+            assertInputsCreatedAfter: (client: unknown, tx: ReturnType<typeof spends>, block: bigint) => Promise<void>;
           }
-        ).assertInputsCreatedAfter(spends(...txHashes), 100n);
+        ).assertInputsCreatedAfter(mockClient, spends(...txHashes), 100n);
       const check = (chain: Record<string, unknown>, ...txHashes: string[]) => {
         mockGetTransactionNoCache.mockImplementation(async (txHash: string) => chain[txHash]);
         return assertInputs(...txHashes);
@@ -285,10 +295,76 @@ describe('CKB SDK UDT helpers', () => {
       await expect(
         (
           ckb as unknown as {
-            assertInputsCreatedAfter: (tx: { inputs: (typeof input)[] }, block: bigint) => Promise<void>;
+            assertInputsCreatedAfter: (
+              client: unknown,
+              tx: { inputs: (typeof input)[] },
+              block: bigint,
+            ) => Promise<void>;
           }
-        ).assertInputsCreatedAfter({ inputs: [input] }, 100n),
+        ).assertInputsCreatedAfter(mockClient, { inputs: [input] }, 100n),
       ).rejects.toThrow('could not verify the origin block');
+    });
+  });
+
+  describe('sending on a Mainnet fork', () => {
+    const PROXY = 'http://localhost:28114';
+    const NODE = 'http://localhost:8114';
+    const key = '0x' + '11'.repeat(32);
+    const buildClient = buildDevnetCCCClient as jest.Mock;
+    const Signer = ccc.SignerCkbPrivateKey as unknown as jest.Mock;
+    const usualClient = { ...mockClient, cache: { usual: true } };
+    const pinnedClient = { ...mockClient, getTransactionNoCache: jest.fn() };
+    // One fork-mined input, looked up only through the pinned client.
+    const fundedTx = () => ({
+      ...(ccc.Transaction.from as jest.Mock).getMockImplementation()!(),
+      inputs: [{ previousOutput: { txHash: '0x' + 'a1'.repeat(32), index: 0 } }],
+    });
+    const senders = () => Signer.mock.results.map((r, i) => [Signer.mock.calls[i][0], r.value.sendTransaction]);
+    const send = (ckb: CKB) => ckb.deployScript(new Uint8Array([1]), key, 100n);
+
+    beforeEach(() => {
+      buildClient.mockReset().mockReturnValueOnce(usualClient).mockReturnValue(pinnedClient);
+      (ccc.Transaction.from as jest.Mock).mockImplementationOnce(fundedTx).mockImplementationOnce(fundedTx);
+      pinnedClient.getTransactionNoCache.mockResolvedValue({
+        blockNumber: 101n,
+        transaction: { inputs: [{ previousOutput: { txHash: '0x' + '00'.repeat(32), index: 0 } }] },
+      });
+    });
+    afterAll(() => buildClient.mockReset().mockImplementation(() => mockClient));
+
+    it('checks inputs, signs and sends through the checked URL only', async () => {
+      mockFindMainnetForkRpc.mockResolvedValue(NODE);
+      await send(new CKB({ network: Network.devnet }));
+
+      expect(mockFindMainnetForkRpc.mock.calls).toEqual([[[PROXY, NODE]]]);
+      expect(buildClient).toHaveBeenLastCalledWith(NODE, [], usualClient.cache);
+      expect(pinnedClient.getTransactionNoCache).toHaveBeenCalled();
+      expect(mockGetTransactionNoCache).not.toHaveBeenCalled();
+      for (const [client, sendTransaction] of senders()) {
+        expect(sendTransaction).toHaveBeenCalledTimes(client === pinnedClient ? 1 : 0);
+      }
+    });
+
+    it('checks the URL again for every transaction', async () => {
+      mockFindMainnetForkRpc.mockResolvedValueOnce(PROXY).mockRejectedValueOnce(new Error('not a Mainnet fork'));
+      const ckb = new CKB({ network: Network.devnet });
+      await send(ckb);
+      await expect(send(ckb)).rejects.toThrow('not a Mainnet fork');
+
+      const sent = senders().reduce((sum, [, sendTransaction]) => sum + sendTransaction.mock.calls.length, 0);
+      expect(sent).toBe(1);
+    });
+
+    it('checks only the node URL when the proxy is disabled', async () => {
+      mockFindMainnetForkRpc.mockResolvedValue(NODE);
+      await send(createCKB());
+      expect(mockFindMainnetForkRpc).toHaveBeenCalledWith([NODE]);
+    });
+
+    it('does not check the URL without a fork boundary', async () => {
+      await new CKB({ network: Network.devnet }).deployScript(new Uint8Array([1]), key);
+      expect(mockFindMainnetForkRpc).not.toHaveBeenCalled();
+      expect(buildClient).toHaveBeenCalledTimes(1);
     });
   });
 

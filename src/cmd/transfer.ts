@@ -32,7 +32,7 @@ export async function transfer(toAddress: string, amount: string, opt: TransferO
   }
 
   const privateKey = resolvePrivateKey(opt);
-  const rejectInputsAtOrBeforeBlock = await validateMainnetForkSigning(
+  const rejectInputsAtOrBeforeBlock = validateMainnetForkSigning(
     network,
     privateKey,
     opt.allowExternalKeyOnMainnetFork,

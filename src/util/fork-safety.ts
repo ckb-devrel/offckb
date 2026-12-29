@@ -2,6 +2,7 @@ import accountConfig from '../../account/account.json';
 import { ckbDevnetMinerAccount } from '../cfg/account';
 import { readSettings } from '../cfg/setting';
 import { ForkState, MAINNET_FORK_KEY_WARNING, readForkState } from '../devnet/fork';
+import { MAINNET_GENESIS_HASH } from '../scripts/const';
 import { Network } from '../type/base';
 import { callJsonRpc } from './json-rpc';
 import { normalizePrivKey } from './validator';
@@ -62,11 +63,11 @@ export function warnIfMainnetForkSigning(network: Network, privateKey: string): 
  * Returns the copied-chain tip so the transaction layer can reject inputs
  * created at or before the fork boundary after input selection.
  */
-export async function validateMainnetForkSigning(
+export function validateMainnetForkSigning(
   network: Network,
   privateKey: string,
   allowExternalKeyOnMainnetFork = false,
-): Promise<bigint | undefined> {
+): bigint | undefined {
   const fork = readMainnetForkState(network);
   if (!fork) return undefined;
 
@@ -82,39 +83,45 @@ export async function validateMainnetForkSigning(
       'Mainnet fork boundary metadata is missing. Restart or recreate the fork before signing so input origins can be verified.',
     );
   }
-  let blockNumber: bigint;
   try {
-    blockNumber = BigInt(fork.forkBlockNumber);
+    const blockNumber = BigInt(fork.forkBlockNumber);
     if (blockNumber < BigInt(0)) throw new Error('negative block number');
+    return blockNumber;
   } catch {
     throw new Error(`Invalid Mainnet fork boundary metadata: ${fork.forkBlockNumber}`);
   }
-  await assertRpcIsMainnetFork(readSettings().devnet.rpcUrl);
-  return blockNumber;
 }
 
 /**
- * A real Mainnet node may answer at the devnet RPC URL, for example the node the
- * fork was copied from. It has the same genesis, and its cells created after the
- * fork height would pass the input check. Only the fork's chain spec enables
+ * Returns the first of the devnet RPC URLs that answers, after checking that it is a
+ * Mainnet fork. A real Mainnet node may be running there instead, for example the one the
+ * fork was copied from. It has the same genesis, and its cells created after the fork
+ * height would pass the input check. Only the fork's chain spec enables
  * permanent_difficulty_in_dummy (see patchDevSpecForFork).
+ *
+ * This tells a fork from a real Mainnet node, but not one Mainnet fork from another.
+ * Errors leave out the URL and the cause because they may contain credentials.
  */
-async function assertRpcIsMainnetFork(rpcUrl: string): Promise<void> {
-  let consensus: { permanent_difficulty_in_dummy?: boolean } | null;
-  try {
-    consensus = await callJsonRpc(rpcUrl, 'get_consensus', [], 5000);
-  } catch (error) {
-    throw new Error(
-      `Refusing to sign: could not check that ${rpcUrl} is the Mainnet fork (${(error as Error).message}). ` +
-        'Start the fork with `offckb node` first.',
-    );
+export async function findMainnetForkRpc(rpcUrls: string[]): Promise<string> {
+  for (const rpcUrl of rpcUrls) {
+    let consensus: { genesis_hash?: string; permanent_difficulty_in_dummy?: boolean } | null;
+    try {
+      consensus = await callJsonRpc(rpcUrl, 'get_consensus', [], 5000);
+    } catch {
+      continue;
+    }
+    if (consensus?.genesis_hash !== MAINNET_GENESIS_HASH || consensus.permanent_difficulty_in_dummy !== true) {
+      throw new Error(
+        'Refusing to sign: the node at the devnet RPC URL is not a Mainnet fork and may be a real Mainnet node. ' +
+          'Stop it and start the fork with `offckb node`.',
+      );
+    }
+    return rpcUrl;
   }
-  if (consensus?.permanent_difficulty_in_dummy !== true) {
-    throw new Error(
-      `Refusing to sign: the node at ${rpcUrl} is not the Mainnet fork and may be a real Mainnet node. ` +
-        'Stop it and start the fork with `offckb node`.',
-    );
-  }
+  throw new Error(
+    'Refusing to sign: could not check that the node at the devnet RPC URL is a Mainnet fork. ' +
+      'Make sure the fork is running (`offckb node`).',
+  );
 }
 
 function readMainnetForkState(network: Network): ForkState | null {

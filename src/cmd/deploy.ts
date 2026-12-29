@@ -83,7 +83,7 @@ export async function deploy(
     }
   }
 
-  const rejectInputsAtOrBeforeBlock = await validateMainnetForkSigning(
+  const rejectInputsAtOrBeforeBlock = validateMainnetForkSigning(
     network,
     privateKey,
     opt.allowExternalKeyOnMainnetFork,
