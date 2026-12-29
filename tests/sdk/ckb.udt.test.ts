@@ -314,9 +314,11 @@ describe('CKB SDK UDT helpers', () => {
     const Signer = ccc.SignerCkbPrivateKey as unknown as jest.Mock;
     const usualClient = { ...mockClient, cache: { usual: true } };
     const pinnedClient = { ...mockClient, getTransactionNoCache: jest.fn() };
+    const txFrom = ccc.Transaction.from as jest.Mock;
+    const emptyTx = txFrom.getMockImplementation()!;
     // One fork-mined input, looked up only through the pinned client.
     const fundedTx = () => ({
-      ...(ccc.Transaction.from as jest.Mock).getMockImplementation()!(),
+      ...emptyTx(),
       inputs: [{ previousOutput: { txHash: '0x' + 'a1'.repeat(32), index: 0 } }],
     });
     const senders = () => Signer.mock.results.map((r, i) => [Signer.mock.calls[i][0], r.value.sendTransaction]);
@@ -324,13 +326,16 @@ describe('CKB SDK UDT helpers', () => {
 
     beforeEach(() => {
       buildClient.mockReset().mockReturnValueOnce(usualClient).mockReturnValue(pinnedClient);
-      (ccc.Transaction.from as jest.Mock).mockImplementationOnce(fundedTx).mockImplementationOnce(fundedTx);
+      txFrom.mockImplementation(fundedTx);
       pinnedClient.getTransactionNoCache.mockResolvedValue({
         blockNumber: 101n,
         transaction: { inputs: [{ previousOutput: { txHash: '0x' + '00'.repeat(32), index: 0 } }] },
       });
     });
-    afterAll(() => buildClient.mockReset().mockImplementation(() => mockClient));
+    afterEach(() => {
+      buildClient.mockReset().mockImplementation(() => mockClient);
+      txFrom.mockImplementation(emptyTx);
+    });
 
     it('checks inputs, signs and sends through the checked URL only', async () => {
       mockFindMainnetForkRpc.mockResolvedValue(NODE);

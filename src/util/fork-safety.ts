@@ -96,8 +96,9 @@ export function validateMainnetForkSigning(
  * Returns the first of the devnet RPC URLs that answers, after checking that it is a
  * Mainnet fork. A real Mainnet node may be running there instead, for example the one the
  * fork was copied from. It has the same genesis, and its cells created after the fork
- * height would pass the input check. Only the fork's chain spec enables
- * permanent_difficulty_in_dummy (see patchDevSpecForFork).
+ * height would pass the input check. So both the Mainnet genesis and
+ * permanent_difficulty_in_dummy are required: offckb enables this setting on every fork
+ * (see patchDevSpecForFork), and Mainnet does not have it.
  *
  * This tells a fork from a real Mainnet node, but not one Mainnet fork from another.
  * Errors leave out the URL and the cause because they may contain credentials.
