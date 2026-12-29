@@ -41,6 +41,8 @@ export interface NativeSource {
 export interface NativeBinaryRecord {
   binName: string;
   version: string;
+  /** Digest of the extracted executable, distinct from the catalog archive checksum. */
+  binarySha256?: string;
   /** Absolute path to the managed binary; stable across upgrades of the same command. */
   path: string;
   source: NativeSource;

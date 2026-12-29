@@ -29,13 +29,14 @@ export interface ListHashes {
   offckb: SpecHashes;
 }
 
-export function getDevnetListHashes(version?: string, binaryPath?: string): string | null {
+export function getDevnetListHashes(version?: string, binaryPath?: string, timeout?: number): string | null {
   const settings = readSettings();
   const ckbVersion = version || settings.bins.defaultCKBVersion;
   const ckbBinPath = binaryPath || getCKBBinaryPath(ckbVersion);
   try {
     return execFileSync(ckbBinPath, ['list-hashes', '-C', settings.devnet.configPath], {
       encoding: 'utf-8',
+      ...(timeout ? { timeout } : {}),
     });
   } catch (error) {
     logger.error('Error running dependency binary:', error as Error);

@@ -80,6 +80,7 @@ Commands:
   fiber clean                                   Clean the fiber environment
   create [options] [project-name]               Create a new CKB Smart Contract project in JavaScript.
   deploy [options]                              Deploy contracts to different networks, only supports devnet and testnet
+  contract [command]                            Deploy, review and recover contracts with managed ckb-cli
   debug [options]                               Quickly debug transaction with tx-hash
   system-scripts [options]                      Print/Output system scripts of the CKB blockchain
   clean                                         Clean the devnet data, need to stop running the chain first
@@ -251,6 +252,31 @@ After completing these steps, `npm run test` should pass without mock test failu
 
 ### 3. Deploy Your Contract {#deploy-contract}
 
+Run commands from the project root. Plain Devnet, Testnet and Mainnet share the [managed ckb-cli 2.0.0 plugin](docs/binary-tools.md#ckb-cli) for transaction generation and signing. OffCKB verifies the transaction, submits it and maintains the deployment records. Interactive runs can offer installation. Install once before CI or JSON runs, and reinstall once if an older installation lacks an executable checksum.
+
+```sh
+offckb plugin install ckb-cli --allow devnet-read
+
+# With offckb node running, use the pre-funded Devnet account.
+offckb contract deploy dist/counter.bc --id counter --type-id
+# Rebuild the file, then upgrade the same Type ID.
+offckb contract upgrade counter
+offckb --json contract status counter
+```
+
+The default network is Devnet. The default record directory is `./deployment`. Use the same `--output` directory for subsequent commands. Supply one ELF or `.bc` file up to 500 KiB. Omit `--type-id` for a plain data-hash deployment. Upgrades retain the live code Cell's Type ID and control lock. An unchanged upgrade returns `unchanged` without signing or sending. Use `--id counter` with a new file path after a rename.
+
+For a Testnet shortcut, supply a funded dedicated key with `--privkey-file` or `OFFCKB_PRIVATE_KEY` and confirm the prompt. CI requires `--yes`. Both quick commands reject built-in public Testnet keys and Mainnet. To review the exact fee and inputs before signing, use the [reviewed workflow](#review-and-submit-a-deployment).
+
+```sh
+offckb contract deploy dist/counter.bc --network testnet --id counter --type-id --privkey-file "$TESTNET_KEY_FILE"
+offckb contract upgrade counter --network testnet --privkey-file "$TESTNET_KEY_FILE"
+```
+
+#### Existing projects and directory deployments
+
+The original command keeps its flags, including directory selection and the v4 template's one-step deployment. It uses the same plugin and records on plain Devnet and Testnet. Local forks retain the SDK path and existing input safety checks. Use a separate output directory for forks. The `contract` commands reject local forks.
+
 ```sh
 offckb deploy --network <devnet/testnet> --target <path-to-your-contract-binary-file-or-folder> --output <output-folder-path>
 ```
@@ -273,14 +299,14 @@ offckb deploy --network <devnet/testnet> --target <path-to-your-contract-binary-
 **Built-in dev key warning on Testnet**
 
 - OffCKB checks whether the **resolved private key itself** (from default, `--privkey`, `--privkey-file` or `OFFCKB_PRIVATE_KEY`) belongs to the built-in public development key set — not just how the flag was passed.
-- On `--network testnet`, deploying with a built-in public key prints a prominent security warning: anyone can spend cells or upgrade the Type ID contract controlled by that key. In a **non-interactive environment** (non-TTY, `--json`, or `CI` set), this requires passing `--yes` to explicitly confirm the risk; interactive runs prompt for confirmation unless `--yes` is given. Use a dedicated testnet key via `--privkey` or `--privkey-file` for testnet deployments you intend to keep. Mainnet deployment and existing Mainnet-fork signing rejections are unchanged.
+- On `--network testnet`, deploying with a built-in public key prints a prominent security warning: anyone can spend cells or upgrade the Type ID contract controlled by that key. In a **non-interactive environment** (non-TTY, `--json`, or `CI` set), this requires passing `--yes` to explicitly confirm the risk; interactive runs prompt for confirmation unless `--yes` is given. Use a dedicated testnet key via `--privkey` or `--privkey-file` for testnet deployments you intend to keep. The original command continues to reject Mainnet.
 
 **Migration capacity fields and `scripts.json`**
 
 - `migrations/*.json` `cell_recipes` keep the legacy `occupied_capacity` field (data bytes only, in shannons, **excluding** cell structure overhead). New deployments also record:
   - `min_cell_capacity`: minimum full Cell capacity in shannons as a decimal string, including the capacity field (8 bytes), lock script, optional type script and data (e.g. a secp256k1 lock needs 61 CKB overhead, and adding a Type ID script brings overhead to **126 CKB** before contract data bytes).
   - `cell_capacity`: actual capacity assigned to the deployed output Cell (shannons, decimal string).
-  - Pre-deployment preview shows the estimated minimum full Cell capacity per contract and in total (assuming standard secp256k1 lock + optional Type ID). Post-deployment logs show the exact minimum full Cell capacity, actual output Cell capacity and estimated transaction fee from the built transaction, so you can budget testnet faucet CKB accurately.
+  - Pre-deployment preview shows the estimated minimum full Cell capacity per contract and in total (assuming standard secp256k1 lock + optional Type ID). Use `contract prepare` for the exact minimum, output capacity, change and fee before signing.
 - `scripts.json` entries include `codeHash` and `hashType` as before, plus an optional `dataHash` (the underlying code Cell's data hash, useful when combining `--type-id` deployments with `data2` verification). Partial/selective deployments merge into the target network's existing entries in `scripts.json` instead of wiping other previously deployed contracts on that network.
 
 **Upgradable Scripts with `--type-id`**
@@ -290,9 +316,57 @@ Pass the `--type-id` option if you want your Scripts to be upgradable:
 offckb deploy --type-id --network <devnet/testnet>
 ```
 
-- **Important**: Upgrades are keyed by the contract‘s artifact name.
-  - If you plan to upgrade with `--type-id`, do not rename your contract artifact (e.g. keep `hello-world.bc`).
-  - Renaming it makes the offckb unable to find the previous Type ID info from the `output-folder-path` and will create a new Type ID.
+The original command matches upgrades by artifact basename, including the extension. Preserve that name and the deployment directory. A new basename in an unmanaged project can create a new Type ID. A conflicting name, ambiguous history or missing live Cell stops an upgrade. Directory deployment checks all names before sending and saves each confirmed result independently. A runtime failure can leave part of a batch deployed.
+
+#### Import existing deployments
+
+```sh
+offckb contract import counter --network testnet --migration "$RECEIPT" --artifact dist/counter.bc
+offckb contract list --network testnet
+offckb contract history counter --network testnet
+```
+
+Use a single legacy `migrations/*.json` receipt or replace `--migration` with `--out-point <tx-hash>:<output-index>`. OffCKB checks the confirmed transaction and live Cell. A receipt keeps its original export key. An outpoint import uses the supplied ID for the key. After import, use `contract upgrade` for that Type ID. The directory command refuses to overwrite managed entries. If the old history mixes deployment modes or Type IDs, import the intended live receipt into a fresh output directory and use that directory consistently.
+
+#### Review and submit a deployment
+
+Mainnet requires explicit steps. Rehearse them on Testnet first by changing the network and using a Testnet address and key. Use a trusted, synchronized HTTPS RPC in the selected network's settings. Review and signing require live RPC access. Only a standard secp256k1 single signature with one account controlling both funding and code is supported. Mainnet refuses built-in public accounts.
+
+```sh
+# On the build or review host. Use a new plan file for each transaction.
+offckb contract prepare deploy dist/counter.bc --network mainnet --id counter --type-id \
+  --from "$OWNER_ADDRESS" --plan release.json
+offckb contract review --network mainnet --plan release.json
+
+# On a trusted signing host, review again. Set APPROVED_DIGEST to the checked digest.
+offckb contract review --network mainnet --plan release.json
+offckb contract sign --network mainnet --plan release.json --approve "$APPROVED_DIGEST" \
+  --privkey-file "$SIGNING_KEY_FILE" --signed signature.json
+
+# Only submit broadcasts. Use the project's deployment directory on this host.
+offckb contract submit --network mainnet --plan release.json --approve "$APPROVED_DIGEST" \
+  --signed signature.json
+offckb --json contract status counter --network mainnet
+```
+
+- For upgrades, first register the existing deployment on the submitting host. Use `offckb contract prepare upgrade counter --network mainnet --plan upgrade.json` after rebuilding. An explicit `--migration` can identify the previous Cell during preparation.
+- Check the network, genesis hash, previous Cell, code data hash against the intended build, Type ID, owner, inputs, change, capacity and fee. Obtain the digest from your reviewed output through a trusted channel. The digest covers the unsigned transaction including witnesses and plan metadata. It does not authenticate an approver. The signing and submission commands each verify the plan again. Neither accepts `--yes`.
+- Use a restricted ckb-cli key file containing 64 hex digits without a `0x` prefix. Keep it outside the project and on the signing host. The native tool runs with your OS user permissions. Pass only the plan and detached signature between hosts. Protect both files and pending deployment records from disclosure or modification.
+- `prepare` leaves deployment records and funds untouched. `--json` returns the plan under `plan`, and `--plan` writes it to a new file including the code bytes. Amounts outside the RPC transaction are decimal strings in shannons. A plan reserves no inputs and may become stale.
+
+#### Confirmations and recovery
+
+OffCKB records the signed intent in `deployments.json` and removes the previous export for that key before broadcasting. It exports the new `scripts.json` entry only after verifying the canonical transaction and live Cell. Confirmation counts include the containing block.
+
+| Network | Confirmations | What to do after submission |
+| --- | ---: | --- |
+| Devnet | 1 | The quick command waits for confirmation. |
+| Testnet | 2 | The command waits up to two minutes, then reports a pending transaction. |
+| Mainnet | 24 | A matching node response returns `pending` immediately. Run `contract status` until `usable` is true. |
+
+Run `offckb contract status [id-or-tx-hash] --network <network>` after an interruption, timeout or chain reorganization. It checks all records for the network and repairs exports. `list` and `history` read local state only. Check `deployments-status.json` for availability and the `scripts.json` checksum. A pending or spent Cell, a chain change or a split export must not be used as a dependency. After resetting Devnet, use a fresh output directory for new deployments.
+
+If the transaction remains unknown, verify the original digest and use `offckb contract retry <id> --network <network> --approve <digest>` to retry only that signed transaction. Avoid creating a replacement while its outcome is uncertain.
 
 ### 4. Debug Your Contract {#debug-contract}
 

@@ -47,6 +47,7 @@ export async function preparePluginExecution(
   args: string[],
   port = 7070,
   mode: PluginMode = 'sandbox',
+  deploymentRpc?: string,
 ): Promise<{ command: string; args: string[]; cwd: string; env: NodeJS.ProcessEnv; dispose: () => void }> {
   // Binary tools always run natively with the user's permissions (their
   // primary channel is direct PATH spawn, which no host sandbox can cover);
@@ -140,8 +141,22 @@ export async function preparePluginExecution(
       ...(contextFile ? { OFFCKB_PLUGIN_CONTEXT: contextFile } : {}),
     };
     const helpOnly = args.length === 1 && (args[0] === '--help' || args[0] === '-h');
+    // Public deployment RPC is selected and authorized by the host's contract
+    // command. It is never an option for ordinary plugin invocations.
+    let deploymentBroker;
+    if (deploymentRpc) {
+      if (context || plugin.kind !== 'binary' || plugin.command !== 'ckb-cli' || mode !== 'trusted')
+        throw new Error('Unexpected deployment transport');
+      // The deadline applies to the entire TCP connection. ckb-cli can reuse
+      // one connection for all of its sequential public-chain reads.
+      deploymentBroker = await createReadRpcBroker(
+        deploymentRpc,
+        deploymentRpc.startsWith('https:') ? 60_000 : undefined,
+      );
+      cleanup.push(deploymentBroker.close);
+    }
     const bindings: Record<string, string> = {
-      'devnet.rpcUrl': context?.devnet.rpcUrl || '',
+      'devnet.rpcUrl': deploymentBroker?.url ?? context?.devnet.rpcUrl ?? '',
       'plugin.dataPath': context?.plugin.dataPath || root,
       'plugin.cachePath': context?.plugin.cachePath || root,
       cwd: context?.cwd || plugin.directory,

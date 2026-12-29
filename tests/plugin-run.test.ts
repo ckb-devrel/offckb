@@ -2,7 +2,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import childProcess from 'child_process';
-import { runPlugin } from '../src/plugins/run';
+import { runPlugin, runPluginChild } from '../src/plugins/run';
 import { linkPlugin, unlinkPlugin } from '../src/plugins/store';
 import { assertSandboxSupported } from '../src/plugins/sandbox';
 
@@ -78,6 +78,20 @@ afterEach(() => {
   process.exitCode = undefined;
   jest.restoreAllMocks();
   fs.rmSync(root, { recursive: true, force: true });
+});
+
+it('rejects failed and timed out file operations without changing the host exit code', async () => {
+  const run = (source: string, timeoutMs: number) =>
+    runPluginChild(
+      { command: process.execPath, args: ['-e', source], cwd: root, env: process.env, dispose: jest.fn() },
+      { name: 'gen-txs', timeoutMs },
+    );
+  const before = process.exitCode;
+  await expect(run("console.log('stdout'); console.error('diagnostic'); process.exitCode = 7", 3000)).rejects.toThrow(
+    'gen-txs failed (exit 7): diagnostic',
+  );
+  await expect(run('setInterval(()=>{},1000)', 100)).rejects.toThrow('gen-txs timed out');
+  expect(process.exitCode).toBe(before);
 });
 
 it('runs a real Node child with cwd, exact argv and context, then removes its lease and temporary files', async () => {
@@ -156,7 +170,7 @@ posixIt.each(['success', 'throw', 'error event'])(
     expect(() => handler('SIGTERM')).not.toThrow();
     expect(dispose).not.toHaveBeenCalled(); // Cleanup still waits for termination or a child error.
     if (fallback !== 'error event') {
-      child.exitCode = 0;
+      Object.assign(child, { exitCode: 0 });
       child.emit('close', 0, null);
     }
     await completion;

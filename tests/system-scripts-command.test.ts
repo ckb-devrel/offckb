@@ -167,6 +167,16 @@ describe('system-scripts command', () => {
     expect(fs.existsSync(output)).toBe(false);
   });
 
+  it('preserves the prior all-network export when list-hashes is missing', async () => {
+    fs.mkdirSync(path.dirname(output), { recursive: true });
+    fs.writeFileSync(output, 'previous');
+    mockGetDevnetListHashes.mockReturnValue(null);
+    await run('-o', output);
+    expect(process.exitCode).toBe(1);
+    expect(stderr).toContain('Unable to resolve the devnet system scripts.');
+    expect(fs.readFileSync(output, 'utf8')).toBe('previous');
+  });
+
   it('fails without writing a file when the devnet scripts cannot be resolved', async () => {
     mockGetDevnetListHashes.mockReturnValue(null);
     await run('--network', 'devnet', '-o', output);

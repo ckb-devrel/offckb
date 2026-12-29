@@ -60,12 +60,7 @@ function projectRelativeSuffix(joinedInput: string, physicalBaseDir: string): st
   return null;
 }
 
-export function generateDeploymentTomlInPath(
-  options: DeploymentOptions,
-  outputFilePath: string,
-  baseDir: string = process.cwd(),
-) {
-  const rawInput = options.binFilePath;
+export function deploymentArtifactPath(rawInput: string, baseDir: string = process.cwd()) {
   // Join without lexical path.resolve/path.normalize first so `symlink-dir/..` is resolved by the OS.
   const baseDirClean = path.resolve(baseDir);
   const joinedInput = path.isAbsolute(rawInput) ? rawInput : baseDirClean + path.sep + rawInput;
@@ -111,8 +106,11 @@ export function generateDeploymentTomlInPath(
     chosenRel = parentAliasRel;
   }
 
-  const storedBinFilePath =
-    chosenRel && !path.isAbsolute(chosenRel) ? chosenRel.split(path.sep).join('/') : physicalArtifact;
+  return chosenRel && !path.isAbsolute(chosenRel) ? chosenRel.split(path.sep).join('/') : physicalArtifact;
+}
+
+export function deploymentToml(options: DeploymentOptions, baseDir: string = process.cwd()) {
+  const storedBinFilePath = deploymentArtifactPath(options.binFilePath, baseDir);
 
   const data: DeploymentToml = {
     cells: [
@@ -131,7 +129,14 @@ export function generateDeploymentTomlInPath(
     },
   };
 
-  const tomlString = toml.stringify(data as unknown as JsonMap);
+  return toml.stringify(data as unknown as JsonMap);
+}
+export function generateDeploymentTomlInPath(
+  options: DeploymentOptions,
+  outputFilePath: string,
+  baseDir: string = process.cwd(),
+) {
+  const tomlString = deploymentToml(options, baseDir);
   if (outputFilePath) {
     if (!fs.existsSync(dirname(outputFilePath))) {
       fs.mkdirSync(dirname(outputFilePath), { recursive: true });

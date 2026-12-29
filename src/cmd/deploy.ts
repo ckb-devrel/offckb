@@ -7,7 +7,6 @@ import { validateNetworkOpt } from '../util/validator';
 import { deployBinaries, saveArtifacts } from '../deploy';
 import { MAX_DEPLOY_ARTIFACT_BYTES, selectDeployArtifacts } from '../deploy/artifacts';
 import { computeMinCellCapacityShannons, formatShannonsInCkb } from '../deploy/capacity';
-import { CKB } from '../sdk/ckb';
 import { confirm } from '@inquirer/prompts';
 import { logger } from '../util/logger';
 import { resolvePrivateKey } from '../util/private-key';
@@ -15,6 +14,7 @@ import { warnIfForkIndexerIsBehind } from '../devnet/readiness';
 import { isBuiltInDevKey, validateMainnetForkSigning } from '../util/fork-safety';
 
 export interface DeployOptions extends NetworkOption {
+  reserved?: ReadonlySet<string>;
   target?: string;
   output?: string;
   privkey?: string | null;
@@ -52,6 +52,8 @@ export async function deploy(
   opt: DeployOptions = { network: Network.devnet, typeId: false, target: './', output: './deployment' },
 ) {
   const network = opt.network as Network;
+  if (network === Network.mainnet)
+    throw new Error('Mainnet requires offckb contract prepare, review, sign and submit.');
   validateNetworkOpt(network);
 
   // we use deployerAccount to deploy contract by default
@@ -59,11 +61,6 @@ export async function deploy(
   const usingBuiltInKey = isBuiltInDevKey(privateKey);
 
   const enableTypeId = opt.typeId ?? false;
-
-  // Mainnet is rejected by validateNetworkOpt above; keep an explicit guard as defense-in-depth.
-  if (network === Network.mainnet && usingBuiltInKey) {
-    throw new Error('Refusing to deploy on Mainnet with a built-in public development private key.');
-  }
 
   if (network === Network.testnet && usingBuiltInKey) {
     logger.warn([
@@ -89,7 +86,6 @@ export async function deploy(
     opt.allowExternalKeyOnMainnetFork,
   );
   await warnIfForkIndexerIsBehind(network);
-  const ckb = new CKB({ network });
   const targetFolder = opt.target ?? './';
   const output = opt.output ?? './deployment';
 
@@ -162,11 +158,12 @@ export async function deploy(
     binPaths,
     privateKey,
     enableTypeId,
-    ckb,
+    { network, reserved: opt.reserved ?? new Set(), privkeyFile: opt.privkeyFile },
     rejectInputsAtOrBeforeBlock,
   );
 
   logger.info('');
   // record the deployed contract infos
-  saveArtifacts(outputFolder, results, network);
+  if (Array.isArray(results)) await saveArtifacts(outputFolder, results, network);
+  else logger.result({ command: 'deploy', ...results });
 }

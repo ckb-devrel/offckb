@@ -131,14 +131,14 @@ Deploy your contracts to CKB networks using the built-in deploy script:
 ### Basic Usage
 
 ```bash
+# Install once before non-interactive runs
+offckb plugin install ckb-cli --allow devnet-read
+
 # Deploy to devnet (default)
 {{PACKAGE_MANAGER}} run deploy
 
-# Deploy to testnet
-{{PACKAGE_MANAGER}} run deploy -- --network testnet
-
-# Deploy to mainnet
-{{PACKAGE_MANAGER}} run deploy -- --network mainnet
+# Deploy to testnet with a dedicated key
+{{PACKAGE_MANAGER}} run deploy -- --network testnet --privkey-file /path/to/testnet.key
 ```
 
 Note that you can change the `run deploy` to `run deploy:debug` to deploy the debug version of your smart contracts.
@@ -147,19 +147,16 @@ Note that you can change the `run deploy` to `run deploy:debug` to deploy the de
 
 ```bash
 # Deploy with upgradable type ID
-{{PACKAGE_MANAGER}} run deploy -- --network testnet --type-id
-
-# Deploy with custom private key
-{{PACKAGE_MANAGER}} run deploy -- --network testnet --privkey 0x...
+{{PACKAGE_MANAGER}} run deploy -- --network devnet --type-id
 
 # Combine multiple options
-{{PACKAGE_MANAGER}} run deploy -- --network testnet --type-id --privkey 0x...
+{{PACKAGE_MANAGER}} run deploy -- --network testnet --type-id --privkey-file /path/to/testnet.key
 ```
 
 ### Available Options
 
-- `--network <network>` - Target network: `devnet`, `testnet`, or `mainnet` (default: `devnet`)
-- `--privkey <privkey>` - Private key for deployment (default: uses offckb's deployer account)
+- `--network <network>` - Target network: `devnet` or `testnet` (default: `devnet`)
+- `--privkey-file <file>` - Dedicated Testnet signing key. Mainnet requires the separate `offckb contract prepare`, `review`, `sign` and `submit` commands.
 - `--type-id` - Enable upgradable type ID for contract updates
 
 ### Deployment Artifacts

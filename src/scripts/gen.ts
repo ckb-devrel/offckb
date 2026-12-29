@@ -28,5 +28,7 @@ export function writeJsonFile(filePath: string, data: unknown) {
 }
 
 export function genSystemScriptsJsonFile(filePath: string) {
-  writeJsonFile(filePath, genSystemScripts());
+  const scripts = genSystemScripts();
+  if (!scripts) throw new Error('Unable to resolve the devnet system scripts.');
+  writeJsonFile(filePath, scripts);
 }

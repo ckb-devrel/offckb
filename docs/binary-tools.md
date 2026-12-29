@@ -150,10 +150,24 @@ offckb ckb-cli --help
 offckb ckb-cli --local-only rpc get_tip_block_number
 ```
 
-`--local-only` skips ckb-cli startup alert/network probes; explicitly requested RPCs still use
-the gateway. Installing the complete executable does not grant write/admin RPCs, project writes,
-signing integration or public-network routing. The integrated `ckb-cli tui` awaits a pinned
-ckb-cli release that contains it; core `offckb status` remains operational until then.
+`--local-only` skips ckb-cli startup probes. Explicit RPCs still use the gateway. Ordinary
+`offckb ckb-cli` invocations keep the read-only Devnet binding and persistent plugin home.
+
+For [contract deployment](../README.md#3-deploy-your-contract-deploy-contract), the host
+checks the catalog source, version, execution settings, grant and executable digest under
+an exclusive plugin lease. The digest is recorded after verifying the official archive.
+Reinstall once if it is missing. Local descriptors and PATH binaries cannot substitute.
+The host selects the RPC from local settings and checks chain identity before binding a
+read-only gateway for this operation. Public networks require an explicit `--network`.
+Each invocation has a temporary working directory and `CKB_CLI_HOME`. The tool runs
+`deploy gen-txs` or `deploy sign-txs` with a 60-second process timeout. Only the host
+performs dry runs and broadcasts. The gateway does not grant write methods.
+
+The native process has the current user's OS permissions. Use a trusted signing machine.
+A file-based signing request passes the key path directly to ckb-cli. The Devnet and
+Testnet shortcuts can also normalize a raw key into a temporary owner-only file removed
+on exit. A hard kill may leave temporary files. Prefer a dedicated, access-restricted
+64-hex-digit key file. The signing workflow requires a trusted live RPC.
 
 The [status migration follow-up](status-tui-migration.md) records the refreshed PR
 and release evidence, per-platform archive audit, fixed-source prebuild procedure,
@@ -170,6 +184,9 @@ pnpm build
 node scripts/plugin-binary-smoke.mjs
 # Optional real download of the pinned ckb-cli archive against a local RPC fixture:
 node scripts/plugin-binary-smoke.mjs --ckb-cli
+# Disposable Devnet, with both files supplied locally
+# Optionally supply an OffCKB v0.5.1 build to test an actual legacy upgrade
+node scripts/contract-prepare-smoke.mjs <ckb-executable> <ckb-cli-release-archive> [v0.5.1-build/index.js]
 ```
 
 The synthetic production smoke uses a fixture binary, isolated settings/storage, a local RPC and

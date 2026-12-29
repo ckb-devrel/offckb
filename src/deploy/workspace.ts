@@ -1,0 +1,262 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { randomUUID } from 'node:crypto';
+import { ccc } from '@ckb-ccc/core';
+import { JsonRpcTransformers as rpc } from '@ckb-ccc/core/advanced';
+import { Network } from '../type/base';
+import { NetworkMyScripts } from '../scripts/type';
+import { getScriptInfoFrom } from '../scripts/util';
+import { isProcessAlive } from '../util/daemon';
+import { safeName, sha256 } from './identity';
+import { deploymentRecipeFromJson, getFormattedMigrationDate } from './migration';
+import { deploymentToml } from './toml';
+import { Plan, Receipt } from './prepare';
+import { Signature } from './sign';
+
+export interface Version {
+  receipt: Receipt;
+  lock: Plan['controlLock'];
+  blockHash: string;
+  height: string;
+  file: string;
+  migration: string;
+  approvalDigest?: string;
+}
+export interface RecordEntry {
+  network: Network;
+  genesisHash: string;
+  instanceHash: string;
+  id: string;
+  exportKey: string;
+  managed: boolean;
+  file: string;
+  versions: Version[];
+  pending?: { plan: Plan; signature: Signature; attempts: number };
+  unavailable?: string;
+}
+interface Journal {
+  schema: 1;
+  generation: number;
+  contracts: RecordEntry[];
+}
+
+function atomic(file: string, body: string) {
+  const tmp = file + '.' + randomUUID() + '.tmp';
+  try {
+    fs.writeFileSync(tmp, body, { mode: 0o600, flag: 'wx', flush: true });
+    fs.renameSync(tmp, file);
+    if (process.platform !== 'win32') {
+      const dir = fs.openSync(path.dirname(file), 'r');
+      try {
+        fs.fsyncSync(dir);
+      } finally {
+        fs.closeSync(dir);
+      }
+    }
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+}
+
+function load<T>(file: string, fallback: T): T {
+  if (!fs.existsSync(file)) return fallback;
+  if (!fs.lstatSync(file).isFile()) throw new Error('Expected a regular deployment file: ' + file);
+  return JSON.parse(fs.readFileSync(file, 'utf8'));
+}
+
+export function latest(entry: RecordEntry) {
+  return entry.versions[entry.versions.length - 1] as Version | undefined;
+}
+
+export function scriptFor(receipt: Receipt) {
+  return getScriptInfoFrom(deploymentRecipeFromJson({ cell_recipes: [receipt], dep_group_recipes: [] })).scriptsInfo;
+}
+
+function folder(root: string, ...segments: string[]) {
+  for (const segment of segments) {
+    root = path.join(root, safeName(segment));
+    if (!fs.existsSync(root)) fs.mkdirSync(root);
+    if (!fs.lstatSync(root).isDirectory()) throw new Error('Refusing a linked deployment directory.');
+  }
+  return root;
+}
+
+// Reserve a monotonically increasing legacy filename even when the clock moves
+// backwards or two deployments complete in the same second.
+export function nextMigration(dir: string) {
+  const existing = fs.existsSync(dir)
+    ? fs
+        .readdirSync(dir)
+        .filter((f) => f.endsWith('.json'))
+        .sort()
+    : [];
+  const last = existing.at(-1);
+  const now = getFormattedMigrationDate() + '.json';
+  if (!last || now > last) return now;
+  const match = /^(\d{4}-\d{2}-\d{2})-(\d\d)(\d\d)(\d\d)\.json$/.exec(last);
+  if (!match) throw new Error('Invalid migration timestamp');
+  const date = new Date(Date.parse(match[1] + 'T' + match[2] + ':' + match[3] + ':' + match[4] + 'Z') + 1000);
+  return date.toISOString().slice(0, 19).replace('T', '-').replace(/:/g, '') + '.json';
+}
+
+export class Workspace {
+  journal: Journal;
+  scripts: NetworkMyScripts;
+  splitExport: boolean;
+  constructor(readonly root: string) {
+    this.journal = load(this.file('deployments.json'), { schema: 1, generation: 0, contracts: [] });
+    if (
+      this.journal.schema !== 1 ||
+      !Number.isSafeInteger(this.journal.generation) ||
+      !Array.isArray(this.journal.contracts)
+    )
+      throw new Error('Invalid deployment journal');
+    for (const c of this.journal.contracts) {
+      safeName(c.id);
+      safeName(c.exportKey);
+      if (!Object.values(Network).includes(c.network) || !Array.isArray(c.versions))
+        throw new Error('Invalid deployment entry');
+    }
+    const file = this.file('scripts.json');
+    this.scripts = load(file, { devnet: {}, testnet: {}, mainnet: {} });
+    for (const net of Object.values(Network)) this.scripts[net] ??= {};
+    const status = load<{ generation: number; scriptsSha256: string } | null>(
+      this.file('deployments-status.json'),
+      null,
+    );
+    this.splitExport =
+      !!(this.journal.generation || status) &&
+      (!status ||
+        status.generation !== this.journal.generation ||
+        !fs.existsSync(file) ||
+        sha256(fs.readFileSync(file)) !== status.scriptsSha256);
+  }
+  file(name: string) {
+    return path.join(this.root, name);
+  }
+  entries(network: Network) {
+    return this.journal.contracts.filter((c) => c.network === network);
+  }
+  lookup(network: Network, id: string, key: string) {
+    safeName(id);
+    safeName(key);
+    if (
+      id !== key &&
+      (Object.prototype.hasOwnProperty.call(this.scripts[network], id) ||
+        fs.existsSync(path.join(this.root, network, id, 'migrations')))
+    )
+      throw new Error('Contract ID conflicts with an existing legacy export key.');
+    const matches = this.entries(network).filter((c) => [c.id, c.exportKey].some((n) => n === id || n === key));
+    if (matches.length > 1 || matches.some((c) => c.id !== id || c.exportKey !== key))
+      throw new Error('Contract ID or export key already belongs to another deployment.');
+    return matches[0] as RecordEntry | undefined;
+  }
+  summary(entry: RecordEntry) {
+    const current = latest(entry);
+    return {
+      network: entry.network,
+      id: entry.id,
+      exportKey: entry.exportKey,
+      artifact: entry.file,
+      status: entry.pending ? 'pending' : entry.unavailable ? 'unavailable' : 'confirmed',
+      usable: !!current && !entry.pending && !entry.unavailable && !this.splitExport,
+      reason: this.splitExport
+        ? 'split_export'
+        : entry.pending
+          ? entry.pending.plan.previous
+            ? 'upgrade_pending'
+            : 'deployment_pending'
+          : entry.unavailable,
+      txHash: entry.pending?.plan.txHash ?? current?.receipt.tx_hash,
+      approvalDigest: entry.pending?.plan.approvalDigest ?? current?.approvalDigest,
+      lastConfirmed: current?.receipt,
+      blockHash: current?.blockHash,
+    };
+  }
+  // Commit the intent first. After any crash status can rebuild both projections
+  // from the journal. The plain JSON reader loses a pending outpoint before send.
+  save() {
+    const { contracts } = this.journal;
+    this.journal.generation++;
+    atomic(this.file('deployments.json'), JSON.stringify(this.journal, null, 2));
+    for (const c of contracts) {
+      const current = latest(c);
+      if (c.pending || c.unavailable || !current) delete this.scripts[c.network][c.exportKey];
+      else this.scripts[c.network][c.exportKey] = scriptFor(current.receipt);
+    }
+    const body = JSON.stringify(this.scripts, null, 2);
+    atomic(this.file('scripts.json'), body);
+    this.splitExport = false;
+    atomic(
+      this.file('deployments-status.json'),
+      JSON.stringify(
+        {
+          schema: 1,
+          generation: this.journal.generation,
+          scriptsSha256: sha256(body),
+          contracts: contracts.map((c) => this.summary(c)),
+        },
+        null,
+        2,
+      ),
+    );
+  }
+  writeVersion(c: RecordEntry, v: Version) {
+    const dir = folder(this.root, c.network, c.exportKey);
+    const file = path.join(folder(dir, 'migrations'), safeName(v.migration));
+    const receipt = { cell_recipes: [v.receipt], dep_group_recipes: [] };
+    if (fs.existsSync(file)) {
+      const existing = load(file, receipt).cell_recipes[0];
+      if (existing.tx_hash !== v.receipt.tx_hash || existing.index !== v.receipt.index)
+        throw new Error('Conflicting migration file');
+    } else atomic(file, JSON.stringify(receipt, null, 2));
+    if (v.file)
+      atomic(
+        path.join(dir, 'deployment.toml'),
+        deploymentToml({
+          name: c.exportKey,
+          enableTypeId: !!v.receipt.type_id,
+          binFilePath: v.file,
+          lockScript: ccc.Script.from(rpc.scriptTo(v.lock)),
+        }),
+      );
+  }
+}
+
+// A single cross-network output lock also serializes per-contract reservations
+// and legacy writers. Publish a complete PID record with an exclusive hard link.
+export async function withOutputLock<T>(output: string, use: (workspace: Workspace) => Promise<T>) {
+  fs.mkdirSync(output, { recursive: true });
+  const root = fs.realpathSync(output);
+  const lock = path.join(root, '.offckb-deploy.lock');
+  const temp = lock + '.' + randomUUID();
+  const token = JSON.stringify({ pid: process.pid, host: os.hostname(), token: randomUUID() });
+  fs.writeFileSync(temp, token, { flag: 'wx', mode: 0o600 });
+  try {
+    try {
+      fs.linkSync(temp, lock);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+      const old = load<{ pid: number; host: string; token: string } | null>(lock, null);
+      if (!old || old.host !== os.hostname() || !Number.isInteger(old.pid) || old.pid < 1 || isProcessAlive(old.pid))
+        throw new Error('Another deployment is using this output directory. Retry when it finishes.');
+      const reclaim = lock + '.reclaim';
+      fs.linkSync(temp, reclaim);
+      try {
+        if (load(lock, old).token !== old.token) throw new Error('Deployment lock changed. Retry.');
+        fs.unlinkSync(lock);
+        fs.linkSync(temp, lock);
+      } finally {
+        fs.unlinkSync(reclaim);
+      }
+    }
+    try {
+      return await use(new Workspace(root));
+    } finally {
+      if (fs.readFileSync(lock, 'utf8') === token) fs.unlinkSync(lock);
+    }
+  } finally {
+    fs.rmSync(temp, { force: true });
+  }
+}
