@@ -1,6 +1,7 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import toml from '@iarna/toml';
 import {
   detectSourceFromCkbToml,
   expectedGenesisHash,
@@ -8,6 +9,7 @@ import {
   parseGenesisHashFromInitOutput,
   parseGenesisHashFromListHashes,
   patchDevSpecForFork,
+  readForkNetworkConfig,
   readForkState,
   writeForkState,
   ForkState,
@@ -237,6 +239,17 @@ describe('fork data isolation and migration preflight', () => {
       }),
     );
     expect(config.logger.filter).toBe('warn');
+  });
+
+  it('recognizes the network config written for a fork as isolated', () => {
+    const bundled = toml.parse(fs.readFileSync(path.resolve(__dirname, '../ckb/devnet/ckb.toml'), 'utf8'));
+    const ckbToml = path.join(root, 'ckb.toml');
+
+    fs.writeFileSync(ckbToml, toml.stringify(bundled));
+    expect(readForkNetworkConfig(root).status).toBe('changed');
+
+    fs.writeFileSync(ckbToml, toml.stringify(isolateForkCkbConfig(bundled) as toml.JsonMap));
+    expect(readForkNetworkConfig(root)).toEqual({ status: 'isolated' });
   });
 
   it('understands ckb migrate --check exit codes', () => {

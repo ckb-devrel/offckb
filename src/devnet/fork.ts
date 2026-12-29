@@ -35,6 +35,19 @@ export interface ForkOptions {
 
 export const FORK_STATE_FILE = 'fork.json';
 
+export const MAINNET_FORK_KEY_WARNING =
+  'Never use real private keys on a Mainnet fork, including in wallets and scripts. ' +
+  'Use only built-in dev keys and fork-mined cells.';
+
+/**
+ * What the fork's ckb.toml says about networking. It describes the file, not a running node:
+ * edits only take effect when the node restarts.
+ */
+export type ForkNetworkConfig =
+  | { status: 'isolated' }
+  | { status: 'changed'; changedSettings: string[] }
+  | { status: 'unknown' };
+
 // The official guide requires genesis_epoch_length to stay at 1743 for a
 // mainnet fork, and to fall back to the default 1000 for a testnet fork
 // (i.e. the key must be absent). Getting this wrong produces a different
@@ -308,6 +321,41 @@ export function isolateForkCkbConfig(config: Record<string, unknown>): Record<st
   return { ...config, network, logger: loggerConfig };
 }
 
+// TOML arrays and dates are parsed into objects too.
+function isTomlTable(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) && !(value instanceof Date);
+}
+
+/**
+ * Compare the fork's ckb.toml with the settings from isolateForkCkbConfig that decide whether CKB
+ * connects to other nodes. discovery_local_address is left out because it does not open connections;
+ * whitelist_peers is added because CKB dials those peers even in whitelist-only mode.
+ *
+ * This compares parsed values and does not validate the file: the parser returns 0 for both 0 and 0.0,
+ * although CKB refuses to start with 0.0.
+ */
+export function readForkNetworkConfig(configPath: string): ForkNetworkConfig {
+  let network: Record<string, unknown>;
+  try {
+    const config = toml.parse(fs.readFileSync(path.join(configPath, 'ckb.toml'), 'utf8'));
+    if (!isTomlTable(config.network)) return { status: 'unknown' };
+    network = config.network;
+  } catch {
+    return { status: 'unknown' };
+  }
+
+  const isEmptyList = (value: unknown) => Array.isArray(value) && value.length === 0;
+  const changedSettings = [
+    network.whitelist_only === true ? null : 'whitelist_only',
+    // Optional: CKB uses an empty list when it is missing.
+    network.whitelist_peers === undefined || isEmptyList(network.whitelist_peers) ? null : 'whitelist_peers',
+    isEmptyList(network.bootnodes) ? null : 'bootnodes',
+    network.max_outbound_peers === 0 ? null : 'max_outbound_peers',
+  ].filter((name): name is string => name !== null);
+
+  return changedSettings.length === 0 ? { status: 'isolated' } : { status: 'changed', changedSettings };
+}
+
 function runCkbInit(ckbBinPath: string, configPath: string, specFile: string): string {
   // argv form, never a shell: --spec-file is user input and quote-wrapping
   // alone does not stop shell expansion (command substitution still runs
@@ -559,10 +607,10 @@ export async function forkDevnet(options: ForkOptions): Promise<void> {
     logger.success(`Devnet forked from ${sourceDir} (${source}, genesis ${genesisHash}).`);
     logger.info('Start it with: offckb node --daemon');
     logger.info('The first run applies --skip-spec-check --overwrite-spec automatically.');
-    logger.info('Then inspect node, Indexer, and network isolation with: offckb devnet info');
+    logger.info('Then inspect node, Indexer, and network status with: offckb devnet info');
     logger.info('List source-prefix dev addresses with: offckb accounts');
     if (source === 'mainnet') {
-      logger.warn('MAINNET FORK REPLAY RISK: only sign with built-in dev keys and fork-mined cells.');
+      logger.warn(`MAINNET FORK REPLAY RISK: ${MAINNET_FORK_KEY_WARNING}`);
     }
     logger.result({
       command: 'devnet.fork',
