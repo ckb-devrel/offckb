@@ -357,21 +357,24 @@ recordsOptions(contractCommand.command('import <id>').description('Register a co
   .option('--out-point <hash:index>', 'Live code Cell')
   .option('--artifact <path>', 'Bind a local build path')
   .action((id, options) => contractRecords('import', id, { ...options }));
-for (const action of ['list', 'status', 'history', 'retry']) {
+for (const action of ['list', 'status', 'history', 'retry', 'recover']) {
   const cmd = recordsOptions(
     contractCommand.command(action).description(
       {
         list: 'List local records',
         status: 'Reconcile confirmations and refresh script exports',
         history: 'Show recorded releases',
-        retry: 'Resend only an approved pending transaction',
+        retry: 'Recheck or retry an approved pending or rolled-back transaction',
+        recover: 'Release a blocked deployment with a confirmed conflicting spend',
       }[action]!,
     ),
   );
   if (action === 'list') cmd.action((options) => contractRecords(action, undefined, { ...options }));
   else {
     cmd.argument(action === 'status' ? '[id]' : '<id>');
-    if (action === 'retry') cmd.requiredOption('--approve <digest>', 'Exact pending approval digest');
+    if (action === 'retry' || action === 'recover') cmd.requiredOption('--approve <digest>', 'Exact approval digest');
+    if (action === 'recover')
+      cmd.requiredOption('--conflicting-tx <hash>', 'Confirmed transaction spending an approved input');
     cmd.action((id, options) => contractRecords(action, id, { ...options }));
   }
 }

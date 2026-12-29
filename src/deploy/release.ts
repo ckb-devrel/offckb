@@ -23,8 +23,14 @@ async function confirmed(chain: DeployChain, hash: string) {
   if (status?.status !== 'committed' || !status.block_hash) return null;
   const tx = rpc.transactionTo(response.transaction);
   if (tx.hash() !== hash) throw new Error('RPC returned a different transaction.');
-  const height = status.block_number ?? (await callJsonRpc(chain.rpcUrl, 'get_header', [status.block_hash]))?.number;
-  if (!/^0x[a-f0-9]+$/.test(height)) throw new Error('Cannot determine confirmation height.');
+  let height = status.block_number;
+  if (height == null) {
+    const header = await callJsonRpc(chain.rpcUrl, 'get_header', [status.block_hash]);
+    if (header === null) return null;
+    height = header?.number;
+  }
+  if (typeof height !== 'string' || !/^0x[a-f0-9]+$/.test(height))
+    throw new Error('Cannot determine confirmation height.');
   const [canonical, tip] = await Promise.all([
     callJsonRpc(chain.rpcUrl, 'get_block_hash', [height]),
     callJsonRpc(chain.rpcUrl, 'get_tip_block_number', []),
@@ -37,40 +43,54 @@ async function confirmed(chain: DeployChain, hash: string) {
   return { blockHash: String(status.block_hash), height: String(height), tx };
 }
 
-export async function checkedVersion(
+async function checkedVersion(
   chain: DeployChain,
   name: string,
   hash: string,
   index: number,
   file: string,
-): Promise<Version | null> {
+): Promise<{ version: Version; spent: boolean } | null> {
   const verified = await confirmed(chain, hash);
   if (!verified) return null;
   const { tx, blockHash, height } = verified;
   const output = tx.outputs[index];
   if (!output) throw new Error('Unknown deployment output index');
   const { lock, type } = output;
-  const live = await readLiveCell(chain.rpcUrl, ccc.OutPoint.from({ txHash: hash, index }));
-  if (!live.cell.eq(output) || !live.size || live.dataHash !== ccc.hashCkb(tx.outputsData[index]))
-    throw new Error('Code Cell does not match the confirmed transaction.');
+  const data = tx.outputsData[index];
+  if (!data || data === '0x') throw new Error('Expected non-empty code Cell data.');
+  const dataHash = ccc.hashCkb(data);
+  let spent = false;
+  try {
+    const live = await readLiveCell(chain.rpcUrl, ccc.OutPoint.from({ txHash: hash, index }));
+    if (!live.cell.eq(output) || live.dataHash !== dataHash)
+      throw new Error('Code Cell does not match the confirmed transaction.');
+  } catch (error) {
+    if (!(error instanceof UnavailableCell)) throw error;
+    // A reorg between confirmation and the live Cell lookup is not a spend.
+    if ((await callJsonRpc(chain.rpcUrl, 'get_block_hash', [height])) !== blockHash) return null;
+    spent = true;
+  }
   if (type && (type.args.length !== 66 || !type.eq({ ...TYPE_ID_SCRIPT.script, args: type.args })))
     throw new Error('Only plain and Type ID code Cells can be imported.');
-  const size = BigInt(live.size);
+  const size = BigInt(ccc.bytesFrom(data).length);
   return {
-    blockHash,
-    height,
-    file,
-    migration: '',
-    lock: rpc.scriptFrom(lock),
-    receipt: {
-      name: safeName(name),
-      tx_hash: hash,
-      index,
-      type_id: type?.hash(),
-      data_hash: live.dataHash,
-      occupied_capacity: Number(computeDataOccupiedCapacityShannons(size)),
-      min_cell_capacity: computeMinCellCapacityShannons(lock, type, size).toString(),
-      cell_capacity: output.capacity.toString(),
+    spent,
+    version: {
+      blockHash,
+      height,
+      file,
+      migration: '',
+      lock: rpc.scriptFrom(lock),
+      receipt: {
+        name: safeName(name),
+        tx_hash: hash,
+        index,
+        type_id: type?.hash(),
+        data_hash: dataHash,
+        occupied_capacity: Number(computeDataOccupiedCapacityShannons(size)),
+        min_cell_capacity: computeMinCellCapacityShannons(lock, type, size).toString(),
+        cell_capacity: output.capacity.toString(),
+      },
     },
   };
 }
@@ -97,18 +117,66 @@ function migrationFile(ws: Workspace, entry: RecordEntry, v: Version) {
   return nextMigration(dir);
 }
 
-function promote(ws: Workspace, c: RecordEntry, version: Version) {
-  version.migration = migrationFile(ws, c, version);
+function assertOwnership(ws: Workspace, entry: RecordEntry, hash: string, index: number, typeId?: string | null) {
+  const matches = (txHash: string, i: number, type?: string | null) =>
+    (txHash === hash && i === index) || (!!typeId && typeId === type);
+  for (const other of ws.entries(entry.network)) {
+    if (other === entry) continue;
+    const receipt = latest(other)?.receipt;
+    const plan = other.pending?.plan;
+    if (
+      (receipt && matches(receipt.tx_hash, receipt.index, receipt.type_id)) ||
+      (plan && matches(plan.txHash, 0, plan.typeId))
+    )
+      throw new Error('Cell or Type ID is already tracked by another contract.');
+  }
+  for (const [name, script] of Object.entries(ws.scripts[entry.network])) {
+    if (name === entry.exportKey) continue;
+    const point = script?.cellDeps?.[0]?.cellDep?.outPoint;
+    if (point && matches(point.txHash, Number(point.index), script?.hashType === 'type' ? script.codeHash : null))
+      throw new Error('Cell already has an export key. Import its original migration.');
+  }
+}
+
+function promote(ws: Workspace, c: RecordEntry, version: Version, spent: boolean) {
+  const r = version.receipt;
+  assertOwnership(ws, c, r.tx_hash, r.index, r.type_id);
+  const active = latest(c);
+  const replay = active && sameReceipt(active.receipt, r);
+  version.migration = replay ? active.migration : migrationFile(ws, c, version);
   ws.writeVersion(c, version);
   c.file = version.file;
-  c.versions.push(version);
+  if (replay) c.versions[c.versions.length - 1] = version;
+  else c.versions.push(version);
+  c.replay = c.pending;
   delete c.pending;
-  delete c.unavailable;
+  c.unavailable = spent ? 'cell_spent' : undefined;
   ws.save();
 }
 
+function sameChain(entry: RecordEntry, chain: DeployChain) {
+  return (
+    entry.network === chain.network &&
+    entry.genesisHash === chain.genesisHash &&
+    entry.instanceHash === chain.instanceHash
+  );
+}
+
+function checkIntent(entry: RecordEntry, plan: Plan, digest?: string) {
+  assertApproved(plan, digest);
+  if (
+    plan.contractId !== entry.id ||
+    plan.name !== entry.exportKey ||
+    plan.network !== entry.network ||
+    plan.instanceHash !== entry.instanceHash ||
+    plan.genesisHash !== entry.genesisHash ||
+    rpc.transactionTo(plan.transaction).hash() !== plan.txHash
+  )
+    throw new Error('Release does not match the deployment record.');
+}
+
 export async function refreshEntry(ws: Workspace, chain: DeployChain, entry: RecordEntry) {
-  if (entry.genesisHash !== chain.genesisHash || entry.instanceHash !== chain.instanceHash) {
+  if (!sameChain(entry, chain)) {
     entry.unavailable = 'chain_changed';
     return;
   }
@@ -116,51 +184,48 @@ export async function refreshEntry(ws: Workspace, chain: DeployChain, entry: Rec
   const active = latest(entry);
   const hash = plan?.txHash ?? active?.receipt.tx_hash;
   if (!hash) return;
-  try {
-    const v = await checkedVersion(
-      chain,
-      entry.exportKey,
-      hash,
-      plan ? 0 : active!.receipt.index,
-      plan?.artifact.file ?? entry.file,
-    );
-    if (!v) {
-      entry.unavailable = plan ? 'replacement_unconfirmed' : 'reorg_rollback';
-      return;
-    }
-    if (plan) {
-      assertApproved(plan, plan.approvalDigest);
-      if (
-        plan.contractId !== entry.id ||
-        plan.name !== entry.exportKey ||
-        plan.instanceHash !== entry.instanceHash ||
-        plan.artifact.dataHash !== v.receipt.data_hash ||
-        (v.receipt.type_id ?? null) !== plan.typeId ||
-        !rpc.scriptTo(v.lock).eq(rpc.scriptTo(plan.controlLock)) ||
-        v.receipt.cell_capacity !== plan.outputCapacity
-      )
-        throw new Error('Confirmed deployment differs from the intended code, Type ID, capacity or lock.');
-      v.approvalDigest = plan.approvalDigest;
-      promote(ws, entry, v);
-    } else if (active) {
-      if (!sameReceipt(active.receipt, v.receipt) || !rpc.scriptTo(active.lock).eq(rpc.scriptTo(v.lock)))
-        throw new Error('Confirmed deployment differs from local records.');
-      active.height = v.height;
-      active.blockHash = v.blockHash;
-      delete entry.unavailable;
-    }
-  } catch (e) {
-    if (!(e instanceof UnavailableCell)) throw e;
-    entry.unavailable = 'cell_spent';
+  const checked = await checkedVersion(
+    chain,
+    entry.exportKey,
+    hash,
+    plan ? 0 : active!.receipt.index,
+    plan?.artifact.file ?? entry.file,
+  );
+  if (!checked) {
+    entry.unavailable = plan ? undefined : 'reorg_rollback';
+    return;
+  }
+  const { version: v, spent } = checked;
+  if (plan) {
+    checkIntent(entry, plan, plan.approvalDigest);
+    if (
+      plan.artifact.dataHash !== v.receipt.data_hash ||
+      (v.receipt.type_id ?? null) !== plan.typeId ||
+      !rpc.scriptTo(v.lock).eq(rpc.scriptTo(plan.controlLock)) ||
+      v.receipt.cell_capacity !== plan.outputCapacity
+    )
+      throw new Error('Confirmed deployment differs from the intended code, Type ID, capacity or lock.');
+    v.approvalDigest = plan.approvalDigest;
+    promote(ws, entry, v, spent);
+  } else if (active) {
+    if (!sameReceipt(active.receipt, v.receipt) || !rpc.scriptTo(active.lock).eq(rpc.scriptTo(v.lock)))
+      throw new Error('Confirmed deployment differs from local records.');
+    active.height = v.height;
+    active.blockHash = v.blockHash;
+    entry.unavailable = spent ? 'cell_spent' : undefined;
   }
 }
 
 export async function reconcile(ws: Workspace, chain: DeployChain) {
   if (ws.splitExport) logger.warn('split_export: repairing deployment exports from the journal and live Cells.');
   const entries = ws.entries(chain.network);
-  for (const entry of entries) await refreshEntry(ws, chain, entry);
-  // Preserve unmigrated deployments on partial imports. Recheck legacy entries
-  // before keeping them in the active network's compatibility projection.
+  // Persist each verified withdrawal before another RPC can fail. Keep the
+  // original RPC error visible, and leave unchecked records untouched.
+  for (const entry of entries) {
+    const before = entry.unavailable;
+    await refreshEntry(ws, chain, entry);
+    if (entry.unavailable && (ws.splitExport || before !== entry.unavailable)) ws.save();
+  }
   const scripts = ws.scripts[chain.network];
   for (const [name, script] of Object.entries(scripts)) {
     if (entries.some((c) => c.exportKey === name)) continue;
@@ -169,14 +234,15 @@ export async function reconcile(ws: Workspace, chain: DeployChain) {
     try {
       const live = await readLiveCell(chain.rpcUrl, ccc.OutPoint.from(dep.outPoint));
       if (
-        (script.hashType === 'type' ? live.cell.type?.hash() : live.dataHash) !== script.codeHash ||
-        (script.dataHash && script.dataHash !== live.dataHash)
+        (script.hashType === 'type' ? live.cell.type?.hash() : live.dataHash) === script.codeHash &&
+        (!script.dataHash || script.dataHash === live.dataHash)
       )
-        delete scripts[name];
+        continue;
     } catch (e) {
       if (!(e instanceof UnavailableCell)) throw e;
-      delete scripts[name];
     }
+    delete scripts[name];
+    ws.save();
   }
   ws.save();
   return entries.map((c) => ws.summary(c));
@@ -195,6 +261,81 @@ function newEntry(chain: DeployChain, id: string, key: string, file: string, man
   };
 }
 
+// Validate imports without changing the output. Batch deployment commits these
+// closures only after every target's name, live receipt and signer have passed.
+export async function stageImport(
+  ws: Workspace,
+  chain: DeployChain,
+  id: string,
+  receipt: Receipt | undefined,
+  point: { txHash: string; index: number },
+  file: string,
+  key = receipt?.name ?? ws.entries(chain.network).find((c) => c.id === id)?.exportKey ?? id,
+  managed = true,
+  allowSpentPlain = false,
+) {
+  const entry = ws.lookup(chain.network, id, key);
+  if (entry?.pending) throw new Error('Resolve the pending transaction before importing.');
+  const result = await checkedVersion(chain, key, point.txHash, point.index, file);
+  if (
+    !result ||
+    (receipt && !sameReceipt(receipt, result.version.receipt)) ||
+    (result.spent && !(allowSpentPlain && receipt && !result.version.receipt.type_id))
+  )
+    throw new Error('Migration does not match a confirmed live Cell.');
+  const { version, spent } = result;
+  const candidate = entry ?? newEntry(chain, id, key, file, managed);
+  assertOwnership(ws, candidate, point.txHash, point.index, version.receipt.type_id);
+  const current = latest(candidate);
+  if (entry) {
+    if (!sameChain(entry, chain)) throw new Error('Different deployment already registered.');
+    if (current && !sameReceipt(current.receipt, version.receipt)) {
+      // A verified external upgrade can advance a spent Type ID. Its lock
+      // and Type ID must match our own, and the old output must still be spent.
+      if (
+        !current.receipt.type_id ||
+        current.receipt.type_id !== version.receipt.type_id ||
+        !rpc.scriptTo(current.lock).eq(rpc.scriptTo(version.lock))
+      )
+        throw new Error('Different deployment already registered.');
+      const old = await checkedVersion(chain, key, current.receipt.tx_hash, current.receipt.index, entry.file);
+      if (!old?.spent || !sameReceipt(current.receipt, old.version.receipt))
+        throw new Error('Previous deployment is not confirmed spent.');
+    }
+  } else {
+    const legacy = ws.scripts[chain.network][key]?.cellDeps?.[0]?.cellDep.outPoint;
+    if (legacy && (legacy.txHash !== point.txHash || Number(legacy.index) !== point.index))
+      throw new Error('Export key is already in use.');
+    const existing = findReceipt('inspect', key, { network: chain.network, output: ws.root });
+    if (existing && !sameReceipt(existing, version.receipt))
+      throw new Error('A different migration already owns this export key.');
+  }
+  return {
+    version,
+    commit() {
+      if (managed) candidate.managed = true;
+      if (current && sameReceipt(current.receipt, version.receipt)) {
+        const refreshed = {
+          ...current,
+          blockHash: version.blockHash,
+          height: version.height,
+          file: file || candidate.file,
+        };
+        ws.writeVersion(candidate, refreshed);
+        Object.assign(current, refreshed);
+        candidate.file = refreshed.file;
+        delete candidate.unavailable;
+        ws.save();
+      } else {
+        if (!entry) ws.journal.contracts.push(candidate);
+        version.file ||= candidate.file;
+        promote(ws, candidate, version, spent);
+      }
+      return candidate;
+    },
+  };
+}
+
 export async function importVersion(
   ws: Workspace,
   chain: DeployChain,
@@ -202,49 +343,87 @@ export async function importVersion(
   receipt: Receipt | undefined,
   point: { txHash: string; index: number },
   file: string,
-  key = receipt?.name ?? id,
+  key?: string,
   managed = true,
 ) {
-  let entry = ws.lookup(chain.network, id, key);
-  if (entry?.pending) throw new Error('Resolve the pending transaction before importing.');
-  const version = await checkedVersion(chain, key, point.txHash, point.index, file);
-  if (!version || (receipt && !sameReceipt(receipt, version.receipt)))
-    throw new Error('Migration does not match a confirmed live Cell.');
-  if (entry) {
-    if (entry.instanceHash !== chain.instanceHash || !sameReceipt(latest(entry)!.receipt, version.receipt))
-      throw new Error('Different deployment already registered.');
-    if (managed) entry.managed = true;
-    if (file) entry.file = file;
-  } else {
-    const legacy = ws.scripts[chain.network][key]?.cellDeps?.[0]?.cellDep.outPoint;
-    if (legacy && (legacy.txHash !== point.txHash || Number(legacy.index) !== point.index))
-      throw new Error('Export key is already in use.');
-    for (const [name, script] of Object.entries(ws.scripts[chain.network])) {
-      const other = script?.cellDeps?.[0]?.cellDep?.outPoint;
-      if (name !== key && other?.txHash === point.txHash && Number(other.index) === point.index)
-        throw new Error('Cell already has an export key. Import its original migration.');
-    }
-    const existing = findReceipt('inspect', key, { network: chain.network, output: ws.root });
-    if (existing && !sameReceipt(existing, version.receipt))
-      throw new Error('A different migration already owns this export key.');
-    for (const other of ws.entries(chain.network)) {
-      const r = latest(other)?.receipt;
-      if (r && (sameReceipt(r, version.receipt) || (r.type_id && r.type_id === version.receipt.type_id)))
-        throw new Error('Cell is already tracked by another contract.');
-    }
-    entry = newEntry(chain, id, key, file, managed);
-    ws.journal.contracts.push(entry);
-    promote(ws, entry, version);
-  }
-  ws.save();
-  return entry;
+  return (await stageImport(ws, chain, id, receipt, point, file, key, managed)).commit();
 }
 
-export function assertCurrent(entry: RecordEntry | undefined, chain: DeployChain) {
+export function assertCurrent(entry: RecordEntry | undefined, chain: DeployChain, plainDeploy = false) {
   if (!entry) return;
   if (entry.pending) throw new Error('Deployment pending. Check contract status before deploying again.');
-  if (entry.unavailable || entry.instanceHash !== chain.instanceHash || entry.genesisHash !== chain.genesisHash)
+  const current = latest(entry);
+  const replaceable = plainDeploy && entry.unavailable === 'cell_spent' && current && !current.receipt.type_id;
+  if ((entry.unavailable && !replaceable) || !sameChain(entry, chain))
     throw new Error('Deployment unavailable on this chain. Run contract status and check the output directory.');
+}
+
+function approvedRelease(entry: RecordEntry, chain: DeployChain, approve: string) {
+  if (!sameChain(entry, chain)) throw new Error('Deployment belongs to a different chain.');
+  const current = latest(entry);
+  const release = entry.pending ?? entry.replay;
+  if (
+    !release ||
+    (!entry.pending &&
+      (current?.approvalDigest !== release.plan.approvalDigest || current.receipt.tx_hash !== release.plan.txHash))
+  )
+    throw new Error('No approved release for this contract.');
+  checkIntent(entry, release.plan, approve);
+  return release;
+}
+
+export async function retryRelease(ws: Workspace, chain: DeployChain, id: string, approve: string) {
+  const entry = ws.entries(chain.network).find((c) => c.id === id);
+  if (!entry) throw new Error('Unknown contract ID.');
+  const { plan, signature } = approvedRelease(entry, chain, approve);
+  return publish(ws, chain, plan, signature, entry.managed, true);
+}
+
+// An absent transaction or a dead input alone cannot prove failure. Require
+// a distinct canonical transaction spending a specific approved input.
+export async function recoverConflict(
+  ws: Workspace,
+  chain: DeployChain,
+  id: string,
+  approve: string,
+  conflictingTx: string,
+) {
+  const entry = ws.entries(chain.network).find((c) => c.id === id);
+  if (!entry) throw new Error('Unknown contract ID.');
+  const { plan, attempts } = approvedRelease(entry, chain, approve);
+  if (!/^0x[0-9a-f]{64}$/.test(conflictingTx) || conflictingTx === plan.txHash)
+    throw new Error('Specify a distinct conflicting transaction hash.');
+  await chain.verify();
+  const evidence = await confirmed(chain, conflictingTx);
+  if (
+    !evidence ||
+    !evidence.tx.inputs.some((i) =>
+      plan.transaction.inputs.some((p) => i.previousOutput.eq(rpc.outPointTo(p.previous_output))),
+    )
+  )
+    throw new Error('No confirmed transaction spending an approved input.');
+  const original = await callJsonRpc(chain.rpcUrl, 'get_transaction', [plan.txHash]);
+  if (original !== null && !['unknown', 'rejected'].includes(original?.tx_status?.status))
+    throw new Error('The original transaction may still be active.');
+  await chain.verify();
+  if ((await callJsonRpc(chain.rpcUrl, 'get_block_hash', [evidence.height])) !== evidence.blockHash)
+    throw new Error('Conflicting transaction is no longer canonical.');
+  const rolledBack = latest(entry)?.receipt.tx_hash === plan.txHash ? entry.versions.pop() : undefined;
+  if (rolledBack) delete entry.replay;
+  (entry.conflicts ??= []).push({
+    txHash: plan.txHash,
+    approvalDigest: approve,
+    attempts,
+    conflictingTx,
+    blockHash: evidence.blockHash,
+    rolledBack,
+  });
+  delete entry.pending;
+  entry.unavailable = latest(entry) ? 'revalidation_required' : undefined;
+  ws.save();
+  await refreshEntry(ws, chain, entry);
+  ws.save();
+  return ws.summary(entry);
 }
 
 export async function publish(
@@ -257,18 +436,18 @@ export async function publish(
 ) {
   let entry = ws.lookup(chain.network, plan.contractId, plan.name);
   if (retry) {
-    if (
-      !entry?.pending ||
-      entry.pending.plan.approvalDigest !== plan.approvalDigest ||
-      entry.pending.signature.signature !== signature.signature
-    )
+    if (!entry) throw new Error('Unknown contract ID.');
+    const release = approvedRelease(entry, chain, plan.approvalDigest);
+    assertApproved(plan, release.plan.approvalDigest);
+    if (release.signature.signature !== signature.signature)
       throw new Error('Only the exact pending transaction can be retried.');
     await refreshEntry(ws, chain, entry);
-    if (!entry.pending) return ws.summary(entry);
+    ws.save();
+    if (!entry.pending && entry.unavailable !== 'reorg_rollback') return ws.summary(entry);
     const known = await callJsonRpc(chain.rpcUrl, 'get_transaction', [plan.txHash]);
-    if (['committed', 'pending', 'proposed'].includes(known?.tx_status?.status)) return ws.summary(entry);
+    if (known !== null && !['unknown', 'rejected'].includes(known?.tx_status?.status)) return ws.summary(entry);
   } else {
-    assertCurrent(entry, chain);
+    assertCurrent(entry, chain, plan.action === 'deploy' && !plan.typeId);
     if (entry?.managed && !managed) throw new Error('Use contract upgrade for a managed contract.');
     const current = entry && latest(entry)?.receipt;
     if (plan.previous) {
@@ -288,22 +467,28 @@ export async function publish(
         findReceipt('inspect', plan.name, { network: chain.network, output: ws.root }))
     )
       throw new Error('Import the existing deployment first.');
-    for (const other of ws.entries(chain.network)) {
-      if (
-        other.pending?.plan.inputs.some((a) =>
-          plan.inputs.some((b) => a.outPoint.tx_hash === b.outPoint.tx_hash && a.outPoint.index === b.outPoint.index),
-        )
+  }
+  for (const other of ws.entries(chain.network)) {
+    if (
+      other !== entry &&
+      other.pending?.plan.inputs.some((a) =>
+        plan.inputs.some((b) => a.outPoint.tx_hash === b.outPoint.tx_hash && a.outPoint.index === b.outPoint.index),
       )
-        throw new Error('An input is reserved by another pending deployment.');
-    }
+    )
+      throw new Error('An input is reserved by another pending deployment.');
   }
   const tx = await checkSubmission(chain, plan, signature);
-  if (!entry) {
-    entry = newEntry(chain, plan.contractId, plan.name, plan.artifact.file, managed);
-    ws.journal.contracts.push(entry);
-  }
+  const candidate = entry ?? newEntry(chain, plan.contractId, plan.name, plan.artifact.file, managed);
+  assertOwnership(ws, candidate, plan.txHash, 0, plan.typeId);
+  if (!entry) ws.journal.contracts.push(candidate);
+  entry = candidate;
   if (managed) entry.managed = true;
-  entry.pending = { plan, signature, attempts: (entry.pending?.attempts ?? 0) + 1 };
+  delete entry.unavailable;
+  entry.pending = {
+    plan,
+    signature,
+    attempts: (entry.pending?.attempts ?? (retry ? entry.replay?.attempts : 0) ?? 0) + 1,
+  };
   ws.save();
   logger.info('Submitting ' + plan.name + ' ' + plan.txHash);
   try {

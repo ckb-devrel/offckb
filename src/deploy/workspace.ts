@@ -23,6 +23,12 @@ export interface Version {
   migration: string;
   approvalDigest?: string;
 }
+export interface Submission {
+  plan: Plan;
+  signature: Signature;
+  attempts: number;
+}
+
 export interface RecordEntry {
   network: Network;
   genesisHash: string;
@@ -32,7 +38,18 @@ export interface RecordEntry {
   managed: boolean;
   file: string;
   versions: Version[];
-  pending?: { plan: Plan; signature: Signature; attempts: number };
+  pending?: Submission;
+  // Keep the latest approved transaction private so an explicit retry can
+  // recover it after a reorg. Never copy signed packages into status/history.
+  replay?: Submission;
+  conflicts?: {
+    txHash: string;
+    approvalDigest: string;
+    attempts: number;
+    conflictingTx: string;
+    blockHash: string;
+    rolledBack?: Version;
+  }[];
   unavailable?: string;
 }
 interface Journal {
@@ -154,22 +171,29 @@ export class Workspace {
   }
   summary(entry: RecordEntry) {
     const current = latest(entry);
+    const conflict = entry.conflicts?.at(-1);
     return {
       network: entry.network,
       id: entry.id,
       exportKey: entry.exportKey,
       artifact: entry.file,
-      status: entry.pending ? 'pending' : entry.unavailable ? 'unavailable' : 'confirmed',
+      status: entry.pending ? 'pending' : entry.unavailable || !current ? 'unavailable' : 'confirmed',
       usable: !!current && !entry.pending && !entry.unavailable && !this.splitExport,
       reason: this.splitExport
         ? 'split_export'
-        : entry.pending
-          ? entry.pending.plan.previous
-            ? 'upgrade_pending'
-            : 'deployment_pending'
-          : entry.unavailable,
-      txHash: entry.pending?.plan.txHash ?? current?.receipt.tx_hash,
-      approvalDigest: entry.pending?.plan.approvalDigest ?? current?.approvalDigest,
+        : (entry.unavailable ??
+          (entry.pending
+            ? entry.pending.plan.previous
+              ? 'upgrade_pending'
+              : 'deployment_pending'
+            : !current && conflict
+              ? 'input_conflict'
+              : undefined)),
+      txHash: entry.pending?.plan.txHash ?? current?.receipt.tx_hash ?? conflict?.txHash,
+      approvalDigest:
+        entry.pending?.plan.approvalDigest ??
+        current?.approvalDigest ??
+        (!current ? conflict?.approvalDigest : undefined),
       lastConfirmed: current?.receipt,
       blockHash: current?.blockHash,
     };
@@ -224,6 +248,69 @@ export class Workspace {
   }
 }
 
+interface LockOwner {
+  pid: number;
+  host: string;
+  token: string;
+}
+
+function owner(file: string) {
+  try {
+    return load<LockOwner | null>(file, null);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw err;
+  }
+}
+
+function releaseLock(file: string, token: string) {
+  if (owner(file)?.token === token) fs.unlinkSync(file);
+}
+
+// Reclaim markers carry the same ownership record as the primary lock. An
+// interrupted reclamation is recovered under its own exclusive marker. Never
+// unlink a stale path without comparing its token again under that marker.
+function claim(file: string, temp: string, token: string, depth = 0): void {
+  const busy = new Error('Another deployment is using this output directory. Retry when it finishes.');
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      fs.linkSync(temp, file);
+      return;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+    }
+    const old = owner(file);
+    if (!old) continue;
+    if (
+      depth >= 12 ||
+      old.host !== os.hostname() ||
+      typeof old.token !== 'string' ||
+      !old.token ||
+      !Number.isInteger(old.pid) ||
+      old.pid < 1 ||
+      isProcessAlive(old.pid)
+    )
+      throw busy;
+    const marker = file + '.reclaim';
+    claim(marker, temp, token, depth + 1);
+    try {
+      const current = owner(file);
+      if (current && current.token !== old.token) throw busy;
+      if (current) fs.unlinkSync(file);
+      try {
+        fs.linkSync(temp, file);
+        return;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code === 'EEXIST') throw busy;
+        throw e;
+      }
+    } finally {
+      releaseLock(marker, token);
+    }
+  }
+  throw busy;
+}
+
 // A single cross-network output lock also serializes per-contract reservations
 // and legacy writers. Publish a complete PID record with an exclusive hard link.
 export async function withOutputLock<T>(output: string, use: (workspace: Workspace) => Promise<T>) {
@@ -231,30 +318,14 @@ export async function withOutputLock<T>(output: string, use: (workspace: Workspa
   const root = fs.realpathSync(output);
   const lock = path.join(root, '.offckb-deploy.lock');
   const temp = lock + '.' + randomUUID();
-  const token = JSON.stringify({ pid: process.pid, host: os.hostname(), token: randomUUID() });
-  fs.writeFileSync(temp, token, { flag: 'wx', mode: 0o600 });
+  const token = randomUUID();
+  fs.writeFileSync(temp, JSON.stringify({ pid: process.pid, host: os.hostname(), token }), { flag: 'wx', mode: 0o600 });
   try {
-    try {
-      fs.linkSync(temp, lock);
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
-      const old = load<{ pid: number; host: string; token: string } | null>(lock, null);
-      if (!old || old.host !== os.hostname() || !Number.isInteger(old.pid) || old.pid < 1 || isProcessAlive(old.pid))
-        throw new Error('Another deployment is using this output directory. Retry when it finishes.');
-      const reclaim = lock + '.reclaim';
-      fs.linkSync(temp, reclaim);
-      try {
-        if (load(lock, old).token !== old.token) throw new Error('Deployment lock changed. Retry.');
-        fs.unlinkSync(lock);
-        fs.linkSync(temp, lock);
-      } finally {
-        fs.unlinkSync(reclaim);
-      }
-    }
+    claim(lock, temp, token);
     try {
       return await use(new Workspace(root));
     } finally {
-      if (fs.readFileSync(lock, 'utf8') === token) fs.unlinkSync(lock);
+      releaseLock(lock, token);
     }
   } finally {
     fs.rmSync(temp, { force: true });

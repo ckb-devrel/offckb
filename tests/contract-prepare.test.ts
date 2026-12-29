@@ -1,6 +1,5 @@
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
-import os from 'node:os';
 import path from 'node:path';
 import { Network } from '../src/type/base';
 import { ccc } from '@ckb-ccc/core';
@@ -35,7 +34,7 @@ const mockRpc = jest.mocked(callJsonRpc);
 let root: string;
 beforeEach(() => {
   jest.resetAllMocks();
-  root = fs.mkdtempSync(path.join(os.tmpdir(), 'prepare test '));
+  root = fs.mkdtempSync(path.join(process.cwd(), 'prepare test '));
 });
 afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
 

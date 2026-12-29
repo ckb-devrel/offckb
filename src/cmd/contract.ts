@@ -13,7 +13,7 @@ import { deploymentArtifactPath } from '../deploy/toml';
 import { formatShannonsInCkb } from '../deploy/capacity';
 import { Plan, Preview, PrepareOptions, readReceipt } from '../deploy/prepare';
 import { assertApproved, loadJson, signPlan, validatePlan } from '../deploy/sign';
-import { CONFIRMATIONS, importVersion, publish, reconcile } from '../deploy/release';
+import { CONFIRMATIONS, importVersion, publish, reconcile, retryRelease, recoverConflict } from '../deploy/release';
 import { withOutputLock, Workspace } from '../deploy/workspace';
 
 interface Options extends PrepareOptions {
@@ -23,6 +23,7 @@ interface Options extends PrepareOptions {
   approve?: string;
   artifact?: string;
   outPoint?: string;
+  conflictingTx?: string;
 }
 
 function checkFile(file: string) {
@@ -110,7 +111,8 @@ export async function contractPackage(action: string, options: Options, reserved
       logger.info(
         `Submitted ${release.txHash}. Run offckb contract status --network ${network} --output ${JSON.stringify(options.output)} to check for ${CONFIRMATIONS[network]} confirmations.`,
       );
-    } else logger.info('Confirmed ' + release.txHash);
+    } else if (!release.usable) logger.warn(`Confirmed ${release.txHash}, code Cell unavailable (${release.reason}).`);
+    else logger.info('Confirmed ' + release.txHash);
     logger.result({ command: 'contract.submit', network, release });
     return;
   }
@@ -145,7 +147,10 @@ export async function contractRecords(action: string, id: string | undefined, op
     const records = ws
       .entries(network)
       .filter((c) => !id || c.id === id)
-      .map((c) => ({ ...ws.summary(c), ...(action === 'history' ? { versions: c.versions } : {}) }));
+      .map((c) => ({
+        ...ws.summary(c),
+        ...(action === 'history' ? { versions: c.versions, conflicts: c.conflicts ?? [] } : {}),
+      }));
     if (id && !records.length) throw new Error('Unknown contract ID.');
     logger.info(JSON.stringify(records, null, 2));
     logger.result({ command: 'contract.' + action, network, records, splitExport: ws.splitExport });
@@ -166,13 +171,9 @@ export async function contractRecords(action: string, id: string | undefined, op
       const c = await importVersion(ws, chain, id!, receipt, { txHash, index }, file);
       return [ws.summary(c)];
     }
+    if (action === 'retry') return [await retryRelease(ws, chain, id!, options.approve!)];
+    if (action === 'recover') return [await recoverConflict(ws, chain, id!, options.approve!, options.conflictingTx!)];
     const entries = await reconcile(ws, chain);
-    if (action === 'retry') {
-      const pending = ws.entries(network).find((c) => c.id === id)?.pending;
-      if (!pending) throw new Error('No pending release for this contract.');
-      assertApproved(pending.plan, options.approve);
-      return [await publish(ws, chain, pending.plan, pending.signature, false, true)];
-    }
     const filtered = id ? entries.filter((c) => c.id === id || c.txHash === id) : entries;
     if (id && !filtered.length) throw new Error('Unknown contract ID or transaction hash.');
     return filtered;

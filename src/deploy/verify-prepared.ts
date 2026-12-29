@@ -16,11 +16,13 @@ export async function readLiveCell(url: string, point: ccc.OutPoint) {
     [rpc.outPointFrom(point), true],
     url.startsWith('https:') ? 15000 : 5000,
   );
-  if (response?.status !== 'live' || !response.cell?.output || typeof response.cell.data?.content !== 'string') {
+  if (response?.status === 'dead' || response?.status === 'unknown') {
     throw new UnavailableCell(
       `Input is not live: ${point.txHash}:${point.index}. Check the deployment history and node.`,
     );
   }
+  if (response?.status !== 'live' || !response.cell?.output || typeof response.cell.data?.content !== 'string')
+    throw new Error('Malformed live Cell response.');
   const { output, data } = response.cell;
   const cell = rpc.cellOutputTo(output);
   const encoded = rpc.cellOutputFrom(cell);

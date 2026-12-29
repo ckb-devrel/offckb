@@ -287,6 +287,10 @@ try {
   const status = await contract('status');
   assert.equal(status.records[0].reason, 'cell_spent');
   assert(!json(recordPath).devnet[file]);
+  const successor = await contract('import', file, '--out-point', upgrade.txHash + ':0');
+  assert.equal(successor.records[0].usable, true);
+  assert.equal(json(recordPath).devnet[file].cellDeps[0].cellDep.outPoint.txHash, upgrade.txHash);
+  assert.equal((await contract('history', file)).records[0].versions.length, 2);
   const folder = path.join(project, 'managed');
   const options = ['--output', folder];
   await contract('import', 'counter', '--out-point', upgrade.txHash + ':0', '--artifact', file, ...options);
@@ -314,6 +318,9 @@ try {
   const recovered = await contract('status', ...options);
   assert.equal(recovered.records[0].txHash, changed.txHash);
   assert.equal(recovered.records[0].usable, true);
+  const alreadyConfirmed = await contract('retry', 'counter', '--approve', changed.approvalDigest, ...options);
+  assert.equal(alreadyConfirmed.records[0].status, 'confirmed');
+  assert.equal(alreadyConfirmed.records[0].txHash, changed.txHash);
   assert.equal(json(managedScripts).devnet.counter.codeHash, changed.typeId);
   assert.equal(json(managedScripts).devnet.counter.cellDeps[0].cellDep.outPoint.txHash, changed.txHash);
   assert.equal((await contract('history', 'counter', ...options)).records[0].versions.length, 2);
