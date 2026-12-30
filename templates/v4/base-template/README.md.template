@@ -159,9 +159,22 @@ Note that you can change the `run deploy` to `run deploy:debug` to deploy the de
 - `--privkey-file <file>` - Dedicated Testnet signing key. Mainnet requires the separate `offckb contract prepare`, `review`, `sign` and `submit` commands.
 - `--type-id` - Enable upgradable type ID for contract updates
 
+### After a Devnet reset
+
+Keep the previous directory for its history. Pick a new output directory and run deployment and tests from the project root with the same setting. Regenerate the shared system scripts if you changed the chain specification.
+
+```sh
+export OFFCKB_DEPLOYMENT_DIR=deployment-devnet-2
+offckb system-scripts --output deployment/system-scripts.json
+{{PACKAGE_MANAGER}} run deploy -- --network devnet
+{{PACKAGE_MANAGER}} run test
+```
+
+PowerShell users can set `$env:OFFCKB_DEPLOYMENT_DIR = "deployment-devnet-2"`. The deploy script also accepts `--output <directory>` for a single run. Set `OFFCKB_DEPLOYMENT_DIR` to that directory for tests. Test clients continue to load system scripts from `deployment/system-scripts.json`. Clear the override before returning to another network. Keep signed deployment journals private.
+
 ### Deployment Artifacts
 
-After successful deployment, artifacts are saved to the `deployment/` directory:
+By default, deployment writes the following files under `deployment/`.
 - `deployment/scripts.json` - Contract script information
 - `deployment/<network>/<contract>/deployment.toml` - Deployment configuration
 - `deployment/<network>/<contract>/migrations/` - Migration history

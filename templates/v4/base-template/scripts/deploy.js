@@ -7,7 +7,7 @@
  *
  * Fixed parameters:
  * - target: dist/ (where all built contracts are located)
- * - output: deployment/ (where deployment artifacts are saved)
+ * - output defaults to deployment/ and follows OFFCKB_DEPLOYMENT_DIR or --output
  *
  * Command line arguments accepted:
  * - --network: Network to deploy to (devnet, testnet) - defaults to devnet
@@ -41,6 +41,7 @@ function parseDeployArgs() {
     args,
     options: {
       network: { type: 'string', default: 'devnet' },
+      output: { type: 'string', short: 'o' },
       privkey: { type: 'string' },
       'privkey-file': { type: 'string' },
       'type-id': { type: 'boolean', short: 't' },
@@ -55,11 +56,15 @@ function parseDeployArgs() {
 function main() {
   // Fixed parameters for the template project
   const TARGET = 'dist';
-  const OUTPUT = 'deployment';
 
   // Parse command line arguments
   const options = parseDeployArgs();
   const NETWORK = options.network;
+  const OUTPUT = options.output ?? process.env.OFFCKB_DEPLOYMENT_DIR ?? 'deployment';
+  if (!OUTPUT.trim() || OUTPUT.startsWith('-')) throw new Error('Expected a deployment directory.');
+  // cmd.exe handles Windows npm shims. Keep shell syntax out of its arguments.
+  if (process.platform === 'win32' && !/^[a-zA-Z0-9._/\\:-]+$/.test(OUTPUT))
+    throw new Error('Use a simple output path on Windows, for example deployment-devnet-2.');
   const PRIVKEY = options.privkey;
   const TYPE_ID = options['type-id'];
   const YES = options.yes;
@@ -103,7 +108,7 @@ function main() {
   const env = { ...process.env };
   if (PRIVKEY) env.OFFCKB_PRIVATE_KEY = PRIVKEY;
   if (options['privkey-file']) {
-    // Windows npm shims require cmd.exe. Only fixed arguments reach the shell.
+    // Windows npm shims require cmd.exe. Only validated arguments reach the shell.
     if (process.platform === 'win32') {
       const key = fs.readFileSync(options['privkey-file'], 'utf8').trim();
       if (!key) throw new Error('Empty private key file.');
@@ -141,7 +146,7 @@ function main() {
       console.log(`📁 Deployment artifacts saved to: ${OUTPUT}/`);
       console.log('');
       console.log('💡 Next steps:');
-      console.log('   - Check the deployment artifacts in the deployment/ folder');
+      console.log(`   - Check the deployment artifacts in ${OUTPUT}/`);
       console.log('   - Run your tests to use the deployed contract scripts');
       process.exit(0);
     } else {

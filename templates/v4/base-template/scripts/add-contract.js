@@ -179,7 +179,11 @@ describe('${contractName} contract', () => {
     const devnetTestTemplate =
       language === 'typescript'
         ? `import { hexFrom, ccc, hashTypeToBytes } from "@ckb-ccc/core";
-import scripts from "../deployment/scripts.json";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+const scripts: { devnet: Record<string, ccc.ScriptInfo> } = JSON.parse(
+  readFileSync(resolve(process.env.OFFCKB_DEPLOYMENT_DIR || "deployment", "scripts.json"), "utf8"),
+);
 import systemScripts from "../deployment/system-scripts.json";
 import { buildClient, buildSigner } from "./helper";
 
@@ -235,7 +239,11 @@ describe("${contractName} contract", () => {
   });
 });`
         : `const { hexFrom, ccc, hashTypeToBytes } = require("@ckb-ccc/core");
-const scripts = require("../deployment/scripts.json");
+const scripts = JSON.parse(
+  require("node:fs").readFileSync(
+    require("node:path").resolve(process.env.OFFCKB_DEPLOYMENT_DIR || "deployment", "scripts.json"), "utf8"
+  )
+);
 const systemScripts = require("../deployment/system-scripts.json");
 const { buildClient, buildSigner } = require("./helper");
 

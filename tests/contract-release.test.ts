@@ -616,3 +616,233 @@ it('does not persist legacy imports when the upgrade signer fails preflight', as
   expect(fs.existsSync(path.join(root, 'scripts.json'))).toBe(false);
   expect(state.attempts).toBe(0);
 });
+
+it.each(['spent', 'pending', 'promoted'])(
+  'keeps an interrupted split export quarantined after a %s first record',
+  async (first) => {
+    const { ws, chain, plan, tx, state } = await pendingFixture();
+    state.committed = first !== 'pending';
+    state.spent = first === 'spent';
+    const pending = ws.entries(chain.network)[0];
+    const second = { ...structuredClone(pending), id: 'second', exportKey: 'second.bc', file: 'second.bc' };
+    second.pending = undefined;
+    second.versions.push({
+      file: second.file,
+      lock: plan.controlLock,
+      blockHash: hash('ab'),
+      height: '0x1',
+      migration: '2025-02-01-000000.json',
+      receipt: {
+        name: second.exportKey,
+        tx_hash: hash('55'),
+        index: 0,
+        data_hash: plan.artifact.dataHash,
+        occupied_capacity: 123,
+      },
+    });
+    ws.journal.contracts.push(second);
+    ws.save();
+    const stale = {
+      ...ws.scripts.testnet['second.bc'],
+      cellDeps: [{ cellDep: { outPoint: { txHash: tx.hash(), index: 0 }, depType: 'code' } }],
+    };
+    fs.writeFileSync(ws.file('scripts.json'), JSON.stringify({ testnet: { 'counter.bc': stale } }));
+    const rpcCall = request.getMockImplementation()!;
+    request.mockImplementation(async (u, m, p) => {
+      if (m === 'get_transaction' && p[0] === hash('55')) throw Error('offline');
+      return rpcCall(u, m, p);
+    });
+    await expect(reconcile(new Workspace(root), chain)).rejects.toThrow('offline');
+    const partial = new Workspace(root);
+    expect(partial.splitExport).toBe(true);
+    expect(JSON.parse(fs.readFileSync(ws.file('scripts.json'), 'utf8')).testnet).toEqual({});
+    expect(
+      JSON.parse(fs.readFileSync(ws.file('deployments-status.json'), 'utf8')).contracts.every(
+        (s: { usable: boolean }) => !s.usable,
+      ),
+    ).toBe(true);
+    request.mockImplementation(async (u, m, p) =>
+      m === 'get_transaction' && p[0] === hash('55') ? null : rpcCall(u, m, p),
+    );
+    await reconcile(partial, chain);
+    const completed = new Workspace(root);
+    expect(completed.splitExport).toBe(false);
+    expect(!!completed.scripts.testnet['counter.bc']).toBe(first === 'promoted');
+    expect(completed.scripts.testnet['second.bc']).toBeUndefined();
+  },
+);
+
+it('recovers a reorged external successor only with a conflicting spend and a live verified predecessor', async () => {
+  const { chain, state, plan, tx } = await fixture();
+  const ws = new Workspace(root);
+  state.committed = true;
+  await importVersion(ws, chain, 'counter', undefined, { txHash: plan.txHash, index: 0 }, 'dist/prior.bc');
+  const external = tx.clone();
+  external.inputs[0].previousOutput.txHash = hash('54');
+  external.inputs.push(ccc.CellInput.from({ previousOutput: { txHash: plan.txHash, index: 0 } }));
+  const conflict = external.clone();
+  conflict.inputs.pop();
+  const normal = request.getMockImplementation()!;
+  let rolledBack = false;
+  request.mockImplementation(async (u, m, p) => {
+    if (m === 'get_transaction' && p[0] === external.hash()) return rolledBack ? null : txResponse(external);
+    if (m === 'get_transaction' && p[0] === conflict.hash()) return txResponse(conflict);
+    if (m === 'get_live_cell' && (p[0] as { tx_hash: string }).tx_hash === external.hash())
+      return {
+        status: 'live',
+        cell: {
+          output: rpc.cellOutputFrom(external.outputs[0]),
+          data: { content: external.outputsData[0], hash: plan.artifact.dataHash },
+        },
+      };
+    return normal(u, m, p);
+  });
+  state.spent = true;
+  await importVersion(ws, chain, 'counter', undefined, { txHash: external.hash(), index: 0 }, 'dist/next.bc');
+  const orphan = ws.entries(chain.network)[0].versions[1];
+  rolledBack = true;
+  expect((await reconcile(ws, chain))[0].reason).toBe('reorg_rollback');
+  const disk = new Workspace(root);
+  const restore = (hash: string) => recoverConflict(disk, chain, 'counter', external.hash(), hash);
+  await expect(restore(hash('55'))).rejects.toThrow('different transaction');
+  await expect(restore(conflict.hash())).rejects.toThrow('live predecessor');
+  state.spent = false;
+  const restored = await restore(conflict.hash());
+  expect(restored).toMatchObject({ usable: true, txHash: plan.txHash, artifact: 'dist/prior.bc' });
+  const directory = path.join(root, chain.network, 'counter');
+  expect(fs.readdirSync(path.join(directory, 'migrations'))).toHaveLength(1);
+  expect(fs.existsSync(path.join(directory, 'orphaned', external.hash(), orphan.migration))).toBe(true);
+  expect(fs.readFileSync(path.join(directory, 'deployment.toml'), 'utf8')).toContain('dist/prior.bc');
+  expect(disk.entries(chain.network)[0].conflicts?.[0].rolledBack?.receipt.tx_hash).toBe(external.hash());
+});
+
+it('keeps a historical plain predecessor unavailable when another ID owns it', async () => {
+  const { chain, state, plan, tx, signature } = await fixture(Network.testnet, false);
+  const prior = tx.clone();
+  prior.inputs[0].previousOutput.txHash = hash('65');
+  const conflict = tx.clone();
+  conflict.outputs[1].capacity -= BigInt(1);
+  const normal = request.getMockImplementation()!;
+  request.mockImplementation(async (u, m, p) => {
+    if (m === 'get_transaction' && p[0] === prior.hash()) return txResponse(prior);
+    if (m === 'get_transaction' && p[0] === conflict.hash()) return txResponse(conflict);
+    return normal(u, m, p);
+  });
+  const ws = new Workspace(root);
+  const point = { txHash: prior.hash(), index: 0 };
+  await importVersion(ws, chain, 'counter', undefined, point, 'dist/old.bc', 'counter.bc');
+  await publish(ws, chain, plan, signature, true);
+  await importVersion(ws, chain, 'another', undefined, point, 'dist/other.bc');
+  state.committed = false;
+  await expect(recoverConflict(ws, chain, 'counter', plan.approvalDigest, conflict.hash())).rejects.toThrow('another');
+  const disk = new Workspace(root);
+  expect(disk.scripts.testnet['counter.bc']).toBeUndefined();
+  expect(disk.scripts.testnet.another?.cellDeps[0].cellDep.outPoint.txHash).toBe(prior.hash());
+  expect(disk.entries(chain.network)[0].unavailable).toBe('ownership_conflict');
+});
+
+it('rejects rebinds to another contract path before changing either TOML or history', async () => {
+  const { chain, plan, state } = await fixture();
+  state.committed = true;
+  const ws = new Workspace(root);
+  const point = { txHash: plan.txHash, index: 0 };
+  const entry = await importVersion(ws, chain, 'counter', undefined, point, 'dist/a.bc');
+  const other = structuredClone(entry);
+  other.id = other.exportKey = 'other';
+  other.file = 'dist/b.bc';
+  ws.journal.contracts.push(other);
+  ws.save();
+  const toml = path.join(root, chain.network, 'counter', 'deployment.toml');
+  const before = fs.readFileSync(toml);
+  await expect(importVersion(ws, chain, 'counter', undefined, point, 'dist/./b.bc')).rejects.toThrow(
+    'artifact belongs',
+  );
+  expect(fs.readFileSync(toml)).toEqual(before);
+  expect(new Workspace(root).entries(chain.network).map((c) => c.file)).toEqual(['dist/a.bc', 'dist/b.bc']);
+});
+
+it('persists refreshed availability and an unchanged explicit rename without signing', async () => {
+  const { chain, plan, state, ws } = await pendingFixture();
+  state.committed = true;
+  await reconcile(ws, chain);
+  state.canonical = false;
+  await reconcile(ws, chain);
+  state.canonical = true;
+  const file = path.join(root, 'same.bc');
+  fs.writeFileSync(file, 'test artifact');
+  jest.spyOn(chainModule, 'deploymentChain').mockResolvedValue(chain);
+  const sign = jest.fn();
+  jest
+    .spyOn(toolModule, 'withDeployTool')
+    .mockImplementation(async (_, cb) =>
+      cb({ ...chain, sign, identity: plan.plugin } as unknown as toolModule.DeployTool),
+    );
+  const result = await runDeployments(
+    [file],
+    'upgrade',
+    { network: chain.network, output: root, id: 'counter' },
+    hash('17'),
+    new Set(),
+  );
+  expect(result.releases[0].status).toBe('unchanged');
+  const disk = new Workspace(root);
+  expect(disk.scripts.testnet['counter.bc']?.codeHash).toBe(plan.typeId);
+  expect(disk.entries(chain.network)[0].file).toMatch(/same\.bc$/);
+  expect(disk.entries(chain.network)[0].versions).toHaveLength(1);
+  expect(fs.readFileSync(path.join(root, chain.network, 'counter.bc', 'deployment.toml'), 'utf8')).toContain('same.bc');
+  expect(sign).not.toHaveBeenCalled();
+});
+
+it('preserves a local file rebind when an approved transaction is replayed after a reorg', async () => {
+  const { chain, state, plan, ws } = await pendingFixture();
+  state.committed = true;
+  await reconcile(ws, chain);
+  await importVersion(ws, chain, 'counter', undefined, { txHash: plan.txHash, index: 0 }, 'dist/rebound.bc');
+  state.committed = false;
+  await reconcile(ws, chain);
+  await retryRelease(new Workspace(root), chain, 'counter', plan.approvalDigest);
+  const item = new Workspace(root).entries(chain.network)[0];
+  expect(item.replay?.plan.artifact.file).toBe(plan.artifact.file);
+  expect(item.versions[0].file).toBe('dist/rebound.bc');
+  expect(item.file).toBe('dist/rebound.bc');
+  expect(fs.readFileSync(path.join(root, chain.network, 'counter.bc', 'deployment.toml'), 'utf8')).toContain(
+    'dist/rebound.bc',
+  );
+});
+
+it('permits reviewed deployment over an explicitly verified spent plain legacy receipt', async () => {
+  const { chain, state, plan, signature, tx } = await fixture(Network.mainnet, false);
+  const prior = tx.clone();
+  prior.inputs[0].previousOutput.txHash = hash('65');
+  const point = { txHash: prior.hash(), index: 0 };
+  const receipt = {
+    name: plan.name,
+    tx_hash: point.txHash,
+    index: 0,
+    data_hash: plan.artifact.dataHash,
+    occupied_capacity: 10,
+  };
+  const normal = request.getMockImplementation()!;
+  request.mockImplementation(async (u, m, p) => {
+    if (m === 'get_transaction' && p[0] === prior.hash()) return txResponse(prior);
+    return normal(u, m, p);
+  });
+  state.spent = true;
+  const ws = new Workspace(root);
+  await expect(importVersion(ws, chain, plan.contractId, undefined, point, '')).rejects.toThrow('confirmed live Cell');
+  const entry = await importVersion(ws, chain, plan.contractId, receipt, point, 'dist/old.bc');
+  expect(entry.unavailable).toBe('cell_spent');
+  expect(ws.scripts.mainnet[plan.name]).toBeUndefined();
+  expect((await publish(ws, chain, plan, signature, true)).status).toBe('pending');
+  expect(entry.versions).toHaveLength(1);
+});
+
+it('treats an inherited object property as an unused export key', async () => {
+  const { plan, chain } = await fixture();
+  const file = path.join(root, 'toString');
+  fs.writeFileSync(file, Buffer.from([0x7f, 0x45, 0x4c, 0x46, 1]));
+  jest.spyOn(toolModule, 'withDeployTool').mockRejectedValue(new Error('reached generator'));
+  await expect(
+    preview('deploy', file, { network: chain.network, output: root, from: plan.fromAddress }, new Set()),
+  ).rejects.toThrow('reached generator');
+});

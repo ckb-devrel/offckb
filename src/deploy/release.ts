@@ -49,7 +49,7 @@ async function checkedVersion(
   hash: string,
   index: number,
   file: string,
-): Promise<{ version: Version; spent: boolean } | null> {
+): Promise<{ version: Version; spent: boolean; transaction: Plan['transaction'] } | null> {
   const verified = await confirmed(chain, hash);
   if (!verified) return null;
   const { tx, blockHash, height } = verified;
@@ -75,6 +75,7 @@ async function checkedVersion(
   const size = BigInt(ccc.bytesFrom(data).length);
   return {
     spent,
+    transaction: { ...rpc.transactionFrom(tx), witnesses: [] },
     version: {
       blockHash,
       height,
@@ -122,19 +123,19 @@ function assertOwnership(ws: Workspace, entry: RecordEntry, hash: string, index:
     (txHash === hash && i === index) || (!!typeId && typeId === type);
   for (const other of ws.entries(entry.network)) {
     if (other === entry) continue;
-    const receipt = latest(other)?.receipt;
+    const receipt = other.unavailable === 'ownership_conflict' ? undefined : latest(other)?.receipt;
     const plan = other.pending?.plan;
     if (
       (receipt && matches(receipt.tx_hash, receipt.index, receipt.type_id)) ||
       (plan && matches(plan.txHash, 0, plan.typeId))
     )
-      throw new Error('Cell or Type ID is already tracked by another contract.');
+      throw new Error('Cell or Type ID is already tracked by another contract (' + other.id + ').');
   }
-  for (const [name, script] of Object.entries(ws.scripts[entry.network])) {
+  for (const [name, script] of Object.entries(ws.legacyScripts(entry.network))) {
     if (name === entry.exportKey) continue;
     const point = script?.cellDeps?.[0]?.cellDep?.outPoint;
     if (point && matches(point.txHash, Number(point.index), script?.hashType === 'type' ? script.codeHash : null))
-      throw new Error('Cell already has an export key. Import its original migration.');
+      throw new Error('Cell already has an export key (' + name + '). Import its original migration.');
   }
 }
 
@@ -143,6 +144,8 @@ function promote(ws: Workspace, c: RecordEntry, version: Version, spent: boolean
   assertOwnership(ws, c, r.tx_hash, r.index, r.type_id);
   const active = latest(c);
   const replay = active && sameReceipt(active.receipt, r);
+  if (replay) version.file = c.file;
+  ws.assertArtifact(c.network, c.id, version.file);
   version.migration = replay ? active.migration : migrationFile(ws, c, version);
   ws.writeVersion(c, version);
   c.file = version.file;
@@ -180,6 +183,10 @@ export async function refreshEntry(ws: Workspace, chain: DeployChain, entry: Rec
     entry.unavailable = 'chain_changed';
     return;
   }
+  if (entry.archivePending) {
+    ws.archiveRollback(entry);
+    ws.save();
+  }
   const plan = entry.pending?.plan;
   const active = latest(entry);
   const hash = plan?.txHash ?? active?.receipt.tx_hash;
@@ -210,6 +217,17 @@ export async function refreshEntry(ws: Workspace, chain: DeployChain, entry: Rec
   } else if (active) {
     if (!sameReceipt(active.receipt, v.receipt) || !rpc.scriptTo(active.lock).eq(rpc.scriptTo(v.lock)))
       throw new Error('Confirmed deployment differs from local records.');
+    if (!spent) {
+      try {
+        assertOwnership(ws, entry, v.receipt.tx_hash, v.receipt.index, v.receipt.type_id);
+        ws.assertArtifact(entry.network, entry.id, entry.file);
+      } catch (e) {
+        entry.unavailable = 'ownership_conflict';
+        ws.save();
+        throw e;
+      }
+      if (entry.unavailable) ws.writeVersion(entry, active);
+    }
     active.height = v.height;
     active.blockHash = v.blockHash;
     entry.unavailable = spent ? 'cell_spent' : undefined;
@@ -217,20 +235,28 @@ export async function refreshEntry(ws: Workspace, chain: DeployChain, entry: Rec
 }
 
 export async function reconcile(ws: Workspace, chain: DeployChain) {
-  if (ws.splitExport) logger.warn('split_export: repairing deployment exports from the journal and live Cells.');
+  if (ws.repairing(chain.network)) {
+    logger.warn('split_export: repairing deployment exports from the journal and live Cells.');
+    // Withdraw stale/pending keys before the first fallible RPC. Even saves
+    // during promotion keep the network hidden until the full pass succeeds.
+    ws.save();
+  }
   const entries = ws.entries(chain.network);
   // Persist each verified withdrawal before another RPC can fail. Keep the
   // original RPC error visible, and leave unchecked records untouched.
   for (const entry of entries) {
     const before = entry.unavailable;
     await refreshEntry(ws, chain, entry);
-    if (entry.unavailable && (ws.splitExport || before !== entry.unavailable)) ws.save();
+    if (entry.unavailable && before !== entry.unavailable) ws.save();
   }
-  const scripts = ws.scripts[chain.network];
+  const scripts = ws.legacyScripts(chain.network);
   for (const [name, script] of Object.entries(scripts)) {
     if (entries.some((c) => c.exportKey === name)) continue;
     const dep = script?.cellDeps?.[0]?.cellDep;
-    if (!script || !dep || dep.depType !== 'code' || script.cellDeps.length !== 1) continue;
+    if (!script || !dep || dep.depType !== 'code' || script.cellDeps.length !== 1) {
+      if (ws.repairing(chain.network)) throw new Error('Cannot verify legacy export ' + name + ' during split repair.');
+      continue;
+    }
     try {
       const live = await readLiveCell(chain.rpcUrl, ccc.OutPoint.from(dep.outPoint));
       if (
@@ -244,6 +270,7 @@ export async function reconcile(ws: Workspace, chain: DeployChain) {
     delete scripts[name];
     ws.save();
   }
+  ws.finishRepair(chain.network);
   ws.save();
   return entries.map((c) => ws.summary(c));
 }
@@ -276,6 +303,8 @@ export async function stageImport(
 ) {
   const entry = ws.lookup(chain.network, id, key);
   if (entry?.pending) throw new Error('Resolve the pending transaction before importing.');
+  ws.assertArtifact(chain.network, id, file);
+  if (entry?.archivePending) throw new Error('Run contract status to finish rollback recovery.');
   const result = await checkedVersion(chain, key, point.txHash, point.index, file);
   if (
     !result ||
@@ -314,6 +343,11 @@ export async function stageImport(
     version,
     commit() {
       if (managed) candidate.managed = true;
+      if (
+        version.receipt.type_id &&
+        (!current || !sameReceipt(current.receipt, version.receipt) || !current.approvalDigest)
+      )
+        (candidate.importedTransactions ??= {})[version.receipt.tx_hash] = result.transaction;
       if (current && sameReceipt(current.receipt, version.receipt)) {
         const refreshed = {
           ...current,
@@ -321,9 +355,8 @@ export async function stageImport(
           height: version.height,
           file: file || candidate.file,
         };
-        ws.writeVersion(candidate, refreshed);
+        ws.rebind(candidate, refreshed.file);
         Object.assign(current, refreshed);
-        candidate.file = refreshed.file;
         delete candidate.unavailable;
         ws.save();
       } else {
@@ -346,11 +379,12 @@ export async function importVersion(
   key?: string,
   managed = true,
 ) {
-  return (await stageImport(ws, chain, id, receipt, point, file, key, managed)).commit();
+  return (await stageImport(ws, chain, id, receipt, point, file, key, managed, !!receipt && !receipt.type_id)).commit();
 }
 
 export function assertCurrent(entry: RecordEntry | undefined, chain: DeployChain, plainDeploy = false) {
   if (!entry) return;
+  if (entry.archivePending) throw new Error('Run contract status to finish rollback recovery.');
   if (entry.pending) throw new Error('Deployment pending. Check contract status before deploying again.');
   const current = latest(entry);
   const replaceable = plainDeploy && entry.unavailable === 'cell_spent' && current && !current.receipt.type_id;
@@ -390,30 +424,61 @@ export async function recoverConflict(
 ) {
   const entry = ws.entries(chain.network).find((c) => c.id === id);
   if (!entry) throw new Error('Unknown contract ID.');
-  const { plan, attempts } = approvedRelease(entry, chain, approve);
-  if (!/^0x[0-9a-f]{64}$/.test(conflictingTx) || conflictingTx === plan.txHash)
+  ws.requireReconciled(chain.network);
+  if (!sameChain(entry, chain)) throw new Error('Deployment belongs to a different chain.');
+  if (entry.archivePending) throw new Error('Run contract status to finish rollback recovery.');
+  const current = latest(entry);
+  const source = current && entry.importedTransactions?.[current.receipt.tx_hash];
+  const imported = !entry.pending && !entry.replay && source ? current : undefined;
+  const release = imported ? undefined : approvedRelease(entry, chain, approve);
+  const txHash = imported?.receipt.tx_hash ?? release!.plan.txHash;
+  if (imported && approve !== txHash) throw new Error('Approve the exact orphaned imported transaction hash.');
+  if (imported && rpc.transactionTo(source!).hash() !== txHash)
+    throw new Error('Imported transaction does not match its hash.');
+  const inputs = imported ? source!.inputs : release!.plan.transaction.inputs;
+  if (!/^0x[0-9a-f]{64}$/.test(conflictingTx) || conflictingTx === txHash)
     throw new Error('Specify a distinct conflicting transaction hash.');
   await chain.verify();
   const evidence = await confirmed(chain, conflictingTx);
   if (
     !evidence ||
-    !evidence.tx.inputs.some((i) =>
-      plan.transaction.inputs.some((p) => i.previousOutput.eq(rpc.outPointTo(p.previous_output))),
-    )
+    !evidence.tx.inputs.some((i) => inputs.some((p) => i.previousOutput.eq(rpc.outPointTo(p.previous_output))))
   )
     throw new Error('No confirmed transaction spending an approved input.');
-  const original = await callJsonRpc(chain.rpcUrl, 'get_transaction', [plan.txHash]);
+  const original = await callJsonRpc(chain.rpcUrl, 'get_transaction', [txHash]);
   if (original !== null && !['unknown', 'rejected'].includes(original?.tx_status?.status))
     throw new Error('The original transaction may still be active.');
+  if (imported) {
+    const prior = entry.versions.at(-2);
+    if (
+      !prior ||
+      !prior.receipt.type_id ||
+      prior.receipt.type_id !== imported.receipt.type_id ||
+      !rpc.scriptTo(prior.lock).eq(rpc.scriptTo(imported.lock))
+    )
+      throw new Error('No matching Type ID predecessor.');
+    const live = await checkedVersion(chain, entry.exportKey, prior.receipt.tx_hash, prior.receipt.index, prior.file);
+    if (
+      !live ||
+      live.spent ||
+      !sameReceipt(prior.receipt, live.version.receipt) ||
+      !rpc.scriptTo(prior.lock).eq(rpc.scriptTo(live.version.lock))
+    )
+      throw new Error('Expected a confirmed live predecessor with the same lock and Type ID.');
+  }
   await chain.verify();
   if ((await callJsonRpc(chain.rpcUrl, 'get_block_hash', [evidence.height])) !== evidence.blockHash)
     throw new Error('Conflicting transaction is no longer canonical.');
-  const rolledBack = latest(entry)?.receipt.tx_hash === plan.txHash ? entry.versions.pop() : undefined;
-  if (rolledBack) delete entry.replay;
+  const rolledBack = current?.receipt.tx_hash === txHash ? entry.versions.pop() : undefined;
+  if (rolledBack) {
+    delete entry.replay;
+    entry.file = latest(entry)?.file ?? entry.file;
+    entry.archivePending = true;
+  }
   (entry.conflicts ??= []).push({
-    txHash: plan.txHash,
+    txHash,
     approvalDigest: approve,
-    attempts,
+    attempts: release?.attempts ?? 0,
     conflictingTx,
     blockHash: evidence.blockHash,
     rolledBack,
@@ -477,6 +542,8 @@ export async function publish(
     )
       throw new Error('An input is reserved by another pending deployment.');
   }
+  const localFile = entry && latest(entry)?.receipt.tx_hash === plan.txHash ? entry.file : plan.artifact.file;
+  ws.assertArtifact(chain.network, plan.contractId, localFile);
   const tx = await checkSubmission(chain, plan, signature);
   const candidate = entry ?? newEntry(chain, plan.contractId, plan.name, plan.artifact.file, managed);
   assertOwnership(ws, candidate, plan.txHash, 0, plan.typeId);

@@ -388,7 +388,7 @@ try {
     const key = path.join(project, 'test.key');
     const { stdout, stderr } = await promisify(execFile)(
       process.execPath,
-      ['deploy.mjs', '--', '--network', 'devnet', '--yes', '--privkey-file', key],
+      ['deploy.mjs', '--', '--network', 'devnet', '--yes', '--privkey-file', key, '--output', 'deployment-devnet-2'],
       {
         cwd: app,
         env: { ...env, PATH: app + path.delimiter + env.PATH, LOCAL_NODE: process.execPath, LOCAL_CLI: cli },
@@ -396,7 +396,8 @@ try {
       },
     );
     assert(!(stdout + stderr).includes(read(key).trim()));
-    const scripts = json(path.join(app, 'deployment', 'scripts.json')).devnet;
+    assert(!fs.existsSync(path.join(app, 'deployment')));
+    const scripts = json(path.join(app, 'deployment-devnet-2', 'scripts.json')).devnet;
     for (const [name, data] of Object.entries(files)) {
       assert.equal(scripts[name].dataHash, ccc.hashCkb(data));
       assert.equal(scripts[name].hashType, 'data2');

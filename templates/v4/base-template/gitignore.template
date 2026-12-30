@@ -35,6 +35,11 @@ Thumbs.db
 *.swp
 *.swo
 
+# Local deployment journals may contain signed transactions
+**/deployments.json
+**/deployments-status.json
+**/.offckb-deploy.lock*
+
 # Temporary files
 *.tmp
 *.temp

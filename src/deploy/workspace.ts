@@ -10,7 +10,7 @@ import { getScriptInfoFrom } from '../scripts/util';
 import { isProcessAlive } from '../util/daemon';
 import { safeName, sha256 } from './identity';
 import { deploymentRecipeFromJson, getFormattedMigrationDate } from './migration';
-import { deploymentToml } from './toml';
+import { deploymentToml, tryRealpathNative, deploymentArtifactPath } from './toml';
 import { Plan, Receipt } from './prepare';
 import { Signature } from './sign';
 
@@ -42,6 +42,9 @@ export interface RecordEntry {
   // Keep the latest approved transaction private so an explicit retry can
   // recover it after a reorg. Never copy signed packages into status/history.
   replay?: Submission;
+  // Store the verified external transaction without witnesses so that later
+  // conflict evidence can be checked against the exact imported hash.
+  importedTransactions?: Record<string, Plan['transaction']>;
   conflicts?: {
     txHash: string;
     approvalDigest: string;
@@ -50,12 +53,16 @@ export interface RecordEntry {
     blockHash: string;
     rolledBack?: Version;
   }[];
+  archivePending?: boolean;
   unavailable?: string;
 }
 interface Journal {
   schema: 1;
   generation: number;
   contracts: RecordEntry[];
+  // Unmanaged exports survive interrupted repair here. While a network is in
+  // this map its entire public projection stays empty until all reads succeed.
+  unverified?: Partial<NetworkMyScripts>;
 }
 
 function atomic(file: string, body: string) {
@@ -120,7 +127,18 @@ export function nextMigration(dir: string) {
 export class Workspace {
   journal: Journal;
   scripts: NetworkMyScripts;
-  splitExport: boolean;
+  get splitExport() {
+    return !!Object.keys(this.journal.unverified ?? {}).length;
+  }
+  repairing(network: Network) {
+    return !!this.journal.unverified?.[network];
+  }
+  requireReconciled(network: Network) {
+    if (this.repairing(network))
+      throw new Error(
+        'split_export: run contract status --network ' + network + ' before modifying deployment records.',
+      );
+  }
   constructor(readonly root: string) {
     this.journal = load(this.file('deployments.json'), { schema: 1, generation: 0, contracts: [] });
     if (
@@ -137,17 +155,52 @@ export class Workspace {
     }
     const file = this.file('scripts.json');
     this.scripts = load(file, { devnet: {}, testnet: {}, mainnet: {} });
-    for (const net of Object.values(Network)) this.scripts[net] ??= {};
+    for (const net of Object.values(Network))
+      this.scripts[net] = Object.assign(Object.create(null), this.scripts[net] ?? {});
     const status = load<{ generation: number; scriptsSha256: string } | null>(
       this.file('deployments-status.json'),
       null,
     );
-    this.splitExport =
+    const mismatch =
       !!(this.journal.generation || status) &&
       (!status ||
         status.generation !== this.journal.generation ||
         !fs.existsSync(file) ||
         sha256(fs.readFileSync(file)) !== status.scriptsSha256);
+    for (const net of Object.values(Network)) {
+      const records = this.entries(net);
+      if (mismatch && !this.repairing(net) && (records.length || Object.keys(this.scripts[net]).length)) {
+        const legacy = this.scripts[net];
+        for (const c of records) delete legacy[c.exportKey];
+        (this.journal.unverified ??= {})[net] = legacy;
+      }
+      if (this.repairing(net)) this.scripts[net] = Object.create(null);
+    }
+  }
+  legacyScripts(network: Network) {
+    return this.journal.unverified?.[network] ?? this.scripts[network];
+  }
+  finishRepair(network: Network) {
+    if (!this.journal.unverified?.[network]) return;
+    this.scripts[network] = Object.assign(Object.create(null), this.journal.unverified[network]);
+    delete this.journal.unverified[network];
+  }
+  assertArtifact(network: Network, id: string, file: string) {
+    if (!file) return;
+    const physical = tryRealpathNative(file);
+    const relative = deploymentArtifactPath(file);
+    for (const c of this.entries(network)) {
+      if (c.id === id || c.unavailable === 'ownership_conflict') continue;
+      const pendingFile =
+        c.pending?.plan.txHash === latest(c)?.receipt.tx_hash ? undefined : c.pending?.plan.artifact.file;
+      for (const other of [c.file, pendingFile]) {
+        if (
+          other &&
+          (deploymentArtifactPath(other) === relative || (physical && tryRealpathNative(other) === physical))
+        )
+          throw new Error('This artifact belongs to another deployment (' + c.id + '). Specify its --id.');
+      }
+    }
   }
   file(name: string) {
     return path.join(this.root, name);
@@ -156,6 +209,7 @@ export class Workspace {
     return this.journal.contracts.filter((c) => c.network === network);
   }
   lookup(network: Network, id: string, key: string) {
+    this.requireReconciled(network);
     safeName(id);
     safeName(key);
     if (
@@ -178,8 +232,8 @@ export class Workspace {
       exportKey: entry.exportKey,
       artifact: entry.file,
       status: entry.pending ? 'pending' : entry.unavailable || !current ? 'unavailable' : 'confirmed',
-      usable: !!current && !entry.pending && !entry.unavailable && !this.splitExport,
-      reason: this.splitExport
+      usable: !!current && !entry.pending && !entry.unavailable && !this.repairing(entry.network),
+      reason: this.repairing(entry.network)
         ? 'split_export'
         : (entry.unavailable ??
           (entry.pending
@@ -206,12 +260,12 @@ export class Workspace {
     atomic(this.file('deployments.json'), JSON.stringify(this.journal, null, 2));
     for (const c of contracts) {
       const current = latest(c);
-      if (c.pending || c.unavailable || !current) delete this.scripts[c.network][c.exportKey];
+      if (this.repairing(c.network) || c.pending || c.unavailable || !current)
+        delete this.scripts[c.network][c.exportKey];
       else this.scripts[c.network][c.exportKey] = scriptFor(current.receipt);
     }
     const body = JSON.stringify(this.scripts, null, 2);
     atomic(this.file('scripts.json'), body);
-    this.splitExport = false;
     atomic(
       this.file('deployments-status.json'),
       JSON.stringify(
@@ -219,12 +273,42 @@ export class Workspace {
           schema: 1,
           generation: this.journal.generation,
           scriptsSha256: sha256(body),
+          unverifiedNetworks: Object.keys(this.journal.unverified ?? {}),
           contracts: contracts.map((c) => this.summary(c)),
         },
         null,
         2,
       ),
     );
+  }
+  rebind(c: RecordEntry, file: string) {
+    this.assertArtifact(c.network, c.id, file);
+    const current = latest(c);
+    if (!current) throw new Error('Cannot rebind a deployment without a confirmed version.');
+    this.writeVersion(c, { ...current, file });
+    current.file = c.file = file;
+  }
+  // A crash between journaling a rollback and moving its compatibility files
+  // leaves archivePending set. Repeating this move is safe under the output lock.
+  archiveRollback(c: RecordEntry) {
+    if (!c.archivePending) return;
+    const old = c.conflicts?.at(-1)?.rolledBack;
+    if (!old) throw new Error('Missing rollback receipt.');
+    const dir = folder(this.root, c.network, c.exportKey);
+    const archive = folder(dir, 'orphaned', old.receipt.tx_hash);
+    const file = path.join(folder(dir, 'migrations'), safeName(old.migration));
+    if (fs.existsSync(file)) {
+      const existing = load<{ cell_recipes: Receipt[] }>(file, { cell_recipes: [] }).cell_recipes[0];
+      if (existing?.tx_hash !== old.receipt.tx_hash || existing.index !== old.receipt.index)
+        throw new Error('Conflicting rollback migration.');
+      fs.renameSync(file, path.join(archive, old.migration));
+    }
+    const toml = path.join(dir, 'deployment.toml');
+    if (fs.existsSync(toml)) {
+      if (!fs.lstatSync(toml).isFile()) throw new Error('Expected a regular deployment TOML.');
+      fs.renameSync(toml, path.join(archive, 'deployment.toml'));
+    }
+    delete c.archivePending;
   }
   writeVersion(c: RecordEntry, v: Version) {
     const dir = folder(this.root, c.network, c.exportKey);

@@ -1,5 +1,9 @@
 const { hexFrom, ccc, hashTypeToBytes } = require("@ckb-ccc/core");
-const scripts = require("../deployment/scripts.json");
+const scripts = JSON.parse(
+  require("node:fs").readFileSync(
+    require("node:path").resolve(process.env.OFFCKB_DEPLOYMENT_DIR || "deployment", "scripts.json"), "utf8"
+  )
+);
 const systemScripts = require("../deployment/system-scripts.json");
 const { buildClient, buildSigner } = require("./helper");
 

@@ -9,7 +9,7 @@ import { withDeployTool } from './ckb-cli';
 import { addressForKey, safeName } from './identity';
 import { findReceipt, prepareContract, PrepareOptions, readReceipt, selectContract, Selection } from './prepare';
 import { assertCurrent, stageImport, publish, refreshEntry } from './release';
-import { deploymentArtifactPath, tryRealpathNative } from './toml';
+import { deploymentArtifactPath } from './toml';
 import { signPlan } from './sign';
 import { latest, Workspace, withOutputLock } from './workspace';
 
@@ -26,17 +26,8 @@ function selection(ws: Workspace, action: string, target: string, opt: PrepareOp
   const entry = entries.find((c) => c.id === id);
   const name = entry?.exportKey ?? explicit?.name ?? base;
   ws.lookup(network, id, name);
-  const physical = tryRealpathNative(artifact);
-  const inferName = !(entry && (opt.id || byId));
-  if (
-    entries.some(
-      (c) =>
-        c !== entry &&
-        ((inferName && (c.exportKey === base || c.id === base)) ||
-          c.file === file ||
-          (physical && c.file && tryRealpathNative(c.file) === physical)),
-    )
-  )
+  ws.assertArtifact(network, id, file);
+  if (!(entry && (opt.id || byId)) && entries.some((c) => c !== entry && (c.exportKey === base || c.id === base)))
     throw new Error('This artifact belongs to another deployment. Specify its --id.');
   if (legacy && entry?.managed)
     throw new Error('Use contract upgrade or contract deploy for managed contract ' + entry.id);
@@ -114,7 +105,7 @@ export async function runDeployments(
       let owner;
       if (entry) {
         await refreshEntry(ws, chain, entry);
-        if (entry.unavailable) ws.save();
+        ws.save();
         assertCurrent(entry, chain, !item.typeId);
         owner = latest(entry)?.lock;
       } else {
@@ -154,8 +145,15 @@ export async function runDeployments(
         reserved,
         async (tool) => {
           const plan = await prepareContract(tool, item);
-          if (plan.status === 'unchanged')
+          if (plan.status === 'unchanged') {
+            const entry = ws.lookup(network, item.id, item.name)!;
+            if (entry.file !== item.file || (!legacy && !entry.managed)) {
+              ws.rebind(entry, item.file);
+              if (!legacy) entry.managed = true;
+              ws.save();
+            }
             return { id: item.id, status: plan.status, txHash: plan.previous?.outPoint.tx_hash };
+          }
           logger.info(
             'Prepared ' +
               plan.name +

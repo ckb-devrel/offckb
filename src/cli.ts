@@ -372,7 +372,11 @@ for (const action of ['list', 'status', 'history', 'retry', 'recover']) {
   if (action === 'list') cmd.action((options) => contractRecords(action, undefined, { ...options }));
   else {
     cmd.argument(action === 'status' ? '[id]' : '<id>');
-    if (action === 'retry' || action === 'recover') cmd.requiredOption('--approve <digest>', 'Exact approval digest');
+    if (action === 'retry' || action === 'recover')
+      cmd.requiredOption(
+        '--approve <digest>',
+        action === 'retry' ? 'Exact approval digest' : 'Approval digest or orphaned imported transaction hash',
+      );
     if (action === 'recover')
       cmd.requiredOption('--conflicting-tx <hash>', 'Confirmed transaction spending an approved input');
     cmd.action((id, options) => contractRecords(action, id, { ...options }));
