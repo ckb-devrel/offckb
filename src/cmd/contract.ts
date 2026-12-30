@@ -186,7 +186,10 @@ export async function contractRecords(action: string, id: string | undefined, op
     if (action === 'recover')
       return [await recoverConflict(ws, chain, id!, options.approve!, options.conflictingTx!, options.ancestorApprove)];
     const entries = await reconcile(ws, chain);
-    const filtered = id ? entries.filter((c) => c.id === id || c.txHash === id) : entries;
+    // A retired first attempt is shown in the local summary for diagnostics only.
+    const filtered = id
+      ? entries.filter((c) => c.id === id || (c.txHash === id && (c.status === 'pending' || c.lastConfirmed)))
+      : entries;
     if (id && !filtered.length) {
       const history = await historicalStatus(ws, chain, id);
       if (!history.length) throw new Error('Unknown contract ID or transaction hash.');

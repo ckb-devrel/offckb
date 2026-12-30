@@ -533,6 +533,27 @@ it('requires a sufficiently confirmed conflicting spend before releasing a block
   expect(() => assertCurrent(entry, chain)).not.toThrow();
   expect(disk.scripts.testnet).toEqual({});
   expect(state.attempts).toBe(1);
+
+  // Historical inclusion can change after a conflict, even with no replacement.
+  jest.spyOn(chainModule, 'deploymentChain').mockResolvedValue(chain);
+  for (const committed of [false, true]) {
+    state.committed = committed;
+    await contractRecords('status', plan.txHash, { network: chain.network, output: root });
+    expect(logger.result).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        records: [
+          expect.objectContaining({
+            txHash: plan.txHash,
+            status: 'historical',
+            usable: false,
+            inclusion: committed ? 'confirmed' : 'conflicted',
+            current: expect.objectContaining({ reason: 'input_conflict', usable: false }),
+          }),
+        ],
+      }),
+    );
+  }
+  expect(new Workspace(root).entries(chain.network)[0].versions).toEqual([]);
 });
 
 it('replays the exact approved transaction after rollback without duplicating history', async () => {
@@ -1689,3 +1710,144 @@ it('clears superseded inclusion when a matching reimport verifies the same live 
   );
   expect(disk.summary(refreshed)).toMatchObject({ usable: true, blockHash: hash('ab'), outstandingReplays: [] });
 });
+
+it.each([false, true])(
+  'rechecks the exact historical child before retrying its parent (reconfirmed %s)',
+  async (reconfirmed) => {
+    const parent = await fixture(Network.testnet, false);
+    const { chain } = parent;
+    const ws = new Workspace(root);
+    await publish(ws, chain, parent.plan, parent.signature, true);
+    const parentRpc = request.getMockImplementation()!;
+    const child = await fixture(Network.testnet, false, parent.tx, 'child');
+    await publish(ws, chain, child.plan, child.signature, true);
+    const laterParent = await fixture(Network.testnet, false, hash('67'));
+    await publish(ws, chain, laterParent.plan, laterParent.signature, true);
+    const laterChild = await fixture(Network.testnet, false, hash('68'), 'child');
+    await publish(ws, chain, laterChild.plan, laterChild.signature, true);
+    const [owner, dependent] = ws.entries(chain.network);
+    dependent.versions[0].inclusion = 'superseded';
+    // A third ID has claimed the current parent's file, independently of its older transaction.
+    owner.artifactWithdrawn = true;
+    owner.unavailable = 'artifact_conflict';
+    ws.save();
+    const other = laterChild.tx.clone();
+    other.inputs[0].previousOutput.txHash = hash('69');
+    const normal = request.getMockImplementation()!;
+    request.mockImplementation(async (u, m, p) => {
+      if (m === 'get_transaction') {
+        if (p[0] === other.hash()) return txResponse(other);
+        if (p[0] === child.tx.hash()) return reconfirmed ? txResponse(child.tx) : null;
+        if (p[0] === parent.tx.hash()) return null;
+      }
+      if (m === 'get_live_cell' && (p[0] as { tx_hash: string }).tx_hash === hash('44')) return parentRpc(u, m, p);
+      if (m === 'send_transaction') {
+        expect(p[0]).toEqual(await assemble(parent.plan, parent.signature));
+        return parent.plan.txHash;
+      }
+      return normal(u, m, p);
+    });
+    await importVersion(ws, chain, 'other', undefined, { txHash: other.hash(), index: 0 }, owner.file);
+    request.mockClear();
+    const result = await retryRelease(new Workspace(root), chain, owner.id, parent.plan.approvalDigest);
+    expect(request.mock.calls.filter(([, m]) => m === 'send_transaction')).toHaveLength(reconfirmed ? 0 : 1);
+    if (!reconfirmed) expect(result).toMatchObject({ predecessor: { txHash: parent.tx.hash(), status: 'submitted' } });
+    const disk = new Workspace(root);
+    expect(disk.scripts.testnet[owner.exportKey]).toBeUndefined();
+    expect(disk.scripts.testnet.other?.cellDeps[0].cellDep.outPoint.txHash).toBe(other.hash());
+    expect(disk.scripts.testnet[dependent.exportKey]?.cellDeps[0].cellDep.outPoint.txHash).toBe(laterChild.tx.hash());
+    expect(disk.entries(chain.network)[1].versions[0].inclusion).toBe(reconfirmed ? undefined : 'superseded');
+  },
+);
+
+it('recovers a detached approved transaction while its artifact path belongs to another ID', async () => {
+  const { chain, state, plan, signature, tx } = await fixture(Network.testnet, false);
+  const ws = new Workspace(root);
+  await publish(ws, chain, plan, signature, true);
+  const entry = ws.entries(chain.network)[0];
+  entry.artifactWithdrawn = true;
+  entry.unavailable = 'artifact_conflict';
+  const other = tx.clone();
+  other.inputs[0].previousOutput.txHash = hash('77');
+  const normal = request.getMockImplementation()!;
+  request.mockImplementation(async (u, m, p) =>
+    m === 'get_transaction' && p[0] === other.hash() ? txResponse(other) : normal(u, m, p),
+  );
+  await importVersion(ws, chain, 'other', undefined, { txHash: other.hash(), index: 0 }, entry.file);
+  const toml = path.join(root, chain.network, entry.exportKey, 'deployment.toml');
+  fs.rmSync(toml);
+  state.committed = false;
+  const retry = () => retryRelease(new Workspace(root), chain, entry.id, plan.approvalDigest);
+  expect(await retry()).toMatchObject({ txHash: tx.hash(), usable: false, reason: 'artifact_conflict' });
+  expect(await retry()).toMatchObject({ usable: false, reason: 'artifact_conflict' });
+  expect(state.attempts).toBe(2);
+  expect(fs.existsSync(toml)).toBe(false);
+  const disk = new Workspace(root);
+  expect(disk.entries(chain.network)[0].pending).toBeUndefined();
+  expect(disk.scripts.testnet[plan.name]).toBeUndefined();
+  expect(disk.scripts.testnet.other?.cellDeps[0].cellDep.outPoint.txHash).toBe(other.hash());
+  const rebound = await importVersion(
+    disk,
+    chain,
+    entry.id,
+    undefined,
+    { txHash: tx.hash(), index: 0 },
+    'dist/free.bc',
+  );
+  expect(disk.summary(rebound).usable).toBe(true);
+  expect(fs.readFileSync(toml, 'utf8')).toContain('dist/free.bc');
+});
+
+it('rejects oversized UTF-8 components and unusable export directories before persisting an import', async () => {
+  const { chain, plan, state } = await fixture();
+  state.committed = true;
+  const ws = new Workspace(root);
+  ws.save();
+  const snapshot = () =>
+    ['deployments.json', 'deployments-status.json', 'scripts.json'].map((f) => fs.readFileSync(ws.file(f), 'utf8'));
+  const before = snapshot();
+  const attempt = (key: string) =>
+    withOutputLock(root, async (locked) =>
+      importVersion(locked, chain, 'counter', undefined, { txHash: plan.txHash, index: 0 }, 'dist/counter.bc', key),
+    );
+  await expect(attempt('合约'.repeat(48))).rejects.toThrow('Invalid contract ID');
+  expect(snapshot()).toEqual(before);
+  const blocked = path.join(root, chain.network, 'blocked');
+  fs.mkdirSync(blocked, { recursive: true });
+  fs.writeFileSync(path.join(blocked, 'migrations'), 'occupied');
+  await expect(attempt('blocked')).rejects.toThrow();
+  expect(snapshot()).toEqual(before);
+  expect((await attempt('合约.bc')).exportKey).toBe('合约.bc');
+});
+
+it.each(['name', 'type_id', 'data_hash', 'extra receipt', 'dep group'])(
+  'quarantines inconsistent migration %s until corrected',
+  async (field) => {
+    const { chain, plan, signature } = await fixture(Network.testnet, false);
+    const ws = new Workspace(root);
+    await publish(ws, chain, plan, signature, true);
+    const v = ws.entries(chain.network)[0].versions[0];
+    const file = path.join(root, chain.network, plan.name, 'migrations', v.migration);
+    const broken = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const r = broken.cell_recipes[0];
+    if (field === 'extra receipt') broken.cell_recipes.push(r);
+    else if (field === 'dep group') broken.dep_group_recipes.push(r);
+    else r[field] = field === 'name' ? 'different.bc' : hash('cd');
+    fs.writeFileSync(file, JSON.stringify(broken));
+    const before = fs.readFileSync(ws.file('deployments.json'), 'utf8');
+    await expect(
+      withOutputLock(root, (disk) =>
+        importVersion(disk, chain, plan.contractId, undefined, { txHash: plan.txHash, index: 0 }, 'dist/renamed.bc'),
+      ),
+    ).rejects.toThrow(/migration/);
+    expect(fs.readFileSync(ws.file('deployments.json'), 'utf8')).toBe(before);
+    fs.writeFileSync(ws.file('scripts.json'), '{}');
+    const repair = () => withOutputLock(root, async (disk) => reconcile(disk, chain));
+    await expect(repair()).rejects.toThrow(/migration/);
+    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual(broken);
+    expect(JSON.parse(fs.readFileSync(ws.file('scripts.json'), 'utf8')).testnet).toEqual({});
+    expect(new Workspace(root).repairing(chain.network)).toBe(true);
+    fs.writeFileSync(file, JSON.stringify({ cell_recipes: [{ ...v.receipt, type_id: null }], dep_group_recipes: [] }));
+    expect((await repair())[0].usable).toBe(true);
+  },
+);

@@ -12,7 +12,9 @@ export function safeName(name: string) {
     /[/\\:\x00-\x1f\x7f]/.test(name) ||
     /[. ]$/.test(name) ||
     ['__proto__', 'prototype', 'constructor'].includes(name) ||
-    name.length > 200
+    name.length > 200 ||
+    Buffer.byteLength(name, 'utf8') > 255 ||
+    Buffer.from(name, 'utf8').toString('utf8') !== name
   )
     throw new Error('Invalid contract ID or deployment name');
   return name;

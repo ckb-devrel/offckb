@@ -24,6 +24,16 @@ export interface PrepareOptions {
   from?: string;
 }
 
+export function sameReceipt(a: Receipt, b: Receipt) {
+  return (
+    a.name === b.name &&
+    a.tx_hash === b.tx_hash &&
+    a.index === b.index &&
+    a.data_hash === b.data_hash &&
+    (a.type_id ?? null) === (b.type_id ?? null)
+  );
+}
+
 export function readReceipt(file: string) {
   const stat = fs.statSync(file);
   if (!stat.isFile() || stat.size > 1024 * 1024) throw new Error('Expected a single migration JSON file');

@@ -10,7 +10,7 @@ import { logger } from '../util/logger';
 import { computeDataOccupiedCapacityShannons, computeMinCellCapacityShannons } from './capacity';
 import { DeployChain } from './chain';
 import { safeName } from './identity';
-import { Plan, Receipt, readReceipt, findReceipt } from './prepare';
+import { Plan, Receipt, readReceipt, findReceipt, sameReceipt } from './prepare';
 import { Signature, checkSubmission, assertApproved } from './sign';
 import { readLiveCell, UnavailableCell } from './verify-prepared';
 import { Workspace, OwnershipConflict, RecordEntry, Submission, Version, latest, nextMigration } from './workspace';
@@ -99,15 +99,6 @@ async function checkedVersion(
   };
 }
 
-function sameReceipt(a: Receipt, b: Receipt) {
-  return (
-    a.tx_hash === b.tx_hash &&
-    a.index === b.index &&
-    a.data_hash === b.data_hash &&
-    (a.type_id ?? null) === (b.type_id ?? null)
-  );
-}
-
 function migrationFile(ws: Workspace, entry: RecordEntry, v: Version) {
   const dir = path.join(ws.root, entry.network, entry.exportKey, 'migrations');
   if (fs.existsSync(dir)) {
@@ -116,7 +107,13 @@ function migrationFile(ws: Workspace, entry: RecordEntry, v: Version) {
       .filter((f) => f.endsWith('.json'))
       .sort()
       .pop();
-    if (tail && sameReceipt(readReceipt(path.join(dir, tail)), v.receipt)) return tail;
+    if (tail) {
+      const file = path.join(dir, tail);
+      const receipt = readReceipt(file);
+      if (sameReceipt(receipt, v.receipt)) return tail;
+      if (receipt.tx_hash === v.receipt.tx_hash && receipt.index === v.receipt.index)
+        throw new Error('Conflicting migration file: ' + file);
+    }
   }
   return nextMigration(dir);
 }
@@ -158,15 +155,19 @@ function updateClaims(ws: Workspace, entry: RecordEntry, receipt: Receipt) {
     entry.ownershipWithdrawn = true;
     conflict = error;
   }
+  const pathConflict = updateArtifactClaim(ws, entry);
+  return conflict ?? pathConflict;
+}
+
+function updateArtifactClaim(ws: Workspace, entry: RecordEntry) {
   try {
     ws.assertArtifact(entry.network, entry.id, entry.file);
     delete entry.artifactWithdrawn;
   } catch (error) {
     if (!(error instanceof OwnershipConflict)) throw error;
     entry.artifactWithdrawn = true;
-    conflict ??= error;
+    return error;
   }
-  return conflict;
 }
 
 // Matching both identifiers prevents a newer release's signature from being
@@ -181,7 +182,10 @@ function promote(ws: Workspace, c: RecordEntry, version: Version, spent: boolean
   const active = latest(c);
   const replay = active && sameReceipt(active.receipt, r);
   if (replay) version.file = c.file;
-  ws.assertArtifact(c.network, c.id, version.file);
+  // A detached release keeps its original chain identity even when its
+  // local artifact was reassigned. Never publish a conflicting binding.
+  if (replay) updateArtifactClaim(ws, c);
+  else ws.assertArtifact(c.network, c.id, version.file);
   version.migration = replay ? active.migration : migrationFile(ws, c, version);
   c.file = version.file;
   if (replay) c.versions[c.versions.length - 1] = version;
@@ -191,9 +195,9 @@ function promote(ws: Workspace, c: RecordEntry, version: Version, spent: boolean
   c.replay = c.pending;
   delete c.pending;
   delete c.ownershipWithdrawn;
-  delete c.artifactWithdrawn;
-  c.unavailable = spent ? 'cell_spent' : undefined;
-  ws.save({ promotion: c });
+  if (!replay) delete c.artifactWithdrawn;
+  c.unavailable = spent ? 'cell_spent' : c.artifactWithdrawn ? 'artifact_conflict' : undefined;
+  ws.save({ promotion: c.artifactWithdrawn ? undefined : c });
 }
 
 function sameChain(entry: RecordEntry, chain: DeployChain) {
@@ -265,6 +269,9 @@ export async function refreshEntry(ws: Workspace, chain: DeployChain, entry: Rec
   } else if (active) {
     if (!sameReceipt(active.receipt, v.receipt) || !rpc.scriptTo(active.lock).eq(rpc.scriptTo(v.lock)))
       throw new Error('Confirmed deployment differs from local records.');
+    active.height = v.height;
+    active.blockHash = v.blockHash;
+    delete active.inclusion;
     if (!spent) {
       const conflict = updateClaims(ws, entry, v.receipt);
       if (conflict) {
@@ -275,9 +282,6 @@ export async function refreshEntry(ws: Workspace, chain: DeployChain, entry: Rec
     }
     if (!entry.ownershipWithdrawn && !entry.artifactWithdrawn && (entry.unavailable || ws.repairing(entry.network)))
       ws.writeVersion(entry, active);
-    active.height = v.height;
-    active.blockHash = v.blockHash;
-    delete active.inclusion;
     entry.unavailable = spent ? 'cell_spent' : undefined;
   }
 }
@@ -552,6 +556,19 @@ function assertFreeInputs(ws: Workspace, chain: DeployChain, plan: Plan) {
   }
 }
 
+async function refreshForRetry(ws: Workspace, chain: DeployChain, entry: RecordEntry) {
+  try {
+    await refreshEntry(ws, chain, entry);
+  } catch (error) {
+    // A confirmed but locally withdrawn version does not require another
+    // broadcast and must not prevent a historical dependency from replaying.
+    if (!(error instanceof OwnershipConflict) || entry.pending || entry.unavailable !== 'artifact_conflict')
+      throw error;
+    return;
+  }
+  ws.save();
+}
+
 async function retryPredecessor(
   ws: Workspace,
   chain: DeployChain,
@@ -565,26 +582,27 @@ async function retryPredecessor(
   const { plan, signature } = release;
   const active = latest(entry)!;
   const entries = ws.entries(chain.network).filter((c) => sameChain(c, chain));
-  const children = [...dependents(ws, entries)].filter((d) => dependsOn(d.child, plan)).map((d) => d.entry);
+  const children = new Set([...dependents(ws, entries)].filter((d) => dependsOn(d.child, plan)).map((d) => d.entry));
   if (
-    !children.length &&
+    !children.size &&
     current.inclusion !== 'superseded' &&
     !entry.pending &&
     active.approvalDigest &&
     entry.unavailable !== 'reorg_rollback'
   ) {
     const latestPlan = approvedVersion(ws, entry, active, active.approvalDigest).plan;
-    if (dependsOn(latestPlan, plan)) children.push(entry);
+    if (dependsOn(latestPlan, plan)) children.add(entry);
   }
-  if (!children.length && current.inclusion !== 'superseded')
+  if (!children.size && current.inclusion !== 'superseded')
     throw new Error('No pending or detached successor depends on this predecessor.');
-  let needed = current.inclusion === 'superseded';
-  for (const dependent of children) {
-    await refreshEntry(ws, chain, dependent);
-    ws.save();
-    if (dependent.pending || dependent.unavailable === 'reorg_rollback') needed = true;
-  }
-  if (!needed) return ws.summary(entry);
+  for (const dependent of children) await refreshForRetry(ws, chain, dependent);
+  // Refresh may promote a pending child or confirm a historical replay.
+  // Match the actual input again, even when the newest release is healthy.
+  if (
+    current.inclusion !== 'superseded' &&
+    ![...dependents(ws, [...children])].some(({ child }) => dependsOn(child, plan))
+  )
+    return ws.summary(entry);
   const known = await callJsonRpc(chain.rpcUrl, 'get_transaction', [plan.txHash]);
   if (known !== null && !['unknown', 'rejected'].includes(known?.tx_status?.status)) {
     const inclusion = await confirmed(chain, plan.txHash);
@@ -597,7 +615,6 @@ async function retryPredecessor(
     return { ...ws.summary(entry), predecessor: { txHash: plan.txHash, status: 'known' } };
   }
   assertOwnership(ws, entry, plan.txHash, 0, plan.typeId);
-  ws.assertArtifact(chain.network, entry.id, entry.file);
   assertFreeInputs(ws, chain, plan);
   const tx = await checkSubmission(chain, plan, signature);
   // Preserve the pending or detached successor, its approval and its
@@ -816,8 +833,7 @@ export async function publish(
     attempts = release.attempts;
     if (release.signature.signature !== signature.signature)
       throw new Error('Only the exact pending transaction can be retried.');
-    await refreshEntry(ws, chain, entry);
-    ws.save();
+    await refreshForRetry(ws, chain, entry);
     if (!entry.pending && entry.unavailable !== 'reorg_rollback') return ws.summary(entry);
     const known = await callJsonRpc(chain.rpcUrl, 'get_transaction', [plan.txHash]);
     if (known !== null && !['unknown', 'rejected'].includes(known?.tx_status?.status)) return ws.summary(entry);
@@ -844,8 +860,11 @@ export async function publish(
       throw new Error('Import the existing deployment first.');
   }
   assertFreeInputs(ws, chain, plan);
-  const localFile = entry && latest(entry)?.receipt.tx_hash === plan.txHash ? entry.file : plan.artifact.file;
-  ws.assertArtifact(chain.network, plan.contractId, localFile);
+  const replay = retry && entry && latest(entry)?.receipt.tx_hash === plan.txHash;
+  if (!replay) {
+    ws.assertArtifact(chain.network, plan.contractId, plan.artifact.file);
+    ws.preflightExport(chain.network, plan.name);
+  }
   const tx = await checkSubmission(chain, plan, signature);
   const candidate = entry ?? newEntry(chain, plan.contractId, plan.name, plan.artifact.file, managed);
   assertOwnership(ws, candidate, plan.txHash, 0, plan.typeId);

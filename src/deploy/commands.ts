@@ -148,6 +148,7 @@ export async function runDeployments(
       if (item.receipt && (!owner || new ccc.Address(rpc.scriptTo(owner), 'ckt').toString() !== from))
         throw new Error('The selected account does not control ' + item.name);
     }
+    for (const item of selected) ws.preflightExport(network, item.name);
     for (const staged of imports) staged.commit();
     const releases = [];
     for (const item of selected) {

@@ -11,7 +11,7 @@ import { isProcessAlive } from '../util/daemon';
 import { safeName, sha256 } from './identity';
 import { deploymentRecipeFromJson, getFormattedMigrationDate } from './migration';
 import { deploymentToml, tryRealpathNative, deploymentArtifactPath } from './toml';
-import { Plan, Receipt } from './prepare';
+import { Plan, Receipt, readReceipt, sameReceipt } from './prepare';
 import { Signature } from './sign';
 
 export interface Version {
@@ -373,11 +373,22 @@ export class Workspace {
         .map((v) => ({ txHash: v.receipt.tx_hash, approvalDigest: v.approvalDigest })),
     };
   }
+  // Mutating callers hold the output lock. Validate the actual filesystem
+  // before recording a pending release, an import or a changed binding.
+  preflightExport(network: Network, key: string) {
+    const dir = folder(this.root, network, key);
+    const migrations = folder(dir, 'migrations');
+    for (const target of [dir, migrations]) fs.accessSync(target, fs.constants.W_OK | fs.constants.X_OK);
+    const toml = fs.lstatSync(path.join(dir, 'deployment.toml'), { throwIfNoEntry: false });
+    if (toml && !toml.isFile()) throw new Error('Expected a regular deployment TOML.');
+    return { dir, migrations };
+  }
   // Commit the intent first. After any crash status can rebuild both projections
   // from the journal. The plain JSON reader loses a pending outpoint before send.
   save(options: { verifiedNetwork?: Network; promotion?: RecordEntry } = {}) {
     if (this.conflictingStatus) this.quarantine();
     const { verifiedNetwork, promotion } = options;
+    const target = promotion && this.versionTarget(promotion, latest(promotion)!);
     const { contracts, unverified } = this.journal;
     for (const c of contracts) {
       for (const refs of [c.previousReplays, c.importedTransactions]) {
@@ -396,7 +407,7 @@ export class Workspace {
     saveJournal();
     // A crash after writing a migration must leave its exact filename in
     // the journal so status can repair it or recovery can archive it.
-    if (promotion) this.writeVersion(promotion, latest(promotion)!);
+    if (promotion) this.writeVersion(promotion, latest(promotion)!, target);
     // Keep the last copy of legacy keys in the journal until the verified
     // scripts file has been durably replaced. A restart can then retry either write.
     const repaired = verifiedNetwork && unverified?.[verifiedNetwork];
@@ -483,15 +494,17 @@ export class Workspace {
     }
     delete c.archivePending;
   }
-  writeVersion(c: RecordEntry, v: Version) {
-    const dir = folder(this.root, c.network, c.exportKey);
-    const file = path.join(folder(dir, 'migrations'), safeName(v.migration));
-    const receipt = { cell_recipes: [v.receipt], dep_group_recipes: [] };
-    if (fs.existsSync(file)) {
-      const existing = load(file, receipt).cell_recipes[0];
-      if (existing.tx_hash !== v.receipt.tx_hash || existing.index !== v.receipt.index)
-        throw new Error('Conflicting migration file');
-    } else atomic(file, JSON.stringify(receipt, null, 2));
+  private versionTarget(c: RecordEntry, v: Version) {
+    const { dir, migrations } = this.preflightExport(c.network, c.exportKey);
+    const file = path.join(migrations, safeName(v.migration));
+    const existing = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (existing && (!existing.isFile() || !sameReceipt(readReceipt(file), v.receipt)))
+      throw new Error('Conflicting migration file: ' + file);
+    return { dir, file, existing: !!existing };
+  }
+  writeVersion(c: RecordEntry, v: Version, target = this.versionTarget(c, v)) {
+    const { dir, file, existing } = target;
+    if (!existing) atomic(file, JSON.stringify({ cell_recipes: [v.receipt], dep_group_recipes: [] }, null, 2));
     if (v.file)
       atomic(
         path.join(dir, 'deployment.toml'),
