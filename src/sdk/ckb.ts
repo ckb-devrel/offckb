@@ -12,6 +12,7 @@ import { Network, HexNumber, HexString, UdtKind } from '../type/base';
 
 export { UdtKind } from '../type/base';
 import { logger } from '../util/logger';
+import { findMainnetForkRpc } from '../util/fork-safety';
 
 const DEFAULT_UDT_SCAN_MAX_CELLS = 1000;
 const DEFAULT_UDT_DESTROY_MAX_INPUT_CELLS = 100;
@@ -136,9 +137,9 @@ export class CKB {
     }
   }
 
-  buildSigner(privateKey: HexString) {
+  buildSigner(privateKey: HexString, client: ccc.Client = this.client) {
     const normalizedKey = normalizePrivKey(privateKey);
-    const signer = new ccc.SignerCkbPrivateKey(this.client, normalizedKey);
+    const signer = new ccc.SignerCkbPrivateKey(client, normalizedKey);
     return signer;
   }
 
@@ -202,8 +203,7 @@ export class CKB {
     });
     await tx.completeInputsByCapacity(signer);
     await tx.completeFeeBy(signer, this.feeRate);
-    await this.assertInputsCreatedAfter(tx, rejectInputsAtOrBeforeBlock);
-    const txHash = await signer.sendTransaction(tx);
+    const txHash = await this.signAndSend(tx, signer, privateKey, rejectInputsAtOrBeforeBlock);
     return txHash;
   }
 
@@ -223,8 +223,7 @@ export class CKB {
       ],
     });
     await tx.completeInputsByCapacity(signer);
-    await this.assertInputsCreatedAfter(tx, rejectInputsAtOrBeforeBlock);
-    const txHash = await signer.sendTransaction(tx);
+    const txHash = await this.signAndSend(tx, signer, privateKey, rejectInputsAtOrBeforeBlock);
     return txHash;
   }
 
@@ -416,9 +415,29 @@ export class CKB {
     }
 
     await tx.completeFeeBy(signer, this.feeRate);
-    await this.assertInputsCreatedAfter(tx, rejectInputsAtOrBeforeBlock);
-    const txHash = await signer.sendTransaction(tx);
+    const txHash = await this.signAndSend(tx, signer, privateKey, rejectInputsAtOrBeforeBlock);
     return txHash;
+  }
+
+  /**
+   * On a Mainnet fork (when a fork boundary is given), every transaction goes through one RPC
+   * URL that was just checked to be a fork. The usual client is not used for this, because it
+   * may switch to its fallback URL on any request.
+   */
+  private async signAndSend(
+    tx: ccc.Transaction,
+    signer: ccc.Signer,
+    privateKey: HexString,
+    rejectInputsAtOrBeforeBlock?: bigint,
+  ): Promise<HexString> {
+    if (rejectInputsAtOrBeforeBlock == null) return signer.sendTransaction(tx);
+
+    const { proxy_rpc_url, rpc_url } = networks.devnet;
+    const url = await findMainnetForkRpc(this.isEnableProxyRpc ? [proxy_rpc_url, rpc_url] : [rpc_url]);
+    // Share the cache, so that the usual client does not select the spent cells again.
+    const client = buildDevnetCCCClient(url, [], this.client.cache);
+    await this.assertInputsCreatedAfter(client, tx, rejectInputsAtOrBeforeBlock);
+    return this.buildSigner(privateKey, client).sendTransaction(tx);
   }
 
   /**
@@ -427,12 +446,10 @@ export class CKB {
    * if it was copied, or if the transaction that created it can itself be replayed. This
    * only looks at where inputs come from, not at everything that decides validity.
    */
-  private async assertInputsCreatedAfter(tx: ccc.Transaction, blockNumber?: bigint): Promise<void> {
-    if (blockNumber == null) return;
-
+  private async assertInputsCreatedAfter(client: ccc.Client, tx: ccc.Transaction, blockNumber: bigint): Promise<void> {
     for (const input of tx.inputs) {
       const outPoint = input.previousOutput;
-      const origin = await this.client.getTransactionNoCache(outPoint.txHash);
+      const origin = await client.getTransactionNoCache(outPoint.txHash);
       if (origin?.blockNumber == null) {
         throw new Error(
           `Refusing to sign: could not verify the origin block of input ${outPoint.txHash}:${outPoint.index}.`,
@@ -444,7 +461,7 @@ export class CKB {
             `at or before the Mainnet fork boundary ${blockNumber}.`,
         );
       }
-      if (!(await this.dependsOnForkMinedCell(origin.transaction, blockNumber))) {
+      if (!(await this.dependsOnForkMinedCell(client, origin.transaction, blockNumber))) {
         throw new Error(
           `Refusing to sign: input ${outPoint.txHash}:${outPoint.index} was created on the fork, but only from cells ` +
             'copied from Mainnet, so the transactions that lead to it could be replayed there.',
@@ -455,7 +472,11 @@ export class CKB {
 
   // A single cell mined on the fork anywhere in its history is enough: that cell does
   // not exist on Mainnet, so the transaction cannot be replayed there.
-  private async dependsOnForkMinedCell(tx: ccc.Transaction, forkBlockNumber: bigint): Promise<boolean> {
+  private async dependsOnForkMinedCell(
+    client: ccc.Client,
+    tx: ccc.Transaction,
+    forkBlockNumber: bigint,
+  ): Promise<boolean> {
     const pending = [tx];
     const visited = new Set<string>();
     for (let current = pending.pop(); current; current = pending.pop()) {
@@ -464,7 +485,7 @@ export class CKB {
         if (visited.has(previousOutput.txHash)) continue;
         visited.add(previousOutput.txHash);
 
-        const parent = await this.client.getTransactionNoCache(previousOutput.txHash);
+        const parent = await client.getTransactionNoCache(previousOutput.txHash);
         if (parent?.blockNumber == null) {
           throw new Error(
             `Refusing to sign: could not verify the origin block of transaction ${previousOutput.txHash}.`,
@@ -524,8 +545,7 @@ export class CKB {
 
     await tx.completeInputsByCapacity(signer);
     await tx.completeFeeBy(signer, this.feeRate);
-    await this.assertInputsCreatedAfter(tx, rejectInputsAtOrBeforeBlock);
-    const txHash = await signer.sendTransaction(tx);
+    const txHash = await this.signAndSend(tx, signer, privateKey, rejectInputsAtOrBeforeBlock);
     return { txHash, typeArgs: resolvedTypeArgs, receiver: to.toString() };
   }
 
@@ -582,8 +602,7 @@ export class CKB {
 
     await tx.completeInputsByCapacity(signer);
     await tx.completeFeeBy(signer, this.feeRate);
-    await this.assertInputsCreatedAfter(tx, rejectInputsAtOrBeforeBlock);
-    const txHash = await signer.sendTransaction(tx);
+    const txHash = await this.signAndSend(tx, signer, privateKey, rejectInputsAtOrBeforeBlock);
     return txHash;
   }
 
@@ -604,8 +623,7 @@ export class CKB {
     });
     await tx.completeInputsByCapacity(signer);
     await tx.completeFeeBy(signer, this.feeRate);
-    await this.assertInputsCreatedAfter(tx, rejectInputsAtOrBeforeBlock);
-    const txHash = await signer.sendTransaction(tx);
+    const txHash = await this.signAndSend(tx, signer, privateKey, rejectInputsAtOrBeforeBlock);
     return { txHash, tx, scriptOutputCellIndex: 0, isTypeId: false };
   }
 
@@ -631,8 +649,7 @@ export class CKB {
     }
     typeIdTx.outputs[0].type.args = ccc.hashTypeId(typeIdTx.inputs[0], 0);
     await typeIdTx.completeFeeBy(signer, this.feeRate);
-    await this.assertInputsCreatedAfter(typeIdTx, rejectInputsAtOrBeforeBlock);
-    const txHash = await signer.sendTransaction(typeIdTx);
+    const txHash = await this.signAndSend(typeIdTx, signer, privateKey, rejectInputsAtOrBeforeBlock);
     return { txHash, tx: typeIdTx, scriptOutputCellIndex: 0, isTypeId: true, typeId: typeIdTx.outputs[0].type };
   }
 
@@ -692,8 +709,7 @@ export class CKB {
     }
     typeIdTx.outputs[0].type.args = typeIdArgs as `0x{string}`;
     await typeIdTx.completeFeeBy(signer, this.feeRate);
-    await this.assertInputsCreatedAfter(typeIdTx, rejectInputsAtOrBeforeBlock);
-    const txHash = await signer.sendTransaction(typeIdTx);
+    const txHash = await this.signAndSend(typeIdTx, signer, privateKey, rejectInputsAtOrBeforeBlock);
     return { txHash, tx: typeIdTx, scriptOutputCellIndex: 0, isTypeId: true, typeId: typeIdTx.outputs[0].type };
   }
 }
