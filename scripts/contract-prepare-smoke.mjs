@@ -386,15 +386,24 @@ try {
     const files = { 'first.bc': Buffer.from('first contract'), 'second.bc': Buffer.alloc(450 * 1024, 0x42) };
     for (const [name, data] of Object.entries(files)) fs.writeFileSync(path.join(app, 'dist', name), data);
     const key = path.join(project, 'test.key');
-    const { stdout, stderr } = await promisify(execFile)(
-      process.execPath,
-      ['deploy.mjs', '--', '--network', 'devnet', '--yes', '--privkey-file', key, '--output', 'deployment-devnet-2'],
-      {
-        cwd: app,
-        env: { ...env, PATH: app + path.delimiter + env.PATH, LOCAL_NODE: process.execPath, LOCAL_CLI: cli },
-        timeout: 120000,
-      },
-    );
+    const runTemplate = (...extra) =>
+      promisify(execFile)(
+        process.execPath,
+        ['deploy.mjs', '--', '--network', 'devnet', '--yes', '--privkey-file', key, ...extra],
+        {
+          cwd: app,
+          env: {
+            ...env,
+            PATH: app + path.delimiter + env.PATH,
+            LOCAL_NODE: process.execPath,
+            LOCAL_CLI: cli,
+            OFFCKB_DEPLOYMENT_DIR: '',
+          },
+          timeout: 120000,
+        },
+      );
+    await assert.rejects(runTemplate('--output', ''), /Expected a deployment directory/);
+    const { stdout, stderr } = await runTemplate('--output', 'deployment-devnet-2');
     assert(!(stdout + stderr).includes(read(key).trim()));
     assert(!fs.existsSync(path.join(app, 'deployment')));
     const scripts = json(path.join(app, 'deployment-devnet-2', 'scripts.json')).devnet;
@@ -402,7 +411,15 @@ try {
       assert.equal(scripts[name].dataHash, ccc.hashCkb(data));
       assert.equal(scripts[name].hashType, 'data2');
     }
-    console.log('PASS v4 template with local CLI, private key file and two .bc contracts including 450 KiB');
+    fs.rmSync(path.join(app, 'dist', 'second.bc'));
+    await runTemplate();
+    assert.equal(
+      json(path.join(app, 'deployment', 'scripts.json')).devnet['first.bc'].dataHash,
+      ccc.hashCkb(files['first.bc']),
+    );
+    console.log(
+      'PASS v4 template with empty environment fallback, explicit output, private key file and two .bc contracts including 450 KiB',
+    );
   }
   const managed = JSON.parse(await invoke('--json', 'plugin', 'which', 'ckb-cli')).path;
   assert.equal(path.dirname(managed), path.join(root, 'plugins', 'native', 'ckb-cli'));

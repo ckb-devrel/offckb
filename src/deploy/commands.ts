@@ -100,9 +100,11 @@ export async function runDeployments(
     const names = new Set<string>();
     const artifacts = new Set<string>();
     for (const item of selected) {
-      if (names.has(item.id) || names.has(item.name)) throw new Error('Duplicate deployment target');
-      names.add(item.id);
-      names.add(item.name);
+      const id = ws.nameKey(item.id);
+      const key = ws.nameKey(item.name);
+      if (names.has(id) || names.has(key)) throw new Error('Duplicate deployment target');
+      names.add(id);
+      names.add(key);
       for (const key of artifactKeys(item.file)) {
         if (artifacts.has(key)) throw new Error('Duplicate deployment artifact: ' + item.file);
         artifacts.add(key);

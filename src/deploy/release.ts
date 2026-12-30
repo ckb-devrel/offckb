@@ -196,6 +196,20 @@ function matchesVersion(release: Submission, version: Version) {
   return release.plan.txHash === version.receipt.tx_hash && release.plan.approvalDigest === version.approvalDigest;
 }
 
+class ExportConflict extends Error {}
+
+// Keep a failed projection offline even if a later record or RPC fails.
+// Only local projection errors can be collected during reconciliation.
+function checkExport<T>(ws: Workspace, entry: RecordEntry, check: () => T) {
+  try {
+    return check();
+  } catch (error) {
+    entry.unavailable = 'export_conflict';
+    ws.save();
+    throw new ExportConflict(entry.id + ': ' + (error as Error).message);
+  }
+}
+
 function promote(ws: Workspace, c: RecordEntry, version: Version, spent: boolean) {
   const r = version.receipt;
   assertOwnership(ws, c, r.tx_hash, r.index, r.type_id);
@@ -206,7 +220,15 @@ function promote(ws: Workspace, c: RecordEntry, version: Version, spent: boolean
   // local artifact was reassigned. Never publish a conflicting binding.
   if (replay) updateArtifactClaim(ws, c);
   else ws.assertArtifact(c.network, c.id, version.file);
-  version.migration = replay ? active.migration : migrationFile(ws, c, version);
+  const prepareExport = () => {
+    ws.checkNames(c.network, c.id, c.exportKey);
+    version.migration = replay ? active.migration : migrationFile(ws, c, version);
+    if (!c.pending || (replay && c.artifactWithdrawn)) return undefined;
+    const previous = ws.snapshotBinding(c);
+    ws.versionTarget(c, version, true);
+    return previous;
+  };
+  const priorTomlSha256 = c.pending ? checkExport(ws, c, prepareExport) : prepareExport();
   c.file = version.file;
   if (replay) c.versions[c.versions.indexOf(active)] = version;
   else c.versions.push(version);
@@ -217,7 +239,7 @@ function promote(ws: Workspace, c: RecordEntry, version: Version, spent: boolean
   delete c.ownershipWithdrawn;
   if (!replay) delete c.artifactWithdrawn;
   c.unavailable = spent ? 'cell_spent' : c.artifactWithdrawn ? 'artifact_conflict' : undefined;
-  ws.save({ promotion: c.artifactWithdrawn ? undefined : c });
+  ws.save({ promotion: c.artifactWithdrawn ? undefined : c, priorTomlSha256 });
 }
 
 function sameChain(entry: RecordEntry, chain: DeployChain) {
@@ -257,7 +279,8 @@ export async function refreshEntry(ws: Workspace, chain: DeployChain, entry: Rec
     return;
   }
   if (entry.archivePending) {
-    ws.archiveRollback(entry);
+    checkExport(ws, entry, () => ws.archiveRollback(entry));
+    if (!entry.pending && !latest(entry)) delete entry.unavailable;
     ws.save();
   }
   for (const v of entry.versions) await refreshInclusion(chain, v);
@@ -302,15 +325,8 @@ export async function refreshEntry(ws: Workspace, chain: DeployChain, entry: Rec
         throw conflict;
       }
     }
-    if (!entry.ownershipWithdrawn && !entry.artifactWithdrawn) {
-      try {
-        ws.ensureVersion(entry, active);
-      } catch (error) {
-        entry.unavailable = 'export_conflict';
-        ws.save();
-        throw error;
-      }
-    }
+    if (!entry.ownershipWithdrawn && !entry.artifactWithdrawn)
+      checkExport(ws, entry, () => ws.ensureVersion(entry, active));
     entry.unavailable = spent ? 'cell_spent' : undefined;
   }
 }
@@ -378,6 +394,7 @@ export async function reconcile(ws: Workspace, chain: DeployChain) {
       ws.save();
     }
   }
+  const failures: string[] = [];
   // Persist each verified withdrawal before another RPC can fail. Keep the
   // original RPC error visible, and leave unchecked records untouched.
   for (const entry of entries) {
@@ -385,6 +402,10 @@ export async function reconcile(ws: Workspace, chain: DeployChain) {
     try {
       await refreshEntry(ws, chain, entry);
     } catch (e) {
+      if (e instanceof ExportConflict) {
+        failures.push(e.message);
+        continue;
+      }
       // A withdrawn historical claimant must not prevent the current owner
       // and unrelated contracts from being checked in this pass.
       if (!(e instanceof OwnershipConflict) || (!entry.ownershipWithdrawn && !entry.artifactWithdrawn)) throw e;
@@ -392,6 +413,10 @@ export async function reconcile(ws: Workspace, chain: DeployChain) {
       continue;
     }
     if (entry.unavailable && before !== entry.unavailable) ws.save();
+  }
+  if (failures.length) {
+    ws.save();
+    throw new Error(failures.join('\n'));
   }
   ws.save({ verifiedNetwork: chain.network });
   return entries.map((c) => ws.summary(c));
@@ -597,6 +622,23 @@ async function refreshForRetry(ws: Workspace, chain: DeployChain, entry: RecordE
   ws.save();
 }
 
+// A transaction being replayed may supply another ID's current export.
+// Keep that owner's claim, but require a fresh live Cell check before reuse.
+function withdrawTransaction(ws: Workspace, network: Network, hash: string) {
+  const entries = ws.entries(network);
+  for (const c of entries) {
+    if (!c.pending && latest(c)?.receipt.tx_hash === hash) c.unavailable ??= 'revalidation_required';
+  }
+  const scripts = ws.legacyScripts(network);
+  for (const [name, script] of Object.entries(scripts)) {
+    if (entries.some((c) => c.exportKey === name)) continue;
+    if (script?.cellDeps?.[0]?.cellDep?.outPoint?.txHash?.toLowerCase() !== hash) continue;
+    ws.withdrawnScripts(network)[name] = script;
+    delete scripts[name];
+  }
+  ws.save();
+}
+
 async function retryPredecessor(
   ws: Workspace,
   chain: DeployChain,
@@ -637,6 +679,7 @@ async function retryPredecessor(
     }
   }
   if (!needed) return ws.summary(entry);
+  withdrawTransaction(ws, chain.network, plan.txHash);
   const known = await callJsonRpc(chain.rpcUrl, 'get_transaction', [plan.txHash]);
   if (known !== null && !['unknown', 'rejected'].includes(known?.tx_status?.status)) {
     const inclusion = await confirmed(chain, plan.txHash);
@@ -938,7 +981,8 @@ export async function publish(
   }
   assertFreeInputs(ws, chain, plan);
   const active = entry && latest(entry);
-  if (retry && entry && active?.receipt.tx_hash === plan.txHash) {
+  const replay = retry && active?.receipt.tx_hash === plan.txHash;
+  if (replay && entry) {
     if (!updateArtifactClaim(ws, entry)) ws.versionTarget(entry, active);
   } else {
     ws.assertArtifact(chain.network, plan.contractId, plan.artifact.file);
@@ -958,6 +1002,7 @@ export async function publish(
   const tx = await checkSubmission(chain, plan, signature);
   const candidate = entry ?? newEntry(chain, plan.contractId, plan.name, plan.artifact.file, managed);
   assertOwnership(ws, candidate, plan.txHash, 0, plan.typeId);
+  const priorTomlSha256 = replay && candidate.artifactWithdrawn ? undefined : ws.snapshotBinding(candidate);
   if (!entry) ws.journal.contracts.push(candidate);
   entry = candidate;
   if (managed) entry.managed = true;
@@ -966,6 +1011,7 @@ export async function publish(
     plan,
     signature,
     attempts: attempts + 1,
+    priorTomlSha256,
   };
   ws.save();
   logger.info('Submitting ' + plan.name + ' ' + plan.txHash);

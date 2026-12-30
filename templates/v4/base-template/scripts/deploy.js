@@ -60,7 +60,7 @@ function main() {
   // Parse command line arguments
   const options = parseDeployArgs();
   const NETWORK = options.network;
-  const OUTPUT = options.output ?? process.env.OFFCKB_DEPLOYMENT_DIR ?? 'deployment';
+  const OUTPUT = options.output ?? (process.env.OFFCKB_DEPLOYMENT_DIR || 'deployment');
   if (!OUTPUT.trim() || OUTPUT.startsWith('-')) throw new Error('Expected a deployment directory.');
   // cmd.exe handles Windows npm shims. Keep shell syntax out of its arguments.
   if (process.platform === 'win32' && !/^[a-zA-Z0-9._/\\:-]+$/.test(OUTPUT))

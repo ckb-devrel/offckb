@@ -1798,13 +1798,27 @@ it.each(['outstanding', 'reconfirmed', 'ownership_conflict', 'parent_imported'])
     expect(disk.scripts.testnet[owner.exportKey]).toBeUndefined();
     expect(disk.scripts.testnet.other?.cellDeps[0].cellDep.outPoint.txHash).toBe(other.hash());
     if (mode === 'parent_imported') {
-      expect(disk.scripts.testnet.incumbent?.cellDeps[0].cellDep.outPoint.txHash).toBe(parent.plan.txHash);
-      expect(disk.entries(chain.network).find((c) => c.id === 'incumbent')?.replay).toBeUndefined();
+      expect(disk.scripts.testnet.incumbent).toBeUndefined();
+      const incumbent = disk.entries(chain.network).find((c) => c.id === 'incumbent')!;
+      expect(incumbent.replay).toBeUndefined();
+      expect(disk.summary(incumbent)).toMatchObject({ usable: false, reason: 'revalidation_required' });
+      expect(incumbent.ownershipWithdrawn).toBeFalsy();
     }
     const winner = mode === 'ownership_conflict' ? 'liveOwner' : dependent.exportKey;
     expect(disk.scripts.testnet[winner]?.cellDeps[0].cellDep.outPoint.txHash).toBe(laterChild.tx.hash());
     expect(request.mock.calls.some(([, m, p]) => m === 'get_transaction' && p[0] === laterChild.tx.hash())).toBe(false);
     expect(disk.entries(chain.network)[1].versions[0].inclusion).toBe(reconfirmed ? undefined : 'superseded');
+    if (mode === 'parent_imported') {
+      request.mockImplementation(async (u, m, p) => {
+        if (m === 'get_transaction') {
+          const tx = [parent.tx, laterParent.tx, laterChild.tx, other].find((t) => t.hash() === p[0]);
+          return tx ? txResponse(tx) : null;
+        }
+        return normal(u, m, p);
+      });
+      await reconcile(disk, chain);
+      expect(disk.scripts.testnet.incumbent?.cellDeps[0].cellDep.outPoint.txHash).toBe(parent.plan.txHash);
+    }
   },
 );
 
@@ -2169,4 +2183,90 @@ it('keeps case-aliased ID and key usable and decodes mixed-case legacy outpoints
   } else {
     expect(() => disk.lookup(chain.network, 'different', 'COUNTER.BC')).toThrow('another deployment');
   }
+});
+
+it.each([false, true])(
+  'pins the TOML before submission and preserves an intervening edit (existing %s)',
+  async (existing) => {
+    const first = await fixture(Network.testnet, false);
+    const { chain } = first;
+    const ws = new Workspace(root);
+    if (existing) await publish(ws, chain, first.plan, first.signature, true);
+    const candidate = existing ? await fixture(Network.testnet, false, hash('68')) : first;
+    const { state, plan, signature } = candidate;
+    state.failSend = true;
+    await expect(publish(ws, chain, plan, signature, true)).rejects.toThrow('Deployment pending');
+    const dir = path.join(root, chain.network, plan.name);
+    const file = path.join(dir, 'deployment.toml');
+    const old = existing ? fs.readFileSync(file, 'utf8') : null;
+    fs.mkdirSync(dir, { recursive: true });
+    const edit = '[[cells]]\nname = "unrelated"\n';
+    fs.writeFileSync(file, edit);
+    await expect(retryRelease(new Workspace(root), chain, plan.contractId, plan.approvalDigest)).rejects.toThrow(
+      /TOML/,
+    );
+    expect(state.attempts).toBe(1);
+    state.committed = true;
+    const status = () => withOutputLock(root, (disk) => reconcile(disk, chain));
+    await expect(status()).rejects.toThrow(/TOML/);
+    const blocked = new Workspace(root);
+    expect(blocked.entries(chain.network)[0].pending?.plan.txHash).toBe(plan.txHash);
+    expect(blocked.scripts.testnet[plan.name]).toBeUndefined();
+    expect(fs.readFileSync(file, 'utf8')).toBe(edit);
+    if (old) fs.writeFileSync(file, old);
+    else fs.unlinkSync(file);
+    expect((await status())[0]).toMatchObject({ txHash: plan.txHash, usable: true });
+    expect(fs.readFileSync(file, 'utf8')).toContain(plan.name);
+  },
+);
+
+it.each([false, true])('withdraws later spent exports despite an earlier local conflict (split %s)', async (split) => {
+  const first = await fixture(Network.testnet, false);
+  const { chain } = first;
+  const ws = new Workspace(root);
+  await publish(ws, chain, first.plan, first.signature, true);
+  const original = request.getMockImplementation()!;
+  const second = await fixture(Network.testnet, false, hash('69'), 'later');
+  await publish(ws, chain, second.plan, second.signature, true);
+  second.state.spent = true;
+  const normal = request.getMockImplementation()!;
+  request.mockImplementation(async (u, m, p) =>
+    (m === 'get_transaction' && p[0] === first.plan.txHash) ||
+    (m === 'get_live_cell' && (p[0] as { tx_hash: string }).tx_hash === first.plan.txHash)
+      ? original(u, m, p)
+      : normal(u, m, p),
+  );
+  const toml = path.join(root, chain.network, first.plan.name, 'deployment.toml');
+  fs.writeFileSync(toml, 'name = "conflict"\n');
+  if (split) fs.unlinkSync(ws.file('deployments-status.json'));
+  await expect(withOutputLock(root, (disk) => reconcile(disk, chain))).rejects.toThrow('Conflicting deployment TOML');
+  const disk = new Workspace(root);
+  expect(disk.entries(chain.network).map((c) => c.unavailable)).toEqual(['export_conflict', 'cell_spent']);
+  expect(disk.repairing(chain.network)).toBe(split);
+  expect(JSON.parse(fs.readFileSync(ws.file('scripts.json'), 'utf8')).testnet).toEqual({});
+});
+
+it('reserves equivalent pending names before directory creation and rechecks them at confirmation', async () => {
+  const { chain, plan, state } = await pendingFixture();
+  await withOutputLock(root, async (ws) => {
+    const fold = ws.nameKey('A') === ws.nameKey('a');
+    expect(fold).toBe(fs.existsSync(ws.file('.OFFCKB-DEPLOY.LOCK')));
+    if (!fold) jest.spyOn(ws, 'nameKey').mockImplementation((s) => s.toLowerCase());
+    expect(fs.existsSync(path.join(root, chain.network, plan.name))).toBe(false);
+    expect(() => ws.lookup(chain.network, 'different', plan.name.toUpperCase())).toThrow('another deployment');
+    const original = ws.entries(chain.network)[0];
+    ws.journal.contracts.push({
+      ...original,
+      id: 'different',
+      exportKey: plan.name.toUpperCase(),
+      file: 'other.bc',
+      pending: undefined,
+    });
+    ws.save();
+    state.committed = true;
+    await expect(reconcile(ws, chain)).rejects.toThrow('another deployment');
+    expect(original.pending).toBeDefined();
+    expect(ws.scripts.testnet[plan.name]).toBeUndefined();
+    expect(fs.existsSync(path.join(root, chain.network, plan.name))).toBe(false);
+  });
 });

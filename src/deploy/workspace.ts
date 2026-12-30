@@ -37,6 +37,8 @@ export interface Submission {
   plan: Plan;
   signature: Signature;
   attempts: number;
+  // null records an absent file. Older pending packages had no snapshot.
+  priorTomlSha256?: string | null;
 }
 
 export interface RecordEntry {
@@ -179,6 +181,7 @@ export class Workspace {
   journal: Journal;
   scripts: NetworkMyScripts;
   private needsQuarantine = false;
+  private readonly caseInsensitive: boolean;
   private conflictingStatus?: { generation: number; backup: string; reason: 'journal_behind' | 'journal_diverged' };
   get splitExport() {
     return !!Object.keys(this.journal.unverified ?? {}).length;
@@ -193,6 +196,10 @@ export class Workspace {
       );
   }
   constructor(readonly root: string) {
+    // The lock already exists for every writer. Probe that file rather than
+    // creating prospective contract directories during batch validation.
+    const probe = ['.offckb-deploy.lock', 'deployments.json', 'scripts.json'].find((f) => fs.existsSync(this.file(f)));
+    this.caseInsensitive = probe ? fs.existsSync(this.file(probe.toUpperCase())) : process.platform === 'win32';
     this.journal = load(this.file('deployments.json'), { schema: 1, generation: 0, contracts: [] });
     if (
       this.journal.schema !== 1 ||
@@ -342,8 +349,14 @@ export class Workspace {
   entries(network: Network) {
     return this.journal.contracts.filter((c) => c.network === network);
   }
+  nameKey(name: string) {
+    return this.caseInsensitive ? name.normalize('NFC').toLowerCase() : name;
+  }
   lookup(network: Network, id: string, key: string) {
     this.requireReconciled(network);
+    return this.checkNames(network, id, key);
+  }
+  checkNames(network: Network, id: string, key: string) {
     safeName(id);
     safeName(key);
     const dir = (name: string) => path.join(this.root, network, name);
@@ -353,9 +366,10 @@ export class Workspace {
         (getNewestMigrationFile(path.join(dir(id), 'migrations')) && !sameDirectory(dir(id), dir(key))))
     )
       throw new Error('Contract ID conflicts with an existing legacy export key.');
+    const requested = new Set([this.nameKey(id), this.nameKey(key)]);
     const matches = this.entries(network).filter(
       (c) =>
-        [c.id, c.exportKey].some((n) => n === id || n === key) ||
+        [c.id, c.exportKey].some((n) => requested.has(this.nameKey(n))) ||
         sameDirectory(dir(c.exportKey), dir(key)) ||
         sameDirectory(dir(c.exportKey), dir(id)),
     );
@@ -426,9 +440,24 @@ export class Workspace {
     regularFile(path.join(dir, 'deployment.toml'));
     return { dir, migrations };
   }
+  snapshotBinding(c: RecordEntry) {
+    const { dir } = this.preflightExport(c.network, c.exportKey);
+    const tomlFile = path.join(dir, 'deployment.toml');
+    if (!regularFile(tomlFile)) return null;
+    const digest = sha256(fs.readFileSync(tomlFile));
+    const current = latest(c);
+    if (c.pending?.priorTomlSha256 !== undefined) {
+      if (digest !== c.pending.priorTomlSha256)
+        throw new Error('Conflicting deployment TOML changed while pending: ' + tomlFile);
+    } else {
+      if (!current?.file) throw new Error('Conflicting deployment TOML without a prior binding: ' + tomlFile);
+      this.versionTarget(c, current);
+    }
+    return digest;
+  }
   // Commit the intent first. After any crash status can rebuild both projections
   // from the journal. The plain JSON reader loses a pending outpoint before send.
-  save(options: { verifiedNetwork?: Network; promotion?: RecordEntry } = {}) {
+  save(options: { verifiedNetwork?: Network; promotion?: RecordEntry; priorTomlSha256?: string | null } = {}) {
     if (this.conflictingStatus) this.quarantine();
     const { verifiedNetwork, promotion } = options;
     const target = promotion && this.versionTarget(promotion, latest(promotion)!, true);
@@ -436,6 +465,8 @@ export class Workspace {
     // generation. Only that exact file is safe to replace on restart.
     if (promotion && target?.expected && regularFile(target.tomlFile)) {
       const previous = sha256(fs.readFileSync(target.tomlFile));
+      if (options.priorTomlSha256 !== undefined && previous !== options.priorTomlSha256)
+        throw new Error('Conflicting deployment TOML changed before promotion: ' + target.tomlFile);
       if (previous !== sha256(target.expected)) promotion.previousTomlSha256 = previous;
     }
     const { contracts, unverified } = this.journal;
@@ -562,6 +593,7 @@ export class Workspace {
     delete c.archivePending;
   }
   versionTarget(c: RecordEntry, v: Version, replaceBinding = false) {
+    this.checkNames(c.network, c.id, c.exportKey);
     const { dir, migrations } = this.preflightExport(c.network, c.exportKey);
     const file = path.join(migrations, safeName(v.migration));
     const existing = matchingMigration(file, v.receipt);
