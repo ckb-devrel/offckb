@@ -1207,46 +1207,63 @@ it.each(['parent-first', 'child-first'])(
   },
 );
 
-it('replays a separately approved parent first without displacing its same-ID pending child', async () => {
-  const parent = await fixture(Network.testnet, false);
-  const { chain, plan } = parent;
-  const ws = new Workspace(root);
-  await publish(ws, chain, plan, parent.signature, true);
-  const parentRpc = request.getMockImplementation()!;
-  const child = await fixture(Network.testnet, false, parent.tx);
-  child.state.failSend = true;
-  await expect(publish(ws, chain, child.plan, child.signature, true)).rejects.toThrow('Deployment pending');
-  child.state.failSend = false;
-  parent.state.committed = false;
-  let sends = 0;
-  const childRpc = request.getMockImplementation()!;
-  request.mockImplementation(async (u, m, p) => {
-    if (m === 'get_transaction' && p[0] === plan.txHash) return parent.state.committed ? txResponse(parent.tx) : null;
-    if (m === 'get_live_cell' && (p[0] as { tx_hash: string }).tx_hash === hash('44')) return parentRpc(u, m, p);
-    if (m === 'send_transaction' && rpc.transactionTo(p[0] as Plan['transaction']).hash() === plan.txHash) {
-      const saved = new Workspace(root);
-      expect(saved.entries(chain.network)[0].pending?.plan).toEqual(child.plan);
-      expect(saved.scripts.testnet[plan.name]).toBeUndefined();
-      expect(p[0]).toEqual(await assemble(plan, parent.signature));
-      sends++;
-      parent.state.committed = true;
-      return plan.txHash;
+it.each(['pending', 'archived', 'detached'])(
+  'replays an approved parent without displacing its same-ID child (%s)',
+  async (mode) => {
+    const parent = await fixture(Network.testnet, false);
+    const { chain, plan } = parent;
+    const ws = new Workspace(root);
+    await publish(ws, chain, plan, parent.signature, true);
+    const parentRpc = request.getMockImplementation()!;
+    const child = await fixture(Network.testnet, false, parent.tx);
+    if (mode === 'archived') {
+      const c = ws.entries(chain.network)[0];
+      c.previousReplays = { [plan.approvalDigest]: c.replay! };
+      delete c.replay;
+      ws.save();
     }
-    return childRpc(u, m, p);
-  });
-  const retry = (digest: string) => retryRelease(new Workspace(root), chain, 'counter', digest);
-  await expect(retry('wrong')).rejects.toThrow('digest');
-  expect(await retry(plan.approvalDigest)).toMatchObject({
-    status: 'pending',
-    txHash: child.plan.txHash,
-    predecessor: { txHash: plan.txHash, status: 'submitted' },
-  });
-  expect(await retry(plan.approvalDigest)).toMatchObject({ usable: false, predecessor: { status: 'known' } });
-  expect(sends).toBe(1);
-  expect((await reconcile(new Workspace(root), chain))[0].usable).toBe(false);
-  expect(await retry(child.plan.approvalDigest)).toMatchObject({ usable: true, txHash: child.plan.txHash });
-  expect(new Workspace(root).entries(chain.network)[0].versions).toHaveLength(2);
-});
+    if (mode === 'detached') {
+      await publish(ws, chain, child.plan, child.signature, true);
+      child.state.committed = false;
+    } else {
+      child.state.failSend = true;
+      await expect(publish(ws, chain, child.plan, child.signature, true)).rejects.toThrow('Deployment pending');
+      child.state.failSend = false;
+    }
+    parent.state.committed = false;
+    await reconcile(new Workspace(root), chain);
+    await rejectsCompetingPlan(parent);
+    let sends = 0;
+    const childRpc = request.getMockImplementation()!;
+    request.mockImplementation(async (u, m, p) => {
+      if (m === 'get_transaction' && p[0] === plan.txHash) return parent.state.committed ? txResponse(parent.tx) : null;
+      if (m === 'get_live_cell' && (p[0] as { tx_hash: string }).tx_hash === hash('44')) return parentRpc(u, m, p);
+      if (m === 'send_transaction' && rpc.transactionTo(p[0] as Plan['transaction']).hash() === plan.txHash) {
+        const saved = new Workspace(root);
+        const active = saved.entries(chain.network)[0];
+        expect((mode === 'detached' ? active.replay : active.pending)?.plan).toEqual(child.plan);
+        expect(saved.scripts.testnet[plan.name]).toBeUndefined();
+        expect(p[0]).toEqual(await assemble(plan, parent.signature));
+        sends++;
+        parent.state.committed = true;
+        return plan.txHash;
+      }
+      return childRpc(u, m, p);
+    });
+    const retry = (digest: string) => retryRelease(new Workspace(root), chain, 'counter', digest);
+    await expect(retry('wrong')).rejects.toThrow('digest');
+    expect(await retry(plan.approvalDigest)).toMatchObject({
+      status: mode === 'detached' ? 'unavailable' : 'pending',
+      txHash: child.plan.txHash,
+      predecessor: { txHash: plan.txHash, status: 'submitted' },
+    });
+    expect(await retry(plan.approvalDigest)).toMatchObject({ usable: false, predecessor: { status: 'known' } });
+    expect(sends).toBe(1);
+    expect((await reconcile(new Workspace(root), chain))[0].usable).toBe(false);
+    expect(await retry(child.plan.approvalDigest)).toMatchObject({ usable: true, txHash: child.plan.txHash });
+    expect(new Workspace(root).entries(chain.network)[0].versions).toHaveLength(2);
+  },
+);
 
 it.each(['detached block', 'shallow tip'])('does not promote when a live lookup races a reorg (%s)', async (mode) => {
   const { chain, state, ws } = await pendingFixture();
@@ -1345,4 +1362,67 @@ it('rejects invalid historical indexes and surfaces RPC errors even for a legacy
   script.cellDeps[0].cellDep.outPoint.index = 0;
   request.mockRejectedValueOnce(Error('offline'));
   await expect(reconcile(ws, chain)).rejects.toThrow('offline');
+});
+
+async function rejectsCompetingPlan(parent: Awaited<ReturnType<typeof fixture>>) {
+  const { approvalDigest: _, ...body } = parent.plan;
+  const payload = {
+    ...body,
+    contractId: 'competing',
+    name: 'competing.bc',
+    artifact: { ...body.artifact, file: 'dist/competing.bc' },
+  };
+  const plan = { ...payload, approvalDigest: approvalDigest(payload) };
+  const signature = { ...parent.signature, approvalDigest: plan.approvalDigest };
+  await expect(publish(new Workspace(root), parent.chain, plan, signature, true)).rejects.toThrow('reserved');
+}
+
+it.each([false, true])(
+  'reserves a different contract’s approved parent inputs and permits only its exact retry (archived %s)',
+  async (archived) => {
+    const parent = await fixture(Network.testnet, false);
+    const { chain, plan } = parent;
+    const ws = new Workspace(root);
+    await publish(ws, chain, plan, parent.signature, true);
+    const parentRpc = request.getMockImplementation()!;
+    if (archived) {
+      const entry = ws.entries(chain.network)[0];
+      entry.previousReplays = { [plan.approvalDigest]: entry.replay! };
+      delete entry.replay;
+      ws.save();
+    }
+    const child = await fixture(Network.testnet, false, parent.tx, 'other');
+    child.state.failSend = true;
+    await expect(publish(ws, chain, child.plan, child.signature, true)).rejects.toThrow('Deployment pending');
+    parent.state.committed = false;
+    // The owner need not have been refreshed yet. The pending child's input
+    // alone identifies which managed package must remain retryable.
+    await rejectsCompetingPlan(parent);
+    request.mockImplementation(parentRpc);
+    expect((await retryRelease(new Workspace(root), chain, 'counter', plan.approvalDigest)).usable).toBe(true);
+    expect(new Workspace(root).entries(chain.network)[1].pending?.plan.txHash).toBe(child.plan.txHash);
+  },
+);
+
+it.each([
+  ['missing hash type', { hashType: undefined }],
+  ['unsupported hash type', { hashType: 'data3' }],
+  ['missing type hash', { hashType: 'type', codeHash: undefined }],
+  ['type hash without Type ID', { hashType: 'type' }],
+  ['malformed code hash', { codeHash: '0x' }],
+  ['malformed data hash', { dataHash: '' }],
+] as const)('withholds malformed legacy metadata during split repair (%s)', async (_, changes) => {
+  const { chain, state, plan } = await fixture(Network.testnet, false);
+  const ws = new Workspace(root);
+  ws.save();
+  state.committed = true;
+  const broken = { ...legacyScript(plan), ...changes };
+  fs.writeFileSync(ws.file('scripts.json'), JSON.stringify({ testnet: { broken } }));
+  await reconcile(new Workspace(root), chain);
+  const disk = new Workspace(root);
+  expect(disk.scripts.testnet.broken).toBeUndefined();
+  expect(disk.withdrawnScripts(chain.network).broken).toEqual(JSON.parse(JSON.stringify(broken)));
+  fs.writeFileSync(ws.file('scripts.json'), JSON.stringify({ testnet: { broken: legacyScript(plan) } }));
+  await reconcile(new Workspace(root), chain);
+  expect(new Workspace(root).scripts.testnet.broken).toEqual(legacyScript(plan));
 });
