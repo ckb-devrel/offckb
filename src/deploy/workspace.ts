@@ -124,6 +124,8 @@ export function nextMigration(dir: string) {
   return date.toISOString().slice(0, 19).replace('T', '-').replace(/:/g, '') + '.json';
 }
 
+export class OwnershipConflict extends Error {}
+
 export class Workspace {
   journal: Journal;
   scripts: NetworkMyScripts;
@@ -180,11 +182,6 @@ export class Workspace {
   legacyScripts(network: Network) {
     return this.journal.unverified?.[network] ?? this.scripts[network];
   }
-  finishRepair(network: Network) {
-    if (!this.journal.unverified?.[network]) return;
-    this.scripts[network] = Object.assign(Object.create(null), this.journal.unverified[network]);
-    delete this.journal.unverified[network];
-  }
   assertArtifact(network: Network, id: string, file: string) {
     if (!file) return;
     const physical = tryRealpathNative(file);
@@ -198,7 +195,7 @@ export class Workspace {
           other &&
           (deploymentArtifactPath(other) === relative || (physical && tryRealpathNative(other) === physical))
         )
-          throw new Error('This artifact belongs to another deployment (' + c.id + '). Specify its --id.');
+          throw new OwnershipConflict('This artifact belongs to another deployment (' + c.id + '). Specify its --id.');
       }
     }
   }
@@ -254,10 +251,18 @@ export class Workspace {
   }
   // Commit the intent first. After any crash status can rebuild both projections
   // from the journal. The plain JSON reader loses a pending outpoint before send.
-  save() {
-    const { contracts } = this.journal;
+  save(verifiedNetwork?: Network) {
+    const { contracts, unverified } = this.journal;
     this.journal.generation++;
-    atomic(this.file('deployments.json'), JSON.stringify(this.journal, null, 2));
+    const saveJournal = () => atomic(this.file('deployments.json'), JSON.stringify(this.journal, null, 2));
+    saveJournal();
+    // Keep the last copy of legacy keys in the journal until the verified
+    // scripts file has been durably replaced. A restart can then retry either write.
+    const repaired = verifiedNetwork && unverified?.[verifiedNetwork];
+    if (verifiedNetwork && repaired) {
+      this.scripts[verifiedNetwork] = Object.assign(Object.create(null), repaired);
+      delete unverified![verifiedNetwork];
+    }
     for (const c of contracts) {
       const current = latest(c);
       if (this.repairing(c.network) || c.pending || c.unavailable || !current)
@@ -266,6 +271,7 @@ export class Workspace {
     }
     const body = JSON.stringify(this.scripts, null, 2);
     atomic(this.file('scripts.json'), body);
+    if (repaired) saveJournal();
     atomic(
       this.file('deployments-status.json'),
       JSON.stringify(

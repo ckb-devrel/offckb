@@ -672,6 +672,30 @@ it.each(['spent', 'pending', 'promoted'])(
   },
 );
 
+it('preserves a legacy export across a crash publishing the repaired projection', async () => {
+  const { chain, plan } = await fixture();
+  const ws = new Workspace(root);
+  ws.scripts.testnet['legacy.bc'] = {
+    codeHash: plan.typeId as ccc.Hex,
+    hashType: 'type',
+    cellDeps: [{ cellDep: { outPoint: { txHash: plan.txHash as ccc.Hex, index: 0 }, depType: 'code' } }],
+  };
+  ws.save();
+  fs.unlinkSync(ws.file('deployments-status.json'));
+  const rename = fs.renameSync;
+  const crash = jest.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+    if (to === ws.file('scripts.json') && JSON.parse(fs.readFileSync(from, 'utf8')).testnet['legacy.bc'])
+      throw Error('interrupted export');
+    rename(from, to);
+  });
+  await expect(reconcile(new Workspace(root), chain)).rejects.toThrow('interrupted export');
+  crash.mockRestore();
+  const partial = new Workspace(root);
+  expect(partial.repairing(chain.network)).toBe(true);
+  await reconcile(partial, chain);
+  expect(new Workspace(root).scripts.testnet['legacy.bc']).toEqual(ws.scripts.testnet['legacy.bc']);
+});
+
 it('recovers a reorged external successor only with a conflicting spend and a live verified predecessor', async () => {
   const { chain, state, plan, tx } = await fixture();
   const ws = new Workspace(root);
@@ -739,6 +763,15 @@ it('keeps a historical plain predecessor unavailable when another ID owns it', a
   expect(disk.scripts.testnet['counter.bc']).toBeUndefined();
   expect(disk.scripts.testnet.another?.cellDeps[0].cellDep.outPoint.txHash).toBe(prior.hash());
   expect(disk.entries(chain.network)[0].unavailable).toBe('ownership_conflict');
+  // A dormant claimant must not block the real owner's status refresh.
+  state.canonical = false;
+  await reconcile(disk, chain);
+  state.canonical = true;
+  const statuses = await reconcile(new Workspace(root), chain);
+  expect(statuses).toMatchObject([
+    { id: 'counter', usable: false, reason: 'ownership_conflict' },
+    { id: 'another', usable: true },
+  ]);
 });
 
 it('rejects rebinds to another contract path before changing either TOML or history', async () => {
@@ -833,6 +866,9 @@ it('permits reviewed deployment over an explicitly verified spent plain legacy r
   const entry = await importVersion(ws, chain, plan.contractId, receipt, point, 'dist/old.bc');
   expect(entry.unavailable).toBe('cell_spent');
   expect(ws.scripts.mainnet[plan.name]).toBeUndefined();
+  await importVersion(ws, chain, plan.contractId, receipt, point, 'dist/renamed.bc');
+  expect(new Workspace(root).scripts.mainnet[plan.name]).toBeUndefined();
+  expect(ws.summary(entry)).toMatchObject({ usable: false, reason: 'cell_spent', artifact: 'dist/renamed.bc' });
   expect((await publish(ws, chain, plan, signature, true)).status).toBe('pending');
   expect(entry.versions).toHaveLength(1);
 });

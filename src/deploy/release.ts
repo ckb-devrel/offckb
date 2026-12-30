@@ -13,7 +13,7 @@ import { safeName } from './identity';
 import { Plan, Receipt, readReceipt, findReceipt } from './prepare';
 import { Signature, checkSubmission, assertApproved } from './sign';
 import { readLiveCell, UnavailableCell } from './verify-prepared';
-import { Workspace, RecordEntry, Version, latest, nextMigration } from './workspace';
+import { Workspace, OwnershipConflict, RecordEntry, Version, latest, nextMigration } from './workspace';
 
 export const CONFIRMATIONS = { devnet: 1, testnet: 2, mainnet: 24 };
 
@@ -129,13 +129,13 @@ function assertOwnership(ws: Workspace, entry: RecordEntry, hash: string, index:
       (receipt && matches(receipt.tx_hash, receipt.index, receipt.type_id)) ||
       (plan && matches(plan.txHash, 0, plan.typeId))
     )
-      throw new Error('Cell or Type ID is already tracked by another contract (' + other.id + ').');
+      throw new OwnershipConflict('Cell or Type ID is already tracked by another contract (' + other.id + ').');
   }
   for (const [name, script] of Object.entries(ws.legacyScripts(entry.network))) {
     if (name === entry.exportKey) continue;
     const point = script?.cellDeps?.[0]?.cellDep?.outPoint;
     if (point && matches(point.txHash, Number(point.index), script?.hashType === 'type' ? script.codeHash : null))
-      throw new Error('Cell already has an export key (' + name + '). Import its original migration.');
+      throw new OwnershipConflict('Cell already has an export key (' + name + '). Import its original migration.');
   }
 }
 
@@ -222,6 +222,7 @@ export async function refreshEntry(ws: Workspace, chain: DeployChain, entry: Rec
         assertOwnership(ws, entry, v.receipt.tx_hash, v.receipt.index, v.receipt.type_id);
         ws.assertArtifact(entry.network, entry.id, entry.file);
       } catch (e) {
+        if (!(e instanceof OwnershipConflict)) throw e;
         entry.unavailable = 'ownership_conflict';
         ws.save();
         throw e;
@@ -246,7 +247,15 @@ export async function reconcile(ws: Workspace, chain: DeployChain) {
   // original RPC error visible, and leave unchecked records untouched.
   for (const entry of entries) {
     const before = entry.unavailable;
-    await refreshEntry(ws, chain, entry);
+    try {
+      await refreshEntry(ws, chain, entry);
+    } catch (e) {
+      // A withdrawn historical claimant must not prevent the current owner
+      // and unrelated contracts from being checked in this pass.
+      if (!(e instanceof OwnershipConflict) || entry.unavailable !== 'ownership_conflict') throw e;
+      logger.warn(entry.id + ': ' + e.message);
+      continue;
+    }
     if (entry.unavailable && before !== entry.unavailable) ws.save();
   }
   const scripts = ws.legacyScripts(chain.network);
@@ -270,8 +279,7 @@ export async function reconcile(ws: Workspace, chain: DeployChain) {
     delete scripts[name];
     ws.save();
   }
-  ws.finishRepair(chain.network);
-  ws.save();
+  ws.save(chain.network);
   return entries.map((c) => ws.summary(c));
 }
 
@@ -357,7 +365,7 @@ export async function stageImport(
         };
         ws.rebind(candidate, refreshed.file);
         Object.assign(current, refreshed);
-        delete candidate.unavailable;
+        candidate.unavailable = spent ? 'cell_spent' : undefined;
         ws.save();
       } else {
         if (!entry) ws.journal.contracts.push(candidate);
