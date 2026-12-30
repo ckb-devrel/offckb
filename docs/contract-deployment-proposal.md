@@ -65,7 +65,7 @@ offckb contract history counter --network testnet
 
 也可以用 `--out-point <tx-hash>:<index>` 代替 migration。导入会核验交易、确认数、区块、代码数据、锁、Type ID 和存活状态。旧记录的 `type_id` 是完整 type script 哈希，链上脚本的 `args` 另行核对。仅凭 TOML 或 Type ID 哈希无法定位本命令所需的输出。
 
-[PR #596 的混合部署评审](https://github.com/ckb-devrel/offckb/pull/596#discussion_r4996824323) 指出普通部署可能遮蔽同名 Type ID。新流程预检整个目录批次的名称和归属，逐项完成准备和必要的签名后才接管相应旧记录。旧命令不能覆盖已纳管合约，同一名称不能切换部署模式。已有托管记录时，旧命令只能升级有明确记录的 Type ID。新建 Type ID 请用 `contract deploy --type-id`。新建导出键默认保留 basename 及 `.bc` 后缀。迁入旧记录沿用原键，按 outpoint 迁入则用指定 ID。历史混用时，先在新输出目录显式迁入选定的 live receipt，后续沿用该目录。
+[PR #596 的混合部署评审](https://github.com/ckb-devrel/offckb/pull/596#discussion_r4996824323) 指出普通部署可能遮蔽同名 Type ID。新流程预检整个目录批次的名称和归属，逐项完成准备和必要的签名后才接管相应旧记录。旧命令不能覆盖已纳管合约，同一名称不能切换部署模式。已有托管记录时，旧命令只能升级有明确记录的 Type ID。新建 Type ID 请用 `contract deploy --type-id`。新建导出键默认保留 basename 及 `.bc` 后缀。迁入旧记录沿用原键，按 outpoint 迁入则用指定 ID。只刷新回执时保留已有 TOML。迁入时没有绑定产物的项目可在升级时同时指定路径和 `--id`，签名前核对旧版 TOML 中的路径、名称、Type ID 模式和锁。需要改绑时显式传入 `contract import` 的 `--artifact`。历史混用时，先在新输出目录显式迁入选定的 live receipt，后续沿用该目录。
 
 ## 3. 插件调用与核验
 

@@ -95,6 +95,7 @@ async function fixture(
   typeId = true,
   source: ccc.Hex | ccc.Transaction = hash('44'),
   contractId = 'counter',
+  artifact = 'dist/' + contractId + '.bc',
 ) {
   const main = network === Network.mainnet;
   const genesisHash = main ? MAINNET_GENESIS_HASH : TESTNET_GENESIS_HASH;
@@ -194,7 +195,7 @@ async function fixture(
       name: contractId + '.bc',
       action: 'deploy',
       typeId,
-      file: 'dist/' + contractId + '.bc',
+      file: artifact,
       bytes,
       from,
       receipt: undefined,
@@ -2269,4 +2270,105 @@ it('reserves equivalent pending names before directory creation and rechecks the
     expect(ws.scripts.testnet[plan.name]).toBeUndefined();
     expect(fs.existsSync(path.join(root, chain.network, plan.name))).toBe(false);
   });
+});
+
+it('keeps a pending artifact collision isolated and checks later spent outputs', async () => {
+  const a = path.join(root, 'first.bc');
+  const b = path.join(root, 'second.bc');
+  const relative = (f: string) => path.relative(process.cwd(), f).split(path.sep).join('/');
+  fs.writeFileSync(a, 'test artifact');
+  fs.writeFileSync(b, 'test artifact');
+  const first = await fixture(Network.testnet, false, hash('44'), 'first', relative(a));
+  const { chain } = first;
+  first.state.failSend = true;
+  const ws = new Workspace(root);
+  await expect(publish(ws, chain, first.plan, first.signature, true)).rejects.toThrow('Deployment pending');
+  const prior = request.getMockImplementation()!;
+  const second = await fixture(Network.testnet, false, hash('68'), 'second', relative(b));
+  await publish(ws, chain, second.plan, second.signature, true);
+  fs.unlinkSync(b);
+  fs.linkSync(a, b);
+  first.state.committed = true;
+  second.state.spent = true;
+  const normal = request.getMockImplementation()!;
+  request.mockImplementation(async (u, m, p) =>
+    (m === 'get_transaction' && p[0] === first.plan.txHash) ||
+    (m === 'get_live_cell' && (p[0] as { tx_hash: string }).tx_hash === first.plan.txHash)
+      ? prior(u, m, p)
+      : normal(u, m, p),
+  );
+  const status = () => withOutputLock(root, (disk) => reconcile(disk, chain));
+  await expect(status()).rejects.toThrow('artifact belongs');
+  const disk = new Workspace(root);
+  const [pending, later] = disk.entries(chain.network);
+  expect(pending.pending?.plan).toEqual(first.plan);
+  expect(later.unavailable).toBe('cell_spent');
+  expect(disk.scripts.testnet).toEqual({});
+  fs.unlinkSync(b);
+  fs.writeFileSync(b, 'test artifact');
+  expect((await status())[0].usable).toBe(true);
+  expect(first.state.attempts).toBe(1);
+});
+
+it('validates an unbound legacy TOML against an explicit artifact before opening the signer', async () => {
+  const { chain, plan, state, signature } = await fixture();
+  const file = path.join(root, plan.name);
+  fs.writeFileSync(file, 'test artifact');
+  const ws = new Workspace(root);
+  await publish(ws, chain, plan, signature, true);
+  const v = ws.entries(chain.network)[0].versions[0];
+  const dir = path.join(root, chain.network, plan.name);
+  const toml = path.join(dir, 'deployment.toml');
+  const legacy = fs.readFileSync(toml, 'utf8').replace('dist/counter.bc', file.split(path.sep).join('/'));
+  fs.writeFileSync(toml, legacy);
+  // Keep only the legacy migration, script and absolute-path TOML.
+  for (const f of ['deployments-status.json', 'deployments.json']) fs.unlinkSync(ws.file(f));
+  const point = { txHash: plan.txHash, index: 0 };
+  await importVersion(new Workspace(root), chain, plan.contractId, v.receipt, point, '');
+  expect(fs.readFileSync(toml, 'utf8')).toBe(legacy);
+  jest.spyOn(chainModule, 'deploymentChain').mockResolvedValue(chain);
+  const tool = jest
+    .spyOn(toolModule, 'withDeployTool')
+    .mockImplementation(async (_, cb) => cb({ ...chain, identity: plan.plugin } as unknown as toolModule.DeployTool));
+  const upgrade = () =>
+    runDeployments(
+      [file],
+      'upgrade',
+      { id: plan.contractId, network: chain.network, output: root },
+      hash('17'),
+      new Set(),
+    );
+  const edit = legacy.replace('counter.bc', 'other.bc');
+  fs.writeFileSync(toml, edit);
+  await expect(upgrade()).rejects.toThrow('reimport it with --artifact');
+  expect(tool).not.toHaveBeenCalled();
+  expect(fs.readFileSync(toml, 'utf8')).toBe(edit);
+  fs.writeFileSync(toml, legacy);
+  expect((await upgrade()).releases[0].status).toBe('unchanged');
+  expect(new Workspace(root).entries(chain.network)[0].file).toContain(plan.name);
+  expect(state.attempts).toBe(1);
+});
+
+it('preserves edited TOML on a receipt-only refresh and replaces it only for an explicit rebind', async () => {
+  const { chain, plan, signature } = await fixture();
+  const ws = new Workspace(root);
+  await publish(ws, chain, plan, signature, true);
+  const v = ws.entries(chain.network)[0].versions[0];
+  const file = path.join(root, chain.network, plan.name, 'deployment.toml');
+  const original = fs.readFileSync(file, 'utf8');
+  const refresh = (artifact = '') =>
+    importVersion(new Workspace(root), chain, plan.contractId, v.receipt, { txHash: plan.txHash, index: 0 }, artifact);
+  const comment = '# local comment\n' + original;
+  fs.writeFileSync(file, comment);
+  await refresh();
+  expect(fs.readFileSync(file, 'utf8')).toBe(comment);
+  const edit = original.replace('counter.bc', 'edited.bc');
+  fs.writeFileSync(file, edit);
+  await expect(reconcile(new Workspace(root), chain)).rejects.toThrow('Conflicting deployment TOML');
+  await expect(refresh()).rejects.toThrow('Conflicting deployment TOML');
+  expect(fs.readFileSync(file, 'utf8')).toBe(edit);
+  expect(new Workspace(root).scripts.testnet[plan.name]).toBeUndefined();
+  await refresh('dist/rebound.bc');
+  expect(fs.readFileSync(file, 'utf8')).toContain('dist/rebound.bc');
+  expect(new Workspace(root).scripts.testnet[plan.name]?.codeHash).toBe(plan.typeId);
 });

@@ -356,25 +356,19 @@ try {
     assert.equal(original.occupied_capacity, fs.statSync(oldFile).size * 1e8);
     assert.equal(original.cell_capacity, undefined);
     const location = ['--output', legacyDir];
-    const imported = await contract(
-      'import',
-      'v051-counter',
-      '--migration',
-      migration,
-      '--artifact',
-      oldFile,
-      ...location,
-    );
+    // A receipt-only import must keep the v0.5.1 TOML usable. Supply the
+    // matching artifact and ID when upgrading, without another import.
+    const imported = await contract('import', 'v051-counter', '--migration', migration, ...location);
     assert.equal(imported.records[0].exportKey, oldName);
     fs.copyFileSync(path.join(chain, 'specs', 'sudt'), oldFile);
-    const upgraded = await contract('upgrade', 'v051-counter', ...location);
+    const upgraded = await contract('upgrade', oldName, '--id', 'v051-counter', ...location);
     assert.equal(upgraded.releases[0].lastConfirmed.type_id, original.type_id);
     const current = json(path.join(legacyDir, 'scripts.json')).devnet[oldName];
     assert.equal(current.codeHash, original.type_id);
     assert.equal(current.dataHash, ccc.hashCkb(fs.readFileSync(oldFile)));
     assert.notEqual(ccc.CellDep.from(current.cellDeps[0].cellDep).outPoint.txHash, original.tx_hash);
     assert.deepEqual(json(migration).cell_recipes[0], original);
-    console.log('PASS real OffCKB v0.5.1 deployment, import, managed upgrade and CCC consumer');
+    console.log('PASS real OffCKB v0.5.1 deployment, receipt-only import, explicit artifact upgrade and CCC consumer');
   }
   if (process.platform !== 'win32') {
     // Run the published template with this checkout's CLI, even if a global

@@ -34,6 +34,15 @@ function selection(ws: Workspace, action: string, target: string, opt: PrepareOp
   if (entry?.pending) throw new Error('Deployment is pending. Run contract status.');
   if (explicit && action !== 'upgrade') throw new Error('--migration requires prepare upgrade');
   const known = entry && latest(entry)?.receipt;
+  if (entry && known && !entry.file) {
+    try {
+      ws.snapshotBinding(entry, file);
+    } catch (error) {
+      throw new Error(
+        (error as Error).message + '. Check the legacy record or reimport it with --artifact before upgrading.',
+      );
+    }
+  }
   if (
     known &&
     explicit &&

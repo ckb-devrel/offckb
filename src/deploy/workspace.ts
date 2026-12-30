@@ -17,7 +17,7 @@ import {
   getNewestMigrationFile,
   compareMigrationFiles,
 } from './migration';
-import { deploymentToml, tryRealpathNative, deploymentArtifactPath } from './toml';
+import { DeploymentToml, deploymentToml, tryRealpathNative, deploymentArtifactPath } from './toml';
 import { Plan, Receipt, readReceipt, sameReceipt } from './prepare';
 import { Signature } from './sign';
 
@@ -141,6 +141,18 @@ function regularFile(file: string) {
   const info = fs.lstatSync(file, { throwIfNoEntry: false });
   if (info && !info.isFile()) throw new Error('Expected a regular deployment file: ' + file);
   return !!info;
+}
+
+// v0.5.1 stored the supplied path verbatim. Compare its project-relative
+// identity while keeping the rest of the TOML (including the lock) exact.
+function sameBinding(actual: string, expected: string) {
+  const normalized = (source: string) => {
+    const data = toml.parse(source) as unknown as DeploymentToml;
+    const location = data.cells?.[0]?.location;
+    if (typeof location?.file === 'string' && location.file) location.file = deploymentArtifactPath(location.file);
+    return data;
+  };
+  return isDeepStrictEqual(normalized(actual), normalized(expected));
 }
 
 function matchingMigration(file: string, receipt: Receipt) {
@@ -440,7 +452,7 @@ export class Workspace {
     regularFile(path.join(dir, 'deployment.toml'));
     return { dir, migrations };
   }
-  snapshotBinding(c: RecordEntry) {
+  snapshotBinding(c: RecordEntry, artifact = c.pending?.plan.artifact.file) {
     const { dir } = this.preflightExport(c.network, c.exportKey);
     const tomlFile = path.join(dir, 'deployment.toml');
     if (!regularFile(tomlFile)) return null;
@@ -450,17 +462,27 @@ export class Workspace {
       if (digest !== c.pending.priorTomlSha256)
         throw new Error('Conflicting deployment TOML changed while pending: ' + tomlFile);
     } else {
-      if (!current?.file) throw new Error('Conflicting deployment TOML without a prior binding: ' + tomlFile);
-      this.versionTarget(c, current);
+      if (!current || (!current.file && !artifact))
+        throw new Error('Conflicting deployment TOML without a prior binding: ' + tomlFile);
+      // Verify an explicit artifact against an unbound legacy receipt without
+      // adopting its path until the operation succeeds.
+      this.versionTarget(c, current.file ? current : { ...current, file: artifact! });
     }
     return digest;
   }
   // Commit the intent first. After any crash status can rebuild both projections
   // from the journal. The plain JSON reader loses a pending outpoint before send.
-  save(options: { verifiedNetwork?: Network; promotion?: RecordEntry; priorTomlSha256?: string | null } = {}) {
+  save(
+    options: {
+      verifiedNetwork?: Network;
+      promotion?: RecordEntry;
+      priorTomlSha256?: string | null;
+      replaceBinding?: boolean;
+    } = {},
+  ) {
     if (this.conflictingStatus) this.quarantine();
     const { verifiedNetwork, promotion } = options;
-    const target = promotion && this.versionTarget(promotion, latest(promotion)!, true);
+    const target = promotion && this.versionTarget(promotion, latest(promotion)!, options.replaceBinding);
     // A crash while changing bindings may leave the old TOML at the new
     // generation. Only that exact file is safe to replace on restart.
     if (promotion && target?.expected && regularFile(target.tomlFile)) {
@@ -552,7 +574,7 @@ export class Workspace {
     if (!current) throw new Error('Cannot rebind a deployment without a confirmed version.');
     current.file = c.file = file;
     delete c.artifactWithdrawn;
-    this.save({ promotion: c });
+    this.save({ promotion: c, replaceBinding: true });
   }
   // A crash between journaling a rollback and moving its compatibility files
   // leaves archivePending set. Repeating this move is safe under the output lock.
@@ -616,7 +638,7 @@ export class Workspace {
     if (expected && !replaceBinding && regularFile(tomlFile)) {
       const actual = fs.readFileSync(tomlFile, 'utf8');
       if (actual === expected || sha256(actual) !== c.previousTomlSha256) {
-        if (actual !== expected && !isDeepStrictEqual(toml.parse(actual), toml.parse(expected)))
+        if (actual !== expected && !sameBinding(actual, expected))
           throw new Error('Conflicting deployment TOML: ' + tomlFile);
         return { file, existing, tomlFile, expected: undefined };
       }

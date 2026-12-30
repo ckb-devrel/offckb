@@ -212,15 +212,17 @@ function checkExport<T>(ws: Workspace, entry: RecordEntry, check: () => T) {
 
 function promote(ws: Workspace, c: RecordEntry, version: Version, spent: boolean) {
   const r = version.receipt;
-  assertOwnership(ws, c, r.tx_hash, r.index, r.type_id);
   const active = latest(c);
+  const replaceBinding = !!version.file;
+  version.file ||= c.file;
   const replay = active && sameReceipt(active.receipt, r);
   if (replay) version.file = c.file;
   // A detached release keeps its original chain identity even when its
   // local artifact was reassigned. Never publish a conflicting binding.
-  if (replay) updateArtifactClaim(ws, c);
-  else ws.assertArtifact(c.network, c.id, version.file);
   const prepareExport = () => {
+    assertOwnership(ws, c, r.tx_hash, r.index, r.type_id);
+    if (replay) updateArtifactClaim(ws, c);
+    else ws.assertArtifact(c.network, c.id, version.file);
     ws.checkNames(c.network, c.id, c.exportKey);
     version.migration = replay ? active.migration : migrationFile(ws, c, version);
     if (!c.pending || (replay && c.artifactWithdrawn)) return undefined;
@@ -239,7 +241,7 @@ function promote(ws: Workspace, c: RecordEntry, version: Version, spent: boolean
   delete c.ownershipWithdrawn;
   if (!replay) delete c.artifactWithdrawn;
   c.unavailable = spent ? 'cell_spent' : c.artifactWithdrawn ? 'artifact_conflict' : undefined;
-  ws.save({ promotion: c.artifactWithdrawn ? undefined : c, priorTomlSha256 });
+  ws.save({ promotion: c.artifactWithdrawn ? undefined : c, priorTomlSha256, replaceBinding });
 }
 
 function sameChain(entry: RecordEntry, chain: DeployChain) {
@@ -408,7 +410,12 @@ export async function reconcile(ws: Workspace, chain: DeployChain) {
       }
       // A withdrawn historical claimant must not prevent the current owner
       // and unrelated contracts from being checked in this pass.
-      if (!(e instanceof OwnershipConflict) || (!entry.ownershipWithdrawn && !entry.artifactWithdrawn)) throw e;
+      if (!(e instanceof OwnershipConflict) || (!entry.ownershipWithdrawn && !entry.artifactWithdrawn)) {
+        if (!failures.length) throw e;
+        // A fatal RPC, journal or intent failure still stops the pass.
+        failures.push(e instanceof Error ? e.message : String(e));
+        throw Object.assign(new Error(failures.join('\n')), { cause: e });
+      }
       logger.warn(entry.id + ': ' + e.message);
       continue;
     }
@@ -450,7 +457,7 @@ export async function stageImport(
 ) {
   const entry = ws.lookup(chain.network, id, key);
   if (entry?.pending) throw new Error('Resolve the pending transaction before importing.');
-  ws.assertArtifact(chain.network, id, file);
+  ws.assertArtifact(chain.network, id, file || entry?.file || '');
   if (entry?.archivePending) throw new Error('Run contract status to finish rollback recovery.');
   const result = await checkedVersion(chain, key, point.txHash, point.index, file);
   if (
@@ -500,10 +507,10 @@ export async function stageImport(
         delete current.inclusion;
         if (!spent) delete candidate.ownershipWithdrawn;
         candidate.unavailable = spent ? 'cell_spent' : undefined;
-        ws.rebind(candidate, file || candidate.file);
+        if (file) ws.rebind(candidate, file);
+        else ws.save({ promotion: candidate });
       } else {
         if (!entry) ws.journal.contracts.push(candidate);
-        version.file ||= candidate.file;
         promote(ws, candidate, version, spent);
       }
       return candidate;
@@ -1002,7 +1009,8 @@ export async function publish(
   const tx = await checkSubmission(chain, plan, signature);
   const candidate = entry ?? newEntry(chain, plan.contractId, plan.name, plan.artifact.file, managed);
   assertOwnership(ws, candidate, plan.txHash, 0, plan.typeId);
-  const priorTomlSha256 = replay && candidate.artifactWithdrawn ? undefined : ws.snapshotBinding(candidate);
+  const priorTomlSha256 =
+    replay && candidate.artifactWithdrawn ? undefined : ws.snapshotBinding(candidate, plan.artifact.file);
   if (!entry) ws.journal.contracts.push(candidate);
   entry = candidate;
   if (managed) entry.managed = true;
