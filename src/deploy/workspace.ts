@@ -18,7 +18,7 @@ import {
   compareMigrationFiles,
 } from './migration';
 import { DeploymentToml, deploymentToml, tryRealpathNative, deploymentArtifactPath } from './toml';
-import { Plan, Receipt, readReceipt, sameReceipt } from './prepare';
+import { Plan, Receipt, ReceiptIdentity, readReceipt, sameReceipt } from './prepare';
 import { Signature } from './sign';
 
 export interface Version {
@@ -155,7 +155,7 @@ function sameBinding(actual: string, expected: string) {
   return isDeepStrictEqual(normalized(actual), normalized(expected));
 }
 
-export function matchingMigration(file: string, receipt: Receipt) {
+function matchingMigration(file: string, receipt: ReceiptIdentity) {
   if (!regularFile(file)) return false;
   if (!sameReceipt(readReceipt(file), receipt)) throw new Error('Conflicting migration file: ' + file);
   return true;
@@ -163,8 +163,9 @@ export function matchingMigration(file: string, receipt: Receipt) {
 
 // Reserve a monotonically increasing legacy filename even when the clock moves
 // backwards or two deployments complete in the same second.
-export function nextMigration(dir: string) {
-  const newest = getNewestMigrationFile(dir);
+export function nextMigration(dir: string, floor?: string) {
+  const disk = getNewestMigrationFile(dir);
+  const newest = floor && (!disk || compareMigrationFiles(floor, disk) > 0) ? floor : disk;
   const now = getFormattedMigrationDate() + '.json';
   if (!newest || compareMigrationFiles(now, newest) > 0) return now;
   const last = path.basename(newest);
@@ -613,6 +614,26 @@ export class Workspace {
     for (const [from, to] of moves) fs.renameSync(from, to);
     for (const version of retired) version.archived = true;
     delete c.archivePending;
+  }
+  // Submission and promotion must agree about the exact successor. A
+  // removed predecessor still sets the lower bound for the next filename.
+  migrationFor(c: RecordEntry, receipt: ReceiptIdentity) {
+    const { migrations } = this.preflightExport(c.network, c.exportKey);
+    const active = latest(c);
+    const previous = active && path.join(migrations, safeName(active.migration));
+    if (active && previous) matchingMigration(previous, active.receipt);
+    const newest = getNewestMigrationFile(migrations);
+    if (newest && newest !== previous) {
+      if (!previous || compareMigrationFiles(newest, previous) >= 0) {
+        if (matchingMigration(newest, receipt)) return path.basename(newest);
+        throw new Error('Conflicting migration file: ' + newest);
+      }
+      // Only older history remains. Do not reuse an earlier timestamp or
+      // mistake this record for a new sibling added during confirmation.
+      if (!regularFile(newest) || readReceipt(newest).name !== c.exportKey)
+        throw new Error('Invalid earlier migration file: ' + newest);
+    }
+    return nextMigration(migrations, previous);
   }
   versionTarget(c: RecordEntry, v: Version, replaceBinding = false) {
     this.checkNames(c.network, c.id, c.exportKey);

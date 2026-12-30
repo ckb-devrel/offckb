@@ -1,5 +1,3 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ccc } from '@ckb-ccc/core';
 import { JsonRpcTransformers as rpc } from '@ckb-ccc/core/advanced';
@@ -10,20 +8,10 @@ import { logger } from '../util/logger';
 import { computeDataOccupiedCapacityShannons, computeMinCellCapacityShannons } from './capacity';
 import { DeployChain } from './chain';
 import { safeName } from './identity';
-import { getNewestMigrationFile } from './migration';
-import { Plan, Receipt, readReceipt, findReceipt, sameReceipt } from './prepare';
+import { Plan, Receipt, findReceipt, sameReceipt } from './prepare';
 import { Signature, checkSubmission, assertApproved } from './sign';
 import { readLiveCell, UnavailableCell } from './verify-prepared';
-import {
-  Workspace,
-  OwnershipConflict,
-  RecordEntry,
-  Submission,
-  Version,
-  latest,
-  nextMigration,
-  matchingMigration,
-} from './workspace';
+import { Workspace, OwnershipConflict, RecordEntry, Submission, Version, latest } from './workspace';
 
 export const CONFIRMATIONS = { devnet: 1, testnet: 2, mainnet: 24 };
 
@@ -107,21 +95,6 @@ async function checkedVersion(
       },
     },
   };
-}
-
-function migrationFile(ws: Workspace, entry: RecordEntry, v: Version) {
-  const { migrations } = ws.preflightExport(entry.network, entry.exportKey);
-  const newest = getNewestMigrationFile(migrations);
-  const active = latest(entry);
-  const previous = active && path.join(migrations, safeName(active.migration));
-  // A late sibling must not be hidden by allocating an even newer timestamp.
-  // Validate the named predecessor even when the successor already exists.
-  if (active && previous) matchingMigration(previous, active.receipt);
-  if (newest && newest !== previous) {
-    if (matchingMigration(newest, v.receipt)) return path.basename(newest);
-    throw new Error('Conflicting migration file: ' + newest);
-  }
-  return nextMigration(migrations);
 }
 
 function reserves(other: RecordEntry, hash: string, index: number, typeId?: string | null) {
@@ -235,7 +208,7 @@ function promote(ws: Workspace, c: RecordEntry, version: Version, spent: boolean
     if (replay) updateArtifactClaim(ws, c);
     else ws.assertArtifact(c.network, c.id, version.file);
     ws.checkNames(c.network, c.id, c.exportKey);
-    version.migration = replay ? active.migration : migrationFile(ws, c, version);
+    version.migration = replay ? active.migration : ws.migrationFor(c, version.receipt);
     if (!c.pending || (replay && c.artifactWithdrawn)) return undefined;
     const previous = ws.snapshotBinding(c);
     ws.versionTarget(c, version, true);
@@ -749,12 +722,17 @@ async function retryPredecessor(
   return { ...ws.summary(entry), predecessor: { txHash: plan.txHash, status: 'submitted' } };
 }
 
+function versionForApproval(entry: RecordEntry, approve: string) {
+  const matches = entry.versions.filter((v) => v.approvalDigest === approve);
+  return matches.filter((v) => v.inclusion !== 'conflicted').at(-1) ?? matches.at(-1);
+}
+
 export async function retryRelease(ws: Workspace, chain: DeployChain, id: string, approve: string) {
   const entry = ws.entries(chain.network).find((c) => c.id === id);
   if (!entry) throw new Error('Unknown contract ID.');
   const successor =
     entry.pending?.plan.approvalDigest ?? (entry.ownershipWithdrawn ? undefined : latest(entry)?.approvalDigest);
-  const predecessor = approve && successor !== approve && entry.versions.find((v) => v.approvalDigest === approve);
+  const predecessor = approve && successor !== approve && versionForApproval(entry, approve);
   if (predecessor && predecessor.inclusion === 'conflicted')
     throw new Error('Release already retired by a confirmed conflict.');
   if (predecessor) return retryPredecessor(ws, chain, entry, predecessor, approve);
@@ -769,14 +747,14 @@ function approvedAncestor(ws: Workspace, chain: DeployChain, child: Plan, approv
   for (const owner of ws.entries(chain.network)) {
     if (!sameChain(owner, chain)) continue;
     let plan: Plan;
-    const version = owner.versions.find((v) => v.approvalDigest === approve);
+    const version = versionForApproval(owner, approve);
     if (owner.pending?.plan.approvalDigest === approve) {
       plan = owner.pending.plan;
       checkIntent(owner, plan, approve);
     } else if (version) {
       plan = approvedVersion(ws, owner, version, approve).plan;
     } else {
-      const conflict = owner.conflicts?.find((c) => c.approvalDigest === approve);
+      const conflict = owner.conflicts?.filter((c) => c.approvalDigest === approve).at(-1);
       const ref = conflict && owner.previousReplays?.[approve];
       if (!ref) continue;
       plan = ws.readRecovery<Submission>(ref).plan;
@@ -810,12 +788,12 @@ export async function recoverConflict(
   if (!sameChain(entry, chain)) throw new Error('Deployment belongs to a different chain.');
   if (entry.archivePending) throw new Error('Run contract status to finish rollback recovery.');
   const current = latest(entry);
-  const historical = entry.versions.find(
-    (v) =>
-      (v !== current || (entry.pending && entry.pending.plan.txHash !== v.receipt.tx_hash)) &&
-      v.inclusion === 'superseded' &&
-      v.approvalDigest === approve,
-  );
+  const approved = versionForApproval(entry, approve);
+  const historical =
+    approved?.inclusion === 'superseded' &&
+    (approved !== current || (entry.pending && entry.pending.plan.txHash !== approved.receipt.tx_hash))
+      ? approved
+      : undefined;
   const imported = !historical && !entry.pending && !current?.approvalDigest ? current : undefined;
   const ref = imported && entry.importedTransactions?.[imported.receipt.tx_hash];
   const source = ref ? ws.readRecovery<Plan['transaction']>(ref) : undefined;
@@ -1021,26 +999,21 @@ export async function publish(
   }
   assertFreeInputs(ws, chain, plan);
   const active = entry && latest(entry);
+  const candidate = entry ?? newEntry(chain, plan.contractId, plan.name, plan.artifact.file, managed);
   const replay = retry && active?.receipt.tx_hash === plan.txHash;
   if (replay && entry) {
     if (!updateArtifactClaim(ws, entry)) ws.versionTarget(entry, active);
   } else {
     ws.assertArtifact(chain.network, plan.contractId, plan.artifact.file);
-    const { migrations } = ws.preflightExport(chain.network, plan.name);
-    // A first attempt or a pending successor will allocate a fresh migration.
-    // Detect unreadable or unsortable history before submitting the intent.
-    const newest = getNewestMigrationFile(migrations);
-    if (newest) {
-      if (!fs.lstatSync(newest).isFile()) throw new Error('Expected a regular migration file: ' + newest);
-      const receipt = readReceipt(newest);
-      if (receipt.name !== plan.name || (receipt.type_id ?? null) !== plan.typeId)
-        throw new Error('Conflicting migration file: ' + newest);
-      if (active) ws.versionTarget(entry!, active);
-      nextMigration(migrations);
-    }
+    ws.migrationFor(candidate, {
+      name: plan.name,
+      tx_hash: plan.txHash,
+      index: 0,
+      data_hash: plan.artifact.dataHash,
+      type_id: plan.typeId ?? undefined,
+    });
   }
   const tx = await checkSubmission(chain, plan, signature);
-  const candidate = entry ?? newEntry(chain, plan.contractId, plan.name, plan.artifact.file, managed);
   assertOwnership(ws, candidate, plan.txHash, 0, plan.typeId);
   const priorTomlSha256 =
     replay && candidate.artifactWithdrawn ? undefined : ws.snapshotBinding(candidate, plan.artifact.file);

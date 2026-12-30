@@ -24,7 +24,9 @@ export interface PrepareOptions {
   from?: string;
 }
 
-export function sameReceipt(a: Receipt, b: Receipt) {
+export type ReceiptIdentity = Pick<Receipt, 'name' | 'tx_hash' | 'index' | 'data_hash' | 'type_id'>;
+
+export function sameReceipt(a: ReceiptIdentity, b: ReceiptIdentity) {
   return (
     a.name === b.name &&
     a.tx_hash === b.tx_hash &&
