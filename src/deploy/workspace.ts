@@ -198,7 +198,11 @@ export class Workspace {
         for (const c of records) delete legacy[c.exportKey];
         (this.journal.unverified ??= {})[net] = legacy;
       }
-      if (this.repairing(net)) this.scripts[net] = Object.create(null);
+      const quarantined = this.journal.unverified?.[net];
+      if (quarantined) {
+        this.journal.unverified![net] = Object.assign(Object.create(null), quarantined);
+        this.scripts[net] = Object.create(null);
+      }
     }
     this.needsQuarantine = mismatch && this.splitExport;
   }
@@ -372,8 +376,8 @@ export class Workspace {
     this.assertArtifact(c.network, c.id, file);
     const current = latest(c);
     if (!current) throw new Error('Cannot rebind a deployment without a confirmed version.');
-    this.writeVersion(c, { ...current, file });
     current.file = c.file = file;
+    this.save({ promotion: c });
   }
   // A crash between journaling a rollback and moving its compatibility files
   // leaves archivePending set. Repeating this move is safe under the output lock.

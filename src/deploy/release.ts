@@ -17,6 +17,14 @@ import { Workspace, OwnershipConflict, RecordEntry, Submission, Version, latest,
 
 export const CONFIRMATIONS = { devnet: 1, testnet: 2, mainnet: 24 };
 
+async function hasDepth(chain: DeployChain, height: string, blockHash: string) {
+  const [canonical, tip] = await Promise.all([
+    callJsonRpc(chain.rpcUrl, 'get_block_hash', [height]),
+    callJsonRpc(chain.rpcUrl, 'get_tip_block_number', []),
+  ]);
+  return canonical === blockHash && BigInt(tip) - BigInt(height) + BigInt(1) >= BigInt(CONFIRMATIONS[chain.network]);
+}
+
 async function confirmed(chain: DeployChain, hash: string) {
   const response = await callJsonRpc(chain.rpcUrl, 'get_transaction', [hash]);
   const status = response?.tx_status;
@@ -31,15 +39,7 @@ async function confirmed(chain: DeployChain, hash: string) {
   }
   if (typeof height !== 'string' || !/^0x[a-f0-9]+$/.test(height))
     throw new Error('Cannot determine confirmation height.');
-  const [canonical, tip] = await Promise.all([
-    callJsonRpc(chain.rpcUrl, 'get_block_hash', [height]),
-    callJsonRpc(chain.rpcUrl, 'get_tip_block_number', []),
-  ]);
-  if (
-    canonical !== status.block_hash ||
-    BigInt(tip) - BigInt(height) + BigInt(1) < BigInt(CONFIRMATIONS[chain.network])
-  )
-    return null;
+  if (!(await hasDepth(chain, height, status.block_hash))) return null;
   return { blockHash: String(status.block_hash), height: String(height), tx };
 }
 
@@ -66,10 +66,11 @@ async function checkedVersion(
       throw new Error('Code Cell does not match the confirmed transaction.');
   } catch (error) {
     if (!(error instanceof UnavailableCell)) throw error;
-    // A reorg between confirmation and the live Cell lookup is not a spend.
-    if ((await callJsonRpc(chain.rpcUrl, 'get_block_hash', [height])) !== blockHash) return null;
     spent = true;
   }
+  // The same transaction may already be live again in a newer, shallow block.
+  // Never attribute either a live or a spent result to a detached inclusion.
+  if (!(await hasDepth(chain, height, blockHash))) return null;
   if (type && (type.args.length !== 66 || !type.eq({ ...TYPE_ID_SCRIPT.script, args: type.args })))
     throw new Error('Only plain and Type ID code Cells can be imported.');
   const size = BigInt(ccc.bytesFrom(data).length);
@@ -83,7 +84,9 @@ async function checkedVersion(
       migration: '',
       lock: rpc.scriptFrom(lock),
       receipt: {
-        name: safeName(name),
+        // Read-only legacy lookups need no filesystem-safe identifier.
+        // Managed imports and writes validate their names at the workspace boundary.
+        name,
         tx_hash: hash,
         index,
         type_id: type?.hash(),
@@ -276,6 +279,14 @@ export async function reconcile(ws: Workspace, chain: DeployChain) {
       if (ws.repairing(chain.network)) throw new Error('Cannot verify legacy export ' + name + ' during split repair.');
       continue;
     }
+    const rawIndex = dep.outPoint?.index;
+    if (
+      (typeof rawIndex !== 'number' && (typeof rawIndex !== 'string' || !/^(0x[0-9a-f]+|[0-9]+)$/.test(rawIndex))) ||
+      !Number.isInteger(Number(rawIndex)) ||
+      Number(rawIndex) < 0 ||
+      Number(rawIndex) > 0xffffffff
+    )
+      throw new Error('Invalid legacy output index for ' + name);
     const point = ccc.OutPoint.from(dep.outPoint);
     const index = Number(point.index);
     const checked = await checkedVersion(chain, name, point.txHash, index, '');
@@ -392,17 +403,11 @@ export async function stageImport(
       )
         (candidate.importedTransactions ??= {})[version.receipt.tx_hash] = result.transaction;
       if (current && sameReceipt(current.receipt, version.receipt)) {
-        const refreshed = {
-          ...current,
-          blockHash: version.blockHash,
-          height: version.height,
-          file: file || candidate.file,
-        };
-        ws.rebind(candidate, refreshed.file);
-        Object.assign(current, refreshed);
+        current.blockHash = version.blockHash;
+        current.height = version.height;
         if (!spent) delete candidate.ownershipWithdrawn;
         candidate.unavailable = spent ? 'cell_spent' : undefined;
-        ws.save();
+        ws.rebind(candidate, file || candidate.file);
       } else {
         if (!entry) ws.journal.contracts.push(candidate);
         version.file ||= candidate.file;
@@ -460,9 +465,77 @@ function approvedRelease(ws: Workspace, entry: RecordEntry, chain: DeployChain, 
   return approvedVersion(ws, entry, current, approve);
 }
 
+function dependsOn(child: Plan, parent: Plan) {
+  return (
+    child.txHash !== parent.txHash &&
+    child.transaction.inputs.some(
+      ({ previous_output: p }) => p.tx_hash === parent.txHash && !!parent.transaction.outputs[Number(p.index)],
+    )
+  );
+}
+
+function assertFreeInputs(ws: Workspace, plan: Plan) {
+  for (const other of ws.entries(plan.network)) {
+    // The approved predecessor may itself need replay while its dependent
+    // successor stays pending. Neither set of inputs can be reassigned.
+    if (!other.pending) continue;
+    const reservations = [other.pending.plan];
+    if (other.replay && dependsOn(other.pending.plan, other.replay.plan)) reservations.push(other.replay.plan);
+    for (const reserved of reservations) {
+      if (other.id === plan.contractId && reserved.approvalDigest === plan.approvalDigest) continue;
+      if (
+        reserved.inputs.some((a) =>
+          plan.inputs.some((b) => a.outPoint.tx_hash === b.outPoint.tx_hash && a.outPoint.index === b.outPoint.index),
+        )
+      )
+        throw new Error('An input is reserved by another pending deployment.');
+    }
+  }
+}
+
+async function retryPredecessor(
+  ws: Workspace,
+  chain: DeployChain,
+  entry: RecordEntry,
+  current: Version,
+  approve: string,
+) {
+  ws.requireReconciled(chain.network);
+  if (!sameChain(entry, chain)) throw new Error('Deployment belongs to a different chain.');
+  const release = approvedVersion(ws, entry, current, approve);
+  const { plan, signature } = release;
+  const child = entry.pending!.plan;
+  checkIntent(entry, child, child.approvalDigest);
+  if (!dependsOn(child, plan)) throw new Error('The pending transaction does not depend on this predecessor.');
+  await refreshEntry(ws, chain, entry);
+  if (!entry.pending) return ws.summary(entry);
+  const known = await callJsonRpc(chain.rpcUrl, 'get_transaction', [plan.txHash]);
+  if (known !== null && !['unknown', 'rejected'].includes(known?.tx_status?.status))
+    return { ...ws.summary(entry), predecessor: { txHash: plan.txHash, status: 'known' } };
+  assertOwnership(ws, entry, plan.txHash, 0, plan.typeId);
+  ws.assertArtifact(chain.network, entry.id, entry.file);
+  assertFreeInputs(ws, plan);
+  const tx = await checkSubmission(chain, plan, signature);
+  // Keep the successor pending even if sending the predecessor is interrupted.
+  // Only confirmation of that successor may publish a dependency.
+  entry.replay = { ...release, attempts: release.attempts + 1 };
+  ws.save();
+  const result = await callJsonRpc(chain.rpcUrl, 'send_transaction', [tx]);
+  if (result !== plan.txHash) throw new Error('Unexpected predecessor transaction hash returned by node.');
+  return { ...ws.summary(entry), predecessor: { txHash: plan.txHash, status: 'submitted' } };
+}
+
 export async function retryRelease(ws: Workspace, chain: DeployChain, id: string, approve: string) {
   const entry = ws.entries(chain.network).find((c) => c.id === id);
   if (!entry) throw new Error('Unknown contract ID.');
+  const current = latest(entry);
+  if (
+    entry.pending &&
+    current &&
+    current.approvalDigest === approve &&
+    entry.pending.plan.txHash !== current.receipt.tx_hash
+  )
+    return retryPredecessor(ws, chain, entry, current, approve);
   const { plan, signature } = approvedRelease(ws, entry, chain, approve);
   return publish(ws, chain, plan, signature, entry.managed, true);
 }
@@ -473,18 +546,22 @@ export async function retryRelease(ws: Workspace, chain: DeployChain, id: string
 function approvedAncestor(ws: Workspace, chain: DeployChain, child: Plan, approve: string) {
   for (const owner of ws.entries(chain.network)) {
     if (!sameChain(owner, chain)) continue;
-    const version =
-      owner.versions.find((v) => v.approvalDigest === approve) ??
-      owner.conflicts?.find((c) => c.rolledBack?.approvalDigest === approve)?.rolledBack;
-    if (!version) continue;
-    const { plan } = approvedVersion(ws, owner, version, approve);
-    if (
-      child.txHash !== plan.txHash &&
-      child.transaction.inputs.some(
-        ({ previous_output: p }) => p.tx_hash === plan.txHash && !!plan.transaction.outputs[Number(p.index)],
-      )
-    )
-      return { owner, plan };
+    let plan: Plan;
+    const version = owner.versions.find((v) => v.approvalDigest === approve);
+    if (owner.pending?.plan.approvalDigest === approve) {
+      plan = owner.pending.plan;
+      checkIntent(owner, plan, approve);
+    } else if (version) {
+      plan = approvedVersion(ws, owner, version, approve).plan;
+    } else {
+      const conflict = owner.conflicts?.find((c) => c.approvalDigest === approve);
+      const ref = conflict && owner.previousReplays?.[approve];
+      if (!ref) continue;
+      plan = ws.readRecovery<Submission>(ref).plan;
+      checkIntent(owner, plan, approve);
+      if (plan.txHash !== conflict.txHash) throw new Error('Retired transaction does not match the approved parent.');
+    }
+    if (dependsOn(child, plan)) return { owner, plan };
   }
   throw new Error('Expected a separately approved managed transaction providing an input to the pending release.');
 }
@@ -554,11 +631,13 @@ export async function recoverConflict(
       throw new Error('Expected a confirmed live predecessor with the same lock and Type ID.');
   }
   await chain.verify();
-  if ((await callJsonRpc(chain.rpcUrl, 'get_block_hash', [evidence.height])) !== evidence.blockHash)
+  if (!(await hasDepth(chain, evidence.height, evidence.blockHash)))
     throw new Error('Conflicting transaction is no longer canonical.');
   const rolledBack = current?.receipt.tx_hash === txHash ? entry.versions.pop() : undefined;
+  // A child may reference change from a transaction that never reached
+  // local promotion. Keep its approval selectable even after retirement.
+  if (release) (entry.previousReplays ??= {})[approve] = release;
   if (rolledBack) {
-    if (release) (entry.previousReplays ??= {})[approve] = release;
     delete entry.replay;
     const previous = latest(entry);
     entry.file = previous?.file ?? entry.file;
@@ -640,15 +719,7 @@ export async function publish(
     )
       throw new Error('Import the existing deployment first.');
   }
-  for (const other of ws.entries(chain.network)) {
-    if (
-      other !== entry &&
-      other.pending?.plan.inputs.some((a) =>
-        plan.inputs.some((b) => a.outPoint.tx_hash === b.outPoint.tx_hash && a.outPoint.index === b.outPoint.index),
-      )
-    )
-      throw new Error('An input is reserved by another pending deployment.');
-  }
+  assertFreeInputs(ws, plan);
   const localFile = entry && latest(entry)?.receipt.tx_hash === plan.txHash ? entry.file : plan.artifact.file;
   ws.assertArtifact(chain.network, plan.contractId, localFile);
   const tx = await checkSubmission(chain, plan, signature);

@@ -158,9 +158,8 @@ export async function runDeployments(
           if (plan.status === 'unchanged') {
             const entry = ws.lookup(network, item.id, item.name)!;
             if (entry.file !== item.file || (!legacy && !entry.managed)) {
-              ws.rebind(entry, item.file);
               if (!legacy) entry.managed = true;
-              ws.save();
+              ws.rebind(entry, item.file);
             }
             return { id: item.id, status: plan.status, txHash: plan.previous?.outPoint.tx_hash };
           }
