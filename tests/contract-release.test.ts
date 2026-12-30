@@ -27,11 +27,14 @@ import {
 import { nextMigration, withOutputLock, Workspace } from '../src/deploy/workspace';
 import { preview, runDeployments } from '../src/deploy/commands';
 import { contractRecords } from '../src/cmd/contract';
+import { logger } from '../src/util/logger';
 
 jest.mock('@inquirer/prompts', () => ({ confirm: jest.fn() }));
 
 jest.mock('../src/util/json-rpc', () => ({ callJsonRpc: jest.fn() }));
-jest.mock('../src/util/logger', () => ({ logger: { info: jest.fn(), warn: jest.fn(), debug: jest.fn() } }));
+jest.mock('../src/util/logger', () => ({
+  logger: { info: jest.fn(), warn: jest.fn(), debug: jest.fn(), result: jest.fn() },
+}));
 const request = jest.mocked(callJsonRpc);
 const hash = (byte: string): ccc.Hex => `0x${byte.repeat(32)}`;
 let root: string;
@@ -1466,8 +1469,16 @@ it('preserves newer pending evidence and withholds scripts until the matching jo
   await expect(publish(ws, chain, child.plan, child.signature, true)).rejects.toThrow('Deployment pending');
   const matching = fs.readFileSync(journal),
     evidence = fs.readFileSync(status);
+  const oldCopy = JSON.parse(oldScripts.toString());
+  const legacy = parent.tx.clone();
+  legacy.inputs[0].previousOutput.txHash = hash('ae');
+  oldCopy.testnet['independent.bc'] = legacyScript(plan, legacy.hash());
+  const normal = request.getMockImplementation()!;
+  request.mockImplementation(async (u, m, p) =>
+    m === 'get_transaction' && p[0] === legacy.hash() ? txResponse(legacy) : normal(u, m, p),
+  );
   fs.writeFileSync(journal, old);
-  fs.writeFileSync(scripts, oldScripts);
+  fs.writeFileSync(scripts, JSON.stringify(oldCopy));
   request.mockClear();
   await expect(withOutputLock(root, (w) => reconcile(w, chain))).rejects.toThrow('journal_behind');
   await expect(reconcile(new Workspace(root), chain)).rejects.toThrow('journal_behind');
@@ -1482,6 +1493,8 @@ it('preserves newer pending evidence and withholds scripts until the matching jo
     usable: false,
     txHash: child.tx.hash(),
   });
+  expect(new Workspace(root).scripts.testnet['independent.bc']).toEqual(oldCopy.testnet['independent.bc']);
+  expect(fs.readdirSync(ws.file('.offckb-recovery')).some((f) => f.startsWith('exports-'))).toBe(false);
   child.state.committed = true;
   expect((await reconcile(new Workspace(root), chain))[0].usable).toBe(true);
 });
@@ -1518,6 +1531,48 @@ it('retries a historical parent for a different pending ID without changing its 
   expect(final.entries(chain.network)[1].pending?.plan.txHash).toBe(child.tx.hash());
   expect(final.scripts.testnet[first.plan.name]?.cellDeps[0].cellDep.outPoint.txHash).toBe(next.tx.hash());
   expect(final.entries(chain.network)[0].versions[0].inclusion).toBe('superseded');
+  jest.spyOn(chainModule, 'deploymentChain').mockResolvedValue(chain);
+  await contractRecords('status', first.tx.hash(), { network: chain.network, output: root });
+  expect(logger.result).toHaveBeenCalledWith(
+    expect.objectContaining({
+      records: [
+        expect.objectContaining({
+          status: 'historical',
+          txHash: first.tx.hash(),
+          usable: false,
+          inclusion: 'unconfirmed',
+          current: expect.objectContaining({ txHash: next.tx.hash(), usable: true }),
+        }),
+      ],
+    }),
+  );
+  const childConflict = child.tx.clone();
+  childConflict.outputs[1].capacity -= BigInt(1);
+  const parentConflict = first.tx.clone();
+  parentConflict.outputs[1].capacity -= BigInt(1);
+  const prior = request.getMockImplementation()!;
+  request.mockImplementation(async (u, m, p) => {
+    if (m === 'get_transaction' && p[0] === childConflict.hash()) return txResponse(childConflict);
+    if (m === 'get_transaction' && p[0] === parentConflict.hash()) return txResponse(parentConflict);
+    return prior(u, m, p);
+  });
+  await recoverConflict(new Workspace(root), chain, 'child', child.plan.approvalDigest, childConflict.hash());
+  await rejectsCompetingPlan(first);
+  expect(await retryRelease(new Workspace(root), chain, 'counter', first.plan.approvalDigest)).toMatchObject({
+    txHash: next.tx.hash(),
+    predecessor: { status: 'submitted' },
+  });
+  expect(
+    await recoverConflict(new Workspace(root), chain, 'counter', first.plan.approvalDigest, parentConflict.hash()),
+  ).toMatchObject({
+    txHash: next.tx.hash(),
+    usable: true,
+    predecessor: { status: 'conflicted' },
+    outstandingReplays: [],
+  });
+  const recovered = new Workspace(root);
+  expect(recovered.scripts.testnet[first.plan.name]?.cellDeps[0].cellDep.outPoint.txHash).toBe(next.tx.hash());
+  expect(recovered.entries(chain.network)[0].versions[0].inclusion).toBe('conflicted');
 });
 
 it('archives a detached imported upgrade when a live competing upgrade spends the same predecessor', async () => {
@@ -1560,4 +1615,77 @@ it('archives a detached imported upgrade when a live competing upgrade spends th
   expect(disk.entries(chain.network)[0].conflicts?.[0].rolledBack?.receipt.tx_hash).toBe(external.hash());
   await importVersion(disk, chain, 'counter', undefined, { txHash: other.hash(), index: 0 }, 'dist/c.bc');
   expect(new Workspace(root).scripts.testnet.counter?.cellDeps[0].cellDep.outPoint.txHash).toBe(other.hash());
+});
+
+it('blocks divergent journals even when generation and scripts match', async () => {
+  const { ws, chain, plan } = await pendingFixture();
+  const journal = ws.file('deployments.json'),
+    status = ws.file('deployments-status.json');
+  const matching = fs.readFileSync(journal);
+  const conflict = JSON.parse(matching.toString());
+  conflict.contracts = [];
+  const evidence = fs.readFileSync(status);
+  fs.writeFileSync(journal, JSON.stringify(conflict, null, 2));
+  request.mockClear();
+  await expect(withOutputLock(root, (w) => reconcile(w, chain))).rejects.toThrow('journal_diverged');
+  expect(request).not.toHaveBeenCalled();
+  expect(fs.readFileSync(status)).toEqual(evidence);
+  fs.writeFileSync(journal, matching);
+  expect((await withOutputLock(root, (w) => reconcile(w, chain)))[0]).toMatchObject({
+    status: 'pending',
+    txHash: plan.txHash,
+  });
+});
+
+it('retains the unique Cell claim after a rollback reveals an artifact path reassigned to another ID', async () => {
+  const { chain, state, plan, tx, signature } = await fixture(Network.testnet, false);
+  const prior = tx.clone(),
+    another = tx.clone(),
+    conflict = tx.clone();
+  prior.inputs[0].previousOutput.txHash = hash('a1');
+  another.inputs[0].previousOutput.txHash = hash('a2');
+  conflict.outputs[1].capacity -= BigInt(1);
+  const normal = request.getMockImplementation()!;
+  request.mockImplementation(async (u, m, p) => {
+    if (m === 'get_transaction') {
+      for (const t of [prior, another, conflict]) if (p[0] === t.hash()) return txResponse(t);
+    }
+    return normal(u, m, p);
+  });
+  const ws = new Workspace(root);
+  const point = { txHash: prior.hash(), index: 0 };
+  await importVersion(ws, chain, 'counter', undefined, point, 'dist/old.bc', plan.name);
+  await publish(ws, chain, plan, signature, true);
+  await importVersion(ws, chain, 'other', undefined, { txHash: another.hash(), index: 0 }, 'dist/old.bc');
+  state.committed = false;
+  await expect(recoverConflict(ws, chain, 'counter', plan.approvalDigest, conflict.hash())).rejects.toThrow(
+    'artifact belongs',
+  );
+  const disk = new Workspace(root);
+  expect(disk.entries(chain.network)[0].unavailable).toBe('artifact_conflict');
+  await expect(importVersion(disk, chain, 'duplicate', undefined, point, 'dist/duplicate.bc')).rejects.toThrow(
+    'already tracked',
+  );
+  const rebound = await importVersion(disk, chain, 'counter', undefined, point, 'dist/free.bc');
+  expect(disk.summary(rebound).usable).toBe(true);
+  expect(disk.scripts.testnet.other?.cellDeps[0].cellDep.outPoint.txHash).toBe(another.hash());
+});
+
+it('clears superseded inclusion when a matching reimport verifies the same live receipt', async () => {
+  const { chain, ws, plan, state } = await pendingFixture();
+  state.committed = true;
+  await reconcile(ws, chain);
+  const entry = ws.entries(chain.network)[0];
+  entry.versions[0].inclusion = 'superseded';
+  ws.save();
+  const disk = new Workspace(root);
+  const refreshed = await importVersion(
+    disk,
+    chain,
+    'counter',
+    undefined,
+    { txHash: plan.txHash, index: 0 },
+    entry.file,
+  );
+  expect(disk.summary(refreshed)).toMatchObject({ usable: true, blockHash: hash('ab'), outstandingReplays: [] });
 });

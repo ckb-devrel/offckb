@@ -13,7 +13,15 @@ import { deploymentArtifactPath } from '../deploy/toml';
 import { formatShannonsInCkb } from '../deploy/capacity';
 import { Plan, Preview, PrepareOptions, readReceipt } from '../deploy/prepare';
 import { assertApproved, loadJson, signPlan, validatePlan } from '../deploy/sign';
-import { CONFIRMATIONS, importVersion, publish, reconcile, retryRelease, recoverConflict } from '../deploy/release';
+import {
+  CONFIRMATIONS,
+  importVersion,
+  publish,
+  reconcile,
+  retryRelease,
+  recoverConflict,
+  historicalStatus,
+} from '../deploy/release';
 import { withOutputLock, Workspace } from '../deploy/workspace';
 
 interface Options extends PrepareOptions {
@@ -179,7 +187,11 @@ export async function contractRecords(action: string, id: string | undefined, op
       return [await recoverConflict(ws, chain, id!, options.approve!, options.conflictingTx!, options.ancestorApprove)];
     const entries = await reconcile(ws, chain);
     const filtered = id ? entries.filter((c) => c.id === id || c.txHash === id) : entries;
-    if (id && !filtered.length) throw new Error('Unknown contract ID or transaction hash.');
+    if (id && !filtered.length) {
+      const history = await historicalStatus(ws, chain, id);
+      if (!history.length) throw new Error('Unknown contract ID or transaction hash.');
+      return history;
+    }
     return filtered;
   });
   logger.info(JSON.stringify(result, null, 2));

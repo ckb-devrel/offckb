@@ -22,7 +22,7 @@ export interface Version {
   file: string;
   migration: string;
   approvalDigest?: string;
-  inclusion?: 'superseded';
+  inclusion?: 'superseded' | 'conflicted';
 }
 export interface Submission {
   plan: Plan;
@@ -46,6 +46,7 @@ export interface RecordEntry {
   // A rollback may expose a predecessor now owned by another contract.
   // Its ownership stays withdrawn independently of subsequent liveness changes.
   ownershipWithdrawn?: boolean;
+  artifactWithdrawn?: boolean;
   // Store the verified external transaction without witnesses so that later
   // conflict evidence can be checked against the exact imported hash.
   importedTransactions?: Record<string, string | Plan['transaction']>;
@@ -68,6 +69,7 @@ interface Journal {
   // Unmanaged exports survive interrupted repair here. While a network is in
   // this map its entire public projection stays empty until all reads succeed.
   unverified?: Partial<NetworkMyScripts>;
+  restoreSources?: string[];
   withdrawn?: Partial<NetworkMyScripts>;
 }
 
@@ -149,7 +151,7 @@ export class Workspace {
   journal: Journal;
   scripts: NetworkMyScripts;
   private needsQuarantine = false;
-  private newerStatus?: { generation: number; backup: string };
+  private conflictingStatus?: { generation: number; backup: string; reason: 'journal_behind' | 'journal_diverged' };
   get splitExport() {
     return !!Object.keys(this.journal.unverified ?? {}).length;
   }
@@ -170,6 +172,7 @@ export class Workspace {
       !Array.isArray(this.journal.contracts)
     )
       throw new Error('Invalid deployment journal');
+    const initialDigest = sha256(JSON.stringify(this.journal, null, 2));
     for (const c of this.journal.contracts) {
       safeName(c.id);
       safeName(c.exportKey);
@@ -181,32 +184,48 @@ export class Workspace {
     this.scripts = load(file, { devnet: {}, testnet: {}, mainnet: {} });
     for (const net of Object.values(Network))
       this.scripts[net] = Object.assign(Object.create(null), this.scripts[net] ?? {});
-    const status = load<{ generation: number; scriptsSha256: string } | null>(
+    const status = load<{ generation: number; scriptsSha256: string; journalSha256?: string } | null>(
       this.file('deployments-status.json'),
       null,
     );
-    const mismatch =
-      !!(this.journal.generation || status) &&
-      (!status ||
-        status.generation !== this.journal.generation ||
-        !fs.existsSync(file) ||
-        sha256(fs.readFileSync(file)) !== status.scriptsSha256);
     // An older backup is not an interrupted forward write. Preserve the
     // newer status (including pending tx hashes) until its journal is restored.
     const backup = status && 'exports-' + sha256(JSON.stringify(status)) + '.json';
-    if (status && backup && status.generation > this.journal.generation)
-      this.newerStatus = { generation: status.generation, backup };
+    if (status && backup) {
+      const diverged =
+        status.generation === this.journal.generation &&
+        status.journalSha256 !== undefined &&
+        status.journalSha256 !== initialDigest;
+      if (status.generation > this.journal.generation || diverged)
+        this.conflictingStatus = {
+          generation: status.generation,
+          backup,
+          reason: diverged ? 'journal_diverged' : 'journal_behind',
+        };
+    }
     const recoveryDir = this.file('.offckb-recovery');
-    const withheld =
-      mismatch && backup && fs.existsSync(recoveryDir) && fs.lstatSync(recoveryDir).isDirectory()
-        ? load<Partial<NetworkMyScripts>>(path.join(recoveryDir, backup), {})
-        : {};
+    const source =
+      backup && fs.existsSync(recoveryDir) && fs.lstatSync(recoveryDir).isDirectory()
+        ? path.join(recoveryDir, backup)
+        : undefined;
+    const withheld = source ? load<Partial<NetworkMyScripts> | null>(source, null) : null;
+    // The empty projection can already match the restored status. Carry
+    // quarantine evidence forward across saves until revalidation finishes.
+    if (backup && withheld && !this.conflictingStatus && !this.journal.restoreSources?.includes(backup))
+      (this.journal.restoreSources ??= []).push(backup);
+    const mismatch =
+      !!(this.conflictingStatus || withheld) ||
+      (!!(this.journal.generation || status) &&
+        (!status ||
+          status.generation !== this.journal.generation ||
+          !fs.existsSync(file) ||
+          sha256(fs.readFileSync(file)) !== status.scriptsSha256));
     for (const net of Object.values(Network)) {
       const records = this.entries(net);
       if (
         mismatch &&
-        (this.newerStatus ||
-          Object.keys(withheld[net] ?? {}).length ||
+        (this.conflictingStatus ||
+          Object.keys(withheld?.[net] ?? {}).length ||
           this.repairing(net) ||
           records.length ||
           Object.keys(this.scripts[net]).length)
@@ -216,10 +235,10 @@ export class Workspace {
         const legacy = Object.assign(
           Object.create(null),
           this.journal.unverified?.[net],
-          withheld[net],
+          withheld?.[net],
           this.scripts[net],
         );
-        if (!this.newerStatus) for (const c of records) delete legacy[c.exportKey];
+        if (!this.conflictingStatus) for (const c of records) delete legacy[c.exportKey];
         (this.journal.unverified ??= {})[net] = legacy;
       }
       const quarantined = this.journal.unverified?.[net];
@@ -231,15 +250,16 @@ export class Workspace {
     this.needsQuarantine = mismatch && this.splitExport;
   }
   quarantine() {
-    if (this.newerStatus) {
-      const { generation, backup } = this.newerStatus;
+    if (this.conflictingStatus) {
+      const { generation, backup, reason } = this.conflictingStatus;
       const dir = folder(this.root, '.offckb-recovery');
       atomic(path.join(dir, backup), JSON.stringify(this.journal.unverified));
       atomic(this.file('scripts.json'), JSON.stringify(this.scripts, null, 2));
       throw new Error(
-        'journal_behind: restore deployments.json generation ' +
+        reason +
+          ': restore the matching deployments.json generation ' +
           generation +
-          ' and its recovery files before running contract status. Newer deployment evidence was preserved.',
+          ' and its recovery files before running contract status. The original status file was preserved.',
       );
     }
     if (this.needsQuarantine) this.save();
@@ -282,7 +302,7 @@ export class Workspace {
       if (c.id === id) continue;
       const pendingFile =
         c.pending?.plan.txHash === latest(c)?.receipt.tx_hash ? undefined : c.pending?.plan.artifact.file;
-      for (const other of [c.ownershipWithdrawn ? undefined : c.file, pendingFile]) {
+      for (const other of [c.artifactWithdrawn ? undefined : c.file, pendingFile]) {
         if (other && artifactKeys(other).some((k) => keys.has(k)))
           throw new OwnershipConflict('This artifact belongs to another deployment (' + c.id + '). Specify its --id.');
       }
@@ -319,7 +339,7 @@ export class Workspace {
       artifact: entry.file,
       status: entry.pending
         ? 'pending'
-        : entry.unavailable || entry.ownershipWithdrawn || !current
+        : entry.unavailable || entry.ownershipWithdrawn || entry.artifactWithdrawn || !current
           ? 'unavailable'
           : 'confirmed',
       usable:
@@ -327,9 +347,10 @@ export class Workspace {
         !entry.pending &&
         !entry.unavailable &&
         !entry.ownershipWithdrawn &&
+        !entry.artifactWithdrawn &&
         !this.repairing(entry.network),
-      reason: this.newerStatus
-        ? 'journal_behind'
+      reason: this.conflictingStatus
+        ? this.conflictingStatus.reason
         : this.repairing(entry.network)
           ? 'split_export'
           : (entry.unavailable ??
@@ -346,13 +367,16 @@ export class Workspace {
         current?.approvalDigest ??
         (!current ? conflict?.approvalDigest : undefined),
       lastConfirmed: current?.receipt,
-      blockHash: current?.inclusion === 'superseded' ? undefined : current?.blockHash,
+      blockHash: current?.inclusion ? undefined : current?.blockHash,
+      outstandingReplays: entry.versions
+        .filter((v) => v.inclusion === 'superseded')
+        .map((v) => ({ txHash: v.receipt.tx_hash, approvalDigest: v.approvalDigest })),
     };
   }
   // Commit the intent first. After any crash status can rebuild both projections
   // from the journal. The plain JSON reader loses a pending outpoint before send.
   save(options: { verifiedNetwork?: Network; promotion?: RecordEntry } = {}) {
-    if (this.newerStatus) this.quarantine();
+    if (this.conflictingStatus) this.quarantine();
     const { verifiedNetwork, promotion } = options;
     const { contracts, unverified } = this.journal;
     for (const c of contracts) {
@@ -363,7 +387,12 @@ export class Workspace {
       }
     }
     this.journal.generation++;
-    const saveJournal = () => atomic(this.file('deployments.json'), JSON.stringify(this.journal, null, 2));
+    let journalSha256: string;
+    const saveJournal = () => {
+      const content = JSON.stringify(this.journal, null, 2);
+      atomic(this.file('deployments.json'), content);
+      journalSha256 = sha256(content);
+    };
     saveJournal();
     // A crash after writing a migration must leave its exact filename in
     // the journal so status can repair it or recovery can archive it.
@@ -377,7 +406,14 @@ export class Workspace {
     }
     for (const c of contracts) {
       const current = latest(c);
-      if (this.repairing(c.network) || c.pending || c.unavailable || c.ownershipWithdrawn || !current)
+      if (
+        this.repairing(c.network) ||
+        c.pending ||
+        c.unavailable ||
+        c.ownershipWithdrawn ||
+        c.artifactWithdrawn ||
+        !current
+      )
         delete this.scripts[c.network][c.exportKey];
       else this.scripts[c.network][c.exportKey] = scriptFor(current.receipt);
     }
@@ -393,7 +429,9 @@ export class Workspace {
         restored = true;
       }
     }
-    if (repaired || restored) saveJournal();
+    const retire = this.splitExport ? [] : (this.journal.restoreSources ?? []);
+    if (retire.length) delete this.journal.restoreSources;
+    if (repaired || restored || retire.length) saveJournal();
     atomic(
       this.file('deployments-status.json'),
       JSON.stringify(
@@ -401,6 +439,7 @@ export class Workspace {
           schema: 1,
           generation: this.journal.generation,
           scriptsSha256: sha256(body),
+          journalSha256: journalSha256!,
           unverifiedNetworks: Object.keys(this.journal.unverified ?? {}),
           contracts: contracts.map((c) => this.summary(c)),
         },
@@ -408,6 +447,10 @@ export class Workspace {
         2,
       ),
     );
+    for (const name of retire) {
+      if (/^exports-[a-f0-9]{64}\.json$/.test(name))
+        fs.rmSync(path.join(folder(this.root, '.offckb-recovery'), name), { force: true });
+    }
     this.needsQuarantine = false;
   }
   rebind(c: RecordEntry, file: string) {
@@ -415,6 +458,7 @@ export class Workspace {
     const current = latest(c);
     if (!current) throw new Error('Cannot rebind a deployment without a confirmed version.');
     current.file = c.file = file;
+    delete c.artifactWithdrawn;
     this.save({ promotion: c });
   }
   // A crash between journaling a rollback and moving its compatibility files

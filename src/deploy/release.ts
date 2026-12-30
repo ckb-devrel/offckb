@@ -147,6 +147,28 @@ function assertOwnership(ws: Workspace, entry: RecordEntry, hash: string, index:
   }
 }
 
+// Local file ownership and the on-chain claim can change independently.
+function updateClaims(ws: Workspace, entry: RecordEntry, receipt: Receipt) {
+  let conflict: OwnershipConflict | undefined;
+  try {
+    assertOwnership(ws, entry, receipt.tx_hash, receipt.index, receipt.type_id);
+    delete entry.ownershipWithdrawn;
+  } catch (error) {
+    if (!(error instanceof OwnershipConflict)) throw error;
+    entry.ownershipWithdrawn = true;
+    conflict = error;
+  }
+  try {
+    ws.assertArtifact(entry.network, entry.id, entry.file);
+    delete entry.artifactWithdrawn;
+  } catch (error) {
+    if (!(error instanceof OwnershipConflict)) throw error;
+    entry.artifactWithdrawn = true;
+    conflict ??= error;
+  }
+  return conflict;
+}
+
 // Matching both identifiers prevents a newer release's signature from being
 // selected for a restored predecessor. Retry also verifies the full approval.
 function matchesVersion(release: Submission, version: Version) {
@@ -169,6 +191,7 @@ function promote(ws: Workspace, c: RecordEntry, version: Version, spent: boolean
   c.replay = c.pending;
   delete c.pending;
   delete c.ownershipWithdrawn;
+  delete c.artifactWithdrawn;
   c.unavailable = spent ? 'cell_spent' : undefined;
   ws.save({ promotion: c });
 }
@@ -243,19 +266,15 @@ export async function refreshEntry(ws: Workspace, chain: DeployChain, entry: Rec
     if (!sameReceipt(active.receipt, v.receipt) || !rpc.scriptTo(active.lock).eq(rpc.scriptTo(v.lock)))
       throw new Error('Confirmed deployment differs from local records.');
     if (!spent) {
-      try {
-        assertOwnership(ws, entry, v.receipt.tx_hash, v.receipt.index, v.receipt.type_id);
-        ws.assertArtifact(entry.network, entry.id, entry.file);
-      } catch (e) {
-        if (!(e instanceof OwnershipConflict)) throw e;
-        entry.ownershipWithdrawn = true;
-        entry.unavailable = 'ownership_conflict';
+      const conflict = updateClaims(ws, entry, v.receipt);
+      if (conflict) {
+        entry.unavailable = entry.ownershipWithdrawn ? 'ownership_conflict' : 'artifact_conflict';
         ws.save();
-        throw e;
+        throw conflict;
       }
-      delete entry.ownershipWithdrawn;
     }
-    if (!entry.ownershipWithdrawn && (entry.unavailable || ws.repairing(entry.network))) ws.writeVersion(entry, active);
+    if (!entry.ownershipWithdrawn && !entry.artifactWithdrawn && (entry.unavailable || ws.repairing(entry.network)))
+      ws.writeVersion(entry, active);
     active.height = v.height;
     active.blockHash = v.blockHash;
     delete active.inclusion;
@@ -335,7 +354,7 @@ export async function reconcile(ws: Workspace, chain: DeployChain) {
     } catch (e) {
       // A withdrawn historical claimant must not prevent the current owner
       // and unrelated contracts from being checked in this pass.
-      if (!(e instanceof OwnershipConflict) || entry.unavailable !== 'ownership_conflict') throw e;
+      if (!(e instanceof OwnershipConflict) || (!entry.ownershipWithdrawn && !entry.artifactWithdrawn)) throw e;
       logger.warn(entry.id + ': ' + e.message);
       continue;
     }
@@ -421,6 +440,7 @@ export async function stageImport(
       if (current && sameReceipt(current.receipt, version.receipt)) {
         current.blockHash = version.blockHash;
         current.height = version.height;
+        delete current.inclusion;
         if (!spent) delete candidate.ownershipWithdrawn;
         candidate.unavailable = spent ? 'cell_spent' : undefined;
         ws.rebind(candidate, file || candidate.file);
@@ -494,6 +514,10 @@ function dependsOn(child: Plan, parent: Plan) {
 // direct dependents, even when a parent's ID now has a newer release.
 function* dependents(ws: Workspace, entries: RecordEntry[]) {
   for (const entry of entries) {
+    for (const version of entry.versions) {
+      if (version.inclusion === 'superseded' && version.approvalDigest)
+        yield { entry, child: approvedVersion(ws, entry, version, version.approvalDigest).plan };
+    }
     const active = latest(entry);
     let child = entry.pending?.plan;
     if (child) checkIntent(entry, child, child.approvalDigest);
@@ -542,12 +566,19 @@ async function retryPredecessor(
   const active = latest(entry)!;
   const entries = ws.entries(chain.network).filter((c) => sameChain(c, chain));
   const children = [...dependents(ws, entries)].filter((d) => dependsOn(d.child, plan)).map((d) => d.entry);
-  if (!children.length && !entry.pending && active.approvalDigest && entry.unavailable !== 'reorg_rollback') {
+  if (
+    !children.length &&
+    current.inclusion !== 'superseded' &&
+    !entry.pending &&
+    active.approvalDigest &&
+    entry.unavailable !== 'reorg_rollback'
+  ) {
     const latestPlan = approvedVersion(ws, entry, active, active.approvalDigest).plan;
     if (dependsOn(latestPlan, plan)) children.push(entry);
   }
-  if (!children.length) throw new Error('No pending or detached successor depends on this predecessor.');
-  let needed = false;
+  if (!children.length && current.inclusion !== 'superseded')
+    throw new Error('No pending or detached successor depends on this predecessor.');
+  let needed = current.inclusion === 'superseded';
   for (const dependent of children) {
     await refreshEntry(ws, chain, dependent);
     ws.save();
@@ -639,11 +670,18 @@ export async function recoverConflict(
   if (!sameChain(entry, chain)) throw new Error('Deployment belongs to a different chain.');
   if (entry.archivePending) throw new Error('Run contract status to finish rollback recovery.');
   const current = latest(entry);
-  const imported = !entry.pending && !current?.approvalDigest ? current : undefined;
+  const historical = entry.versions.find(
+    (v) => v !== current && v.inclusion === 'superseded' && v.approvalDigest === approve,
+  );
+  const imported = !historical && !entry.pending && !current?.approvalDigest ? current : undefined;
   const ref = imported && entry.importedTransactions?.[imported.receipt.tx_hash];
   const source = ref ? ws.readRecovery<Plan['transaction']>(ref) : undefined;
   if (imported && !source) throw new Error('No approved release for this contract.');
-  const release = imported ? undefined : approvedRelease(ws, entry, chain, approve);
+  const release = historical
+    ? approvedVersion(ws, entry, historical, approve)
+    : imported
+      ? undefined
+      : approvedRelease(ws, entry, chain, approve);
   const txHash = imported?.receipt.tx_hash ?? release!.plan.txHash;
   if (imported && approve !== txHash) throw new Error('Approve the exact orphaned imported transaction hash.');
   if (imported && rpc.transactionTo(source!).hash() !== txHash)
@@ -711,17 +749,7 @@ export async function recoverConflict(
     entry.file = previous?.file ?? entry.file;
     // Reserve an unavailable predecessor unless another owner already has
     // its identity. Liveness alone cannot release a Type ID or artifact path.
-    if (previous) {
-      try {
-        const r = previous.receipt;
-        assertOwnership(ws, entry, r.tx_hash, r.index, r.type_id);
-        ws.assertArtifact(chain.network, entry.id, entry.file);
-        delete entry.ownershipWithdrawn;
-      } catch (e) {
-        if (!(e instanceof OwnershipConflict)) throw e;
-        entry.ownershipWithdrawn = true;
-      }
-    }
+    if (previous) updateClaims(ws, entry, previous.receipt);
     entry.archivePending = true;
   }
   (entry.conflicts ??= []).push({
@@ -735,12 +763,40 @@ export async function recoverConflict(
   });
   if (parent && latest(parent.owner)?.receipt.tx_hash === parent.plan.txHash)
     parent.owner.unavailable = 'reorg_rollback';
+  if (historical) {
+    historical.inclusion = 'conflicted';
+    ws.save();
+    return { ...ws.summary(entry), predecessor: { txHash, status: 'conflicted' } };
+  }
   delete entry.pending;
   entry.unavailable = latest(entry) ? 'revalidation_required' : undefined;
   ws.save();
   await refreshEntry(ws, chain, entry);
   ws.save();
   return ws.summary(entry);
+}
+
+export async function historicalStatus(ws: Workspace, chain: DeployChain, hash: string) {
+  const records = [];
+  for (const c of ws.entries(chain.network)) {
+    const version = c.versions.find((v) => v.receipt.tx_hash === hash);
+    const retired = c.conflicts?.find((v) => v.txHash === hash);
+    if (!version && !retired) continue;
+    const inclusion = sameChain(c, chain) ? await confirmed(chain, hash) : null;
+    records.push({
+      network: chain.network,
+      id: c.id,
+      txHash: hash,
+      status: 'historical',
+      usable: false,
+      inclusion: inclusion ? 'confirmed' : retired ? 'conflicted' : 'unconfirmed',
+      blockHash: inclusion?.blockHash,
+      height: inclusion?.height,
+      approvalDigest: version?.approvalDigest ?? retired?.approvalDigest,
+      current: ws.summary(c),
+    });
+  }
+  return records;
 }
 
 export async function publish(
