@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import toml from '@iarna/toml';
 import { ccc } from '@ckb-ccc/core';
 import { JsonRpcTransformers as rpc } from '@ckb-ccc/core/advanced';
 import { Network } from '../type/base';
@@ -29,6 +31,7 @@ export interface Version {
   approvalDigest?: string;
   inclusion?: 'superseded' | 'conflicted';
   archived?: boolean;
+  archiveDirectory?: string;
 }
 export interface Submission {
   plan: Plan;
@@ -53,6 +56,7 @@ export interface RecordEntry {
   // Its ownership stays withdrawn independently of subsequent liveness changes.
   ownershipWithdrawn?: boolean;
   artifactWithdrawn?: boolean;
+  previousTomlSha256?: string;
   // Store the verified external transaction without witnesses so that later
   // conflict evidence can be checked against the exact imported hash.
   importedTransactions?: Record<string, string | Plan['transaction']>;
@@ -121,6 +125,14 @@ function folder(root: string, ...segments: string[]) {
     if (!fs.lstatSync(root).isDirectory()) throw new Error('Refusing a linked deployment directory.');
   }
   return root;
+}
+
+function sameDirectory(a: string, b: string) {
+  const left = fs.lstatSync(a, { bigint: true, throwIfNoEntry: false });
+  const right = fs.lstatSync(b, { bigint: true, throwIfNoEntry: false });
+  if (!left?.isDirectory() || !right?.isDirectory()) return false;
+  if (left.ino && right.ino) return left.dev === right.dev && left.ino === right.ino;
+  return fs.realpathSync.native(a) === fs.realpathSync.native(b);
 }
 
 function regularFile(file: string) {
@@ -334,13 +346,19 @@ export class Workspace {
     this.requireReconciled(network);
     safeName(id);
     safeName(key);
+    const dir = (name: string) => path.join(this.root, network, name);
     if (
       id !== key &&
       (Object.prototype.hasOwnProperty.call(this.scripts[network], id) ||
-        getNewestMigrationFile(path.join(this.root, network, id, 'migrations')))
+        (getNewestMigrationFile(path.join(dir(id), 'migrations')) && !sameDirectory(dir(id), dir(key))))
     )
       throw new Error('Contract ID conflicts with an existing legacy export key.');
-    const matches = this.entries(network).filter((c) => [c.id, c.exportKey].some((n) => n === id || n === key));
+    const matches = this.entries(network).filter(
+      (c) =>
+        [c.id, c.exportKey].some((n) => n === id || n === key) ||
+        sameDirectory(dir(c.exportKey), dir(key)) ||
+        sameDirectory(dir(c.exportKey), dir(id)),
+    );
     if (matches.length > 1 || matches.some((c) => c.id !== id || c.exportKey !== key))
       throw new Error('Contract ID or export key already belongs to another deployment.');
     return matches[0] as RecordEntry | undefined;
@@ -413,7 +431,13 @@ export class Workspace {
   save(options: { verifiedNetwork?: Network; promotion?: RecordEntry } = {}) {
     if (this.conflictingStatus) this.quarantine();
     const { verifiedNetwork, promotion } = options;
-    const target = promotion && this.versionTarget(promotion, latest(promotion)!);
+    const target = promotion && this.versionTarget(promotion, latest(promotion)!, true);
+    // A crash while changing bindings may leave the old TOML at the new
+    // generation. Only that exact file is safe to replace on restart.
+    if (promotion && target?.expected && regularFile(target.tomlFile)) {
+      const previous = sha256(fs.readFileSync(target.tomlFile));
+      if (previous !== sha256(target.expected)) promotion.previousTomlSha256 = previous;
+    }
     const { contracts, unverified } = this.journal;
     for (const c of contracts) {
       for (const refs of [c.previousReplays, c.importedTransactions]) {
@@ -467,7 +491,9 @@ export class Workspace {
     }
     const retire = this.splitExport ? [] : (this.journal.restoreSources ?? []);
     if (retire.length) delete this.journal.restoreSources;
-    if (repaired || restored || retire.length) saveJournal();
+    const changedBinding = promotion?.previousTomlSha256;
+    if (promotion) delete promotion.previousTomlSha256;
+    if (repaired || restored || retire.length || changedBinding) saveJournal();
     atomic(
       this.file('deployments-status.json'),
       JSON.stringify(
@@ -509,7 +535,13 @@ export class Workspace {
     const moves: [string, string][] = [];
     for (const version of retired) {
       const file = path.join(migrations, safeName(version.migration));
-      const archive = folder(this.root, c.network, c.exportKey, 'orphaned', version.receipt.tx_hash);
+      const archive = folder(
+        this.root,
+        c.network,
+        c.exportKey,
+        'orphaned',
+        version.archiveDirectory ?? version.receipt.tx_hash,
+      );
       const destination = path.join(archive, version.migration);
       const exists = matchingMigration(file, version.receipt);
       const archived = matchingMigration(destination, version.receipt);
@@ -529,7 +561,7 @@ export class Workspace {
     for (const version of retired) version.archived = true;
     delete c.archivePending;
   }
-  versionTarget(c: RecordEntry, v: Version) {
+  versionTarget(c: RecordEntry, v: Version, replaceBinding = false) {
     const { dir, migrations } = this.preflightExport(c.network, c.exportKey);
     const file = path.join(migrations, safeName(v.migration));
     const existing = matchingMigration(file, v.receipt);
@@ -538,24 +570,39 @@ export class Workspace {
     const newest = getNewestMigrationFile(migrations);
     if (newest && newest !== file && compareMigrationFiles(newest, file) >= 0)
       throw new Error('Conflicting newer migration file: ' + newest);
-    return { dir, file, existing };
-  }
-  writeVersion(c: RecordEntry, v: Version, target = this.versionTarget(c, v)) {
-    const { dir, file, existing } = target;
-    if (!existing) {
-      folder(this.root, c.network, c.exportKey, 'migrations');
-      atomic(file, JSON.stringify({ cell_recipes: [v.receipt], dep_group_recipes: [] }, null, 2));
-    }
-    if (v.file)
-      atomic(
-        path.join(dir, 'deployment.toml'),
-        deploymentToml({
+    const tomlFile = path.join(dir, 'deployment.toml');
+    const expected = v.file
+      ? deploymentToml({
           name: c.exportKey,
           enableTypeId: !!v.receipt.type_id,
           binFilePath: v.file,
           lockScript: ccc.Script.from(rpc.scriptTo(v.lock)),
-        }),
-      );
+        })
+      : undefined;
+    // An import without an artifact does not own a local TOML binding.
+    // Check bound files during ordinary status and before replay.
+    if (expected && !replaceBinding && regularFile(tomlFile)) {
+      const actual = fs.readFileSync(tomlFile, 'utf8');
+      if (actual === expected || sha256(actual) !== c.previousTomlSha256) {
+        if (actual !== expected && !isDeepStrictEqual(toml.parse(actual), toml.parse(expected)))
+          throw new Error('Conflicting deployment TOML: ' + tomlFile);
+        return { file, existing, tomlFile, expected: undefined };
+      }
+    }
+    return { file, existing, tomlFile, expected };
+  }
+  ensureVersion(c: RecordEntry, v: Version) {
+    const target = this.versionTarget(c, v);
+    if (!target.existing || target.expected) this.writeVersion(c, v, target);
+    delete c.previousTomlSha256;
+  }
+  writeVersion(c: RecordEntry, v: Version, target = this.versionTarget(c, v)) {
+    const { file, existing, tomlFile, expected } = target;
+    if (!existing) {
+      folder(this.root, c.network, c.exportKey, 'migrations');
+      atomic(file, JSON.stringify({ cell_recipes: [v.receipt], dep_group_recipes: [] }, null, 2));
+    }
+    if (expected) atomic(tomlFile, expected);
   }
 }
 

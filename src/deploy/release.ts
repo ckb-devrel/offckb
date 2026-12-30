@@ -122,18 +122,43 @@ function reserves(other: RecordEntry, hash: string, index: number, typeId?: stri
   );
 }
 
-function assertOwnership(ws: Workspace, entry: RecordEntry, hash: string, index: number, typeId?: string | null) {
+function samePoint(point: { txHash: string; index: unknown }, hash: string, index: number) {
+  return (
+    typeof point.txHash === 'string' &&
+    point.txHash.toLowerCase() === hash.toLowerCase() &&
+    Number(point.index) === index
+  );
+}
+
+function assertOwnership(
+  ws: Workspace,
+  entry: RecordEntry,
+  hash: string,
+  index: number,
+  typeId?: string | null,
+  historical = false,
+) {
   for (const other of ws.entries(entry.network)) {
+    // Historical resubmission never publishes or reassigns the output.
+    // Only the exact same Cell may already be exported by an incumbent.
+    const receipt = latest(other)?.receipt;
+    if (
+      historical &&
+      receipt?.tx_hash === hash &&
+      receipt.index === index &&
+      (receipt.type_id ?? null) === (typeId ?? null)
+    )
+      continue;
     if (other !== entry && reserves(other, hash, index, typeId))
       throw new OwnershipConflict('Cell or Type ID is already tracked by another contract (' + other.id + ').');
   }
   for (const [name, script] of Object.entries(ws.legacyScripts(entry.network))) {
     if (name === entry.exportKey) continue;
     const point = script?.cellDeps?.[0]?.cellDep?.outPoint;
+    if (historical && point && samePoint(point, hash, index)) continue;
     if (
       point &&
-      ((point.txHash === hash && Number(point.index) === index) ||
-        (!!typeId && script?.hashType === 'type' && script.codeHash === typeId))
+      (samePoint(point, hash, index) || (!!typeId && script?.hashType === 'type' && script.codeHash === typeId))
     )
       throw new OwnershipConflict('Cell already has an export key (' + name + '). Import its original migration.');
   }
@@ -277,8 +302,15 @@ export async function refreshEntry(ws: Workspace, chain: DeployChain, entry: Rec
         throw conflict;
       }
     }
-    if (!entry.ownershipWithdrawn && !entry.artifactWithdrawn && (entry.unavailable || ws.repairing(entry.network)))
-      ws.writeVersion(entry, active);
+    if (!entry.ownershipWithdrawn && !entry.artifactWithdrawn) {
+      try {
+        ws.ensureVersion(entry, active);
+      } catch (error) {
+        entry.unavailable = 'export_conflict';
+        ws.save();
+        throw error;
+      }
+    }
     entry.unavailable = spent ? 'cell_spent' : undefined;
   }
 }
@@ -423,8 +455,7 @@ export async function stageImport(
     }
   } else {
     const legacy = ws.scripts[chain.network][key]?.cellDeps?.[0]?.cellDep.outPoint;
-    if (legacy && (legacy.txHash !== point.txHash || Number(legacy.index) !== point.index))
-      throw new Error('Export key is already in use.');
+    if (legacy && !samePoint(legacy, point.txHash, point.index)) throw new Error('Export key is already in use.');
     const existing = findReceipt('inspect', key, { network: chain.network, output: ws.root });
     if (existing && !sameReceipt(existing, version.receipt))
       throw new Error('A different migration already owns this export key.');
@@ -617,7 +648,14 @@ async function retryPredecessor(
     ws.save();
     return { ...ws.summary(entry), predecessor: { txHash: plan.txHash, status: 'known' } };
   }
-  assertOwnership(ws, entry, plan.txHash, 0, plan.typeId);
+  if (
+    current.receipt.index !== 0 ||
+    current.receipt.data_hash !== plan.artifact.dataHash ||
+    (current.receipt.type_id ?? null) !== plan.typeId ||
+    !rpc.scriptTo(current.lock).eq(rpc.scriptTo(plan.controlLock))
+  )
+    throw new Error('Historical receipt does not match the approved deployment.');
+  assertOwnership(ws, entry, plan.txHash, 0, plan.typeId, true);
   assertFreeInputs(ws, chain, plan);
   const tx = await checkSubmission(chain, plan, signature);
   // Preserve the pending or detached successor, its approval and its
@@ -635,7 +673,8 @@ async function retryPredecessor(
 export async function retryRelease(ws: Workspace, chain: DeployChain, id: string, approve: string) {
   const entry = ws.entries(chain.network).find((c) => c.id === id);
   if (!entry) throw new Error('Unknown contract ID.');
-  const successor = entry.pending?.plan.approvalDigest ?? latest(entry)?.approvalDigest;
+  const successor =
+    entry.pending?.plan.approvalDigest ?? (entry.ownershipWithdrawn ? undefined : latest(entry)?.approvalDigest);
   const predecessor = approve && successor !== approve && entry.versions.find((v) => v.approvalDigest === approve);
   if (predecessor && predecessor.inclusion === 'conflicted')
     throw new Error('Release already retired by a confirmed conflict.');
@@ -777,6 +816,13 @@ export async function recoverConflict(
     // its identity. Liveness alone cannot release a Type ID or artifact path.
     if (previous) updateClaims(ws, entry, previous.receipt);
     entry.archivePending = true;
+  }
+  // Persist a stable destination before the first file move. The same
+  // transaction can be confirmed, imported and retired again after a reorg.
+  const retired = rolledBack ?? historical;
+  if (retired) {
+    const count = entry.conflicts?.filter((c) => c.txHash === txHash).length ?? 0;
+    retired.archiveDirectory = count ? txHash + '-' + (count + 1) : txHash;
   }
   (entry.conflicts ??= []).push({
     txHash,

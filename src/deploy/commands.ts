@@ -109,7 +109,7 @@ export async function runDeployments(
       }
     }
     const chain = await deploymentChain(network);
-    const imports: Array<Awaited<ReturnType<typeof stageImport>>> = [];
+    const imports = new Map<Selection, Awaited<ReturnType<typeof stageImport>>>();
     for (const item of selected) {
       const entry = ws.lookup(network, item.id, item.name);
       let owner;
@@ -135,21 +135,24 @@ export async function runDeployments(
           owner = staged.version.lock;
           const receipt = staged.version.receipt;
           if (
-            imports.some(
+            [...imports.values()].some(
               ({ version: { receipt: r } }) =>
                 (r.tx_hash === receipt.tx_hash && r.index === receipt.index) ||
                 (r.type_id && r.type_id === receipt.type_id),
             )
           )
             throw new Error('Duplicate deployment Cell or Type ID in batch.');
-          imports.push(staged);
+          imports.set(item, staged);
         }
       }
-      if (item.receipt && (!owner || new ccc.Address(rpc.scriptTo(owner), 'ckt').toString() !== from))
+      if (item.receipt && !owner)
+        throw new Error(
+          'No active deployment for ' + item.id + '. Run offckb contract import with the matching receipt first.',
+        );
+      if (item.receipt && owner && new ccc.Address(rpc.scriptTo(owner), 'ckt').toString() !== from)
         throw new Error('The selected account does not control ' + item.name);
     }
     for (const item of selected) ws.preflightExport(network, item.name);
-    for (const staged of imports) staged.commit();
     const releases = [];
     for (const item of selected) {
       const result = await withDeployTool(
@@ -157,11 +160,6 @@ export async function runDeployments(
         async (tool) => {
           const plan = await prepareContract(tool, item);
           if (plan.status === 'unchanged') {
-            const entry = ws.lookup(network, item.id, item.name)!;
-            if (entry.file !== item.file || (!legacy && !entry.managed)) {
-              if (!legacy) entry.managed = true;
-              ws.rebind(entry, item.file);
-            }
             return { id: item.id, status: plan.status, txHash: plan.previous?.outPoint.tx_hash };
           }
           logger.info(
@@ -180,6 +178,16 @@ export async function runDeployments(
         },
         chain,
       );
+      // Adopt only the item that finished preparation and any required signing.
+      // Failed and unattempted siblings keep their original legacy records.
+      const adopted = imports.get(item)?.commit();
+      if (!result.plan) {
+        const entry = adopted ?? ws.lookup(network, item.id, item.name)!;
+        if (entry.file !== item.file || (!legacy && !entry.managed)) {
+          if (!legacy) entry.managed = true;
+          ws.rebind(entry, item.file);
+        }
+      }
       const release = result.plan ? await publish(ws, chain, result.plan, result.signature, !legacy) : result;
       releases.push(release);
       logger.info(item.name + ' ' + release.status + ' ' + release.txHash);
