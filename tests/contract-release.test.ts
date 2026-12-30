@@ -24,6 +24,7 @@ import {
   retryRelease,
   assertCurrent,
 } from '../src/deploy/release';
+import { Migration } from '../src/deploy/migration';
 import { nextMigration, withOutputLock, Workspace } from '../src/deploy/workspace';
 import { preview, runDeployments } from '../src/deploy/commands';
 import { contractRecords } from '../src/cmd/contract';
@@ -682,7 +683,14 @@ it('does not persist legacy imports when the upgrade signer fails preflight', as
     path.join(dir, '2025-01-01-000000.json'),
     JSON.stringify({
       cell_recipes: [
-        { name: 'counter.bc', tx_hash: plan.txHash, index: 0, type_id: plan.typeId, data_hash: plan.artifact.dataHash },
+        {
+          name: 'counter.bc',
+          tx_hash: plan.txHash,
+          index: 0,
+          occupied_capacity: 1300000000,
+          type_id: plan.typeId,
+          data_hash: plan.artifact.dataHash,
+        },
       ],
       dep_group_recipes: [],
     }),
@@ -1711,9 +1719,10 @@ it('clears superseded inclusion when a matching reimport verifies the same live 
   expect(disk.summary(refreshed)).toMatchObject({ usable: true, blockHash: hash('ab'), outstandingReplays: [] });
 });
 
-it.each([false, true])(
-  'rechecks the exact historical child before retrying its parent (reconfirmed %s)',
-  async (reconfirmed) => {
+it.each(['outstanding', 'reconfirmed', 'ownership_conflict'])(
+  'rechecks the exact historical child before retrying its parent (%s)',
+  async (mode) => {
+    const reconfirmed = mode === 'reconfirmed';
     const parent = await fixture(Network.testnet, false);
     const { chain } = parent;
     const ws = new Workspace(root);
@@ -1727,6 +1736,19 @@ it.each([false, true])(
     await publish(ws, chain, laterChild.plan, laterChild.signature, true);
     const [owner, dependent] = ws.entries(chain.network);
     dependent.versions[0].inclusion = 'superseded';
+    if (mode === 'ownership_conflict') {
+      dependent.ownershipWithdrawn = true;
+      dependent.unavailable = mode;
+      ws.save();
+      await importVersion(
+        ws,
+        chain,
+        'liveOwner',
+        undefined,
+        { txHash: laterChild.tx.hash(), index: 0 },
+        'dist/live.bc',
+      );
+    }
     // A third ID has claimed the current parent's file, independently of its older transaction.
     owner.artifactWithdrawn = true;
     owner.unavailable = 'artifact_conflict';
@@ -1755,7 +1777,9 @@ it.each([false, true])(
     const disk = new Workspace(root);
     expect(disk.scripts.testnet[owner.exportKey]).toBeUndefined();
     expect(disk.scripts.testnet.other?.cellDeps[0].cellDep.outPoint.txHash).toBe(other.hash());
-    expect(disk.scripts.testnet[dependent.exportKey]?.cellDeps[0].cellDep.outPoint.txHash).toBe(laterChild.tx.hash());
+    const winner = mode === 'ownership_conflict' ? 'liveOwner' : dependent.exportKey;
+    expect(disk.scripts.testnet[winner]?.cellDeps[0].cellDep.outPoint.txHash).toBe(laterChild.tx.hash());
+    expect(request.mock.calls.some(([, m, p]) => m === 'get_transaction' && p[0] === laterChild.tx.hash())).toBe(false);
     expect(disk.entries(chain.network)[1].versions[0].inclusion).toBe(reconfirmed ? undefined : 'superseded');
   },
 );
@@ -1820,34 +1844,200 @@ it('rejects oversized UTF-8 components and unusable export directories before pe
   expect((await attempt('合约.bc')).exportKey).toBe('合约.bc');
 });
 
-it.each(['name', 'type_id', 'data_hash', 'extra receipt', 'dep group'])(
-  'quarantines inconsistent migration %s until corrected',
-  async (field) => {
-    const { chain, plan, signature } = await fixture(Network.testnet, false);
+it.each([
+  'name',
+  'type_id',
+  'data_hash',
+  'extra receipt',
+  'dep group',
+  'missing capacity',
+  'min_cell_capacity',
+  'cell_capacity',
+])('quarantines inconsistent migration %s until corrected', async (field) => {
+  const { chain, plan, signature } = await fixture(Network.testnet, false);
+  const ws = new Workspace(root);
+  await publish(ws, chain, plan, signature, true);
+  const v = ws.entries(chain.network)[0].versions[0];
+  const file = path.join(root, chain.network, plan.name, 'migrations', v.migration);
+  const broken = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const r = broken.cell_recipes[0];
+  if (field === 'missing capacity') delete r.occupied_capacity;
+  else if (field === 'extra receipt') broken.cell_recipes.push(r);
+  else if (field === 'dep group') broken.dep_group_recipes.push(r);
+  else r[field] = field === 'name' ? 'different.bc' : hash('cd');
+  fs.writeFileSync(file, JSON.stringify(broken));
+  const before = fs.readFileSync(ws.file('deployments.json'), 'utf8');
+  await expect(
+    withOutputLock(root, (disk) =>
+      importVersion(disk, chain, plan.contractId, undefined, { txHash: plan.txHash, index: 0 }, 'dist/renamed.bc'),
+    ),
+  ).rejects.toThrow(/migration/);
+  expect(fs.readFileSync(ws.file('deployments.json'), 'utf8')).toBe(before);
+  fs.writeFileSync(ws.file('scripts.json'), '{}');
+  const repair = () => withOutputLock(root, async (disk) => reconcile(disk, chain));
+  await expect(repair()).rejects.toThrow(/migration/);
+  expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual(broken);
+  expect(JSON.parse(fs.readFileSync(ws.file('scripts.json'), 'utf8')).testnet).toEqual({});
+  expect(new Workspace(root).repairing(chain.network)).toBe(true);
+  fs.writeFileSync(file, JSON.stringify({ cell_recipes: [{ ...v.receipt, type_id: null }], dep_group_recipes: [] }));
+  expect((await repair())[0].usable).toBe(true);
+});
+
+it.each(['pending', 'confirmed'])(
+  'retires an older replay without reactivating it after the %s successor conflicts',
+  async (mode) => {
+    const first = await fixture(Network.testnet, false);
+    const { chain } = first;
+    const ws = new Workspace(root);
+    await publish(ws, chain, first.plan, first.signature, true);
+    const next = await fixture(Network.testnet, false, hash('67'));
+    next.state.failSend = mode === 'pending';
+    const submit = publish(ws, chain, next.plan, next.signature, true);
+    if (next.state.failSend) await expect(submit).rejects.toThrow('Deployment pending');
+    else await submit;
+    const entry = ws.entries(chain.network)[0];
+    entry.versions[0].inclusion = 'superseded';
+    ws.save();
+    const conflicts = [first, next].map((f) => {
+      const tx = f.tx.clone();
+      tx.outputs[1].capacity -= BigInt(1);
+      return tx;
+    });
+    const normal = request.getMockImplementation()!;
+    request.mockImplementation(async (u, m, p) => {
+      if (m === 'get_transaction') {
+        const t = conflicts.find((t) => t.hash() === p[0]);
+        return t ? txResponse(t) : null;
+      }
+      return normal(u, m, p);
+    });
+    const retire = (f: typeof first, i: number) =>
+      recoverConflict(new Workspace(root), chain, entry.id, f.plan.approvalDigest, conflicts[i].hash());
+    expect(await retire(first, 0)).toMatchObject({ txHash: next.tx.hash(), status: mode, outstandingReplays: [] });
+    const after = new Workspace(root).entries(chain.network)[0];
+    if (mode === 'pending') expect(after.pending).toEqual(entry.pending);
+    else expect(Migration.find(root, entry.exportKey, chain.network)?.cellRecipes[0].txHash).toBe(next.tx.hash());
+    await retire(next, 1);
+    const [record] = await reconcile(new Workspace(root), chain);
+    expect(record).toMatchObject({ usable: false, reason: 'input_conflict', outstandingReplays: [] });
+    expect(record.lastConfirmed).toBeUndefined();
+    expect(Migration.find(root, entry.exportKey, chain.network)).toBeNull();
+    const disk = new Workspace(root);
+    expect(disk.entries(chain.network)[0].conflicts).toHaveLength(2);
+    await expect(retryRelease(disk, chain, entry.id, first.plan.approvalDigest)).rejects.toThrow(/retired|No approved/);
+    expect(new Workspace(root).scripts.testnet[entry.exportKey]).toBeUndefined();
+  },
+);
+
+it('keeps export preflight read-only and ignores empty legacy directories', async () => {
+  await withOutputLock(root, async (ws) => {
+    ws.preflightExport(Network.testnet, 'unused');
+    const dir = path.join(root, 'testnet', 'unused', 'migrations');
+    expect(fs.existsSync(path.join(root, 'testnet'))).toBe(false);
+    fs.mkdirSync(dir, { recursive: true });
+    expect(ws.lookup(Network.testnet, 'unused', 'different.bc')).toBeUndefined();
+    fs.writeFileSync(path.join(dir, '2026-01-01-000000.json'), '{}');
+    expect(() => ws.lookup(Network.testnet, 'unused', 'different.bc')).toThrow('legacy export key');
+  });
+});
+
+it('checks the destination before resending a detached release and keeps newer siblings quarantined', async () => {
+  const { chain, plan, signature, state } = await fixture();
+  const ws = new Workspace(root);
+  await publish(ws, chain, plan, signature, true);
+  const v = ws.entries(chain.network)[0].versions[0];
+  const dir = path.join(root, chain.network, plan.name, 'migrations');
+  const sibling = path.join(dir, '2099-01-01-000000.json');
+  const broken = { cell_recipes: [{ ...v.receipt, data_hash: hash('cd') }], dep_group_recipes: [] };
+  fs.writeFileSync(sibling, JSON.stringify(broken));
+  state.committed = false;
+  await expect(retryRelease(new Workspace(root), chain, plan.contractId, plan.approvalDigest)).rejects.toThrow(
+    'newer migration',
+  );
+  expect(state.attempts).toBe(1);
+  expect(new Workspace(root).entries(chain.network)[0].pending).toBeUndefined();
+  state.committed = true;
+  fs.writeFileSync(ws.file('scripts.json'), '{}');
+  const repair = () => withOutputLock(root, (disk) => reconcile(disk, chain));
+  await expect(repair()).rejects.toThrow('newer migration');
+  expect(new Workspace(root).repairing(chain.network)).toBe(true);
+  expect(JSON.parse(fs.readFileSync(sibling, 'utf8'))).toEqual(broken);
+  fs.rmSync(sibling);
+  expect((await repair())[0].usable).toBe(true);
+  expect(Migration.find(root, plan.name, chain.network)?.cellRecipes[0].dataHash).toBe(v.receipt.data_hash);
+});
+
+it.each(process.platform === 'win32' ? ['corrupt'] : ['corrupt', 'linked TOML', 'linked receipt'])(
+  'validates all rollback files before moving the first one (%s)',
+  async (mode) => {
+    const { chain, plan, signature, tx, state } = await fixture();
     const ws = new Workspace(root);
     await publish(ws, chain, plan, signature, true);
     const v = ws.entries(chain.network)[0].versions[0];
-    const file = path.join(root, chain.network, plan.name, 'migrations', v.migration);
-    const broken = JSON.parse(fs.readFileSync(file, 'utf8'));
-    const r = broken.cell_recipes[0];
-    if (field === 'extra receipt') broken.cell_recipes.push(r);
-    else if (field === 'dep group') broken.dep_group_recipes.push(r);
-    else r[field] = field === 'name' ? 'different.bc' : hash('cd');
-    fs.writeFileSync(file, JSON.stringify(broken));
-    const before = fs.readFileSync(ws.file('deployments.json'), 'utf8');
-    await expect(
-      withOutputLock(root, (disk) =>
-        importVersion(disk, chain, plan.contractId, undefined, { txHash: plan.txHash, index: 0 }, 'dist/renamed.bc'),
-      ),
-    ).rejects.toThrow(/migration/);
-    expect(fs.readFileSync(ws.file('deployments.json'), 'utf8')).toBe(before);
-    fs.writeFileSync(ws.file('scripts.json'), '{}');
-    const repair = () => withOutputLock(root, async (disk) => reconcile(disk, chain));
-    await expect(repair()).rejects.toThrow(/migration/);
-    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual(broken);
-    expect(JSON.parse(fs.readFileSync(ws.file('scripts.json'), 'utf8')).testnet).toEqual({});
-    expect(new Workspace(root).repairing(chain.network)).toBe(true);
-    fs.writeFileSync(file, JSON.stringify({ cell_recipes: [{ ...v.receipt, type_id: null }], dep_group_recipes: [] }));
-    expect((await repair())[0].usable).toBe(true);
+    const dir = path.join(root, chain.network, plan.name);
+    const file = path.join(dir, 'migrations', v.migration);
+    const toml = path.join(dir, 'deployment.toml');
+    const damaged = mode === 'linked TOML' ? toml : file;
+    const original = fs.readFileSync(damaged);
+    fs.rmSync(damaged);
+    if (mode === 'corrupt')
+      fs.writeFileSync(
+        file,
+        JSON.stringify({ cell_recipes: [{ ...v.receipt, data_hash: hash('cd') }], dep_group_recipes: [] }),
+      );
+    else fs.symlinkSync('missing', damaged);
+    const conflict = tx.clone();
+    conflict.outputs[1].capacity -= BigInt(1);
+    state.committed = false;
+    const normal = request.getMockImplementation()!;
+    request.mockImplementation(async (u, m, p) =>
+      m === 'get_transaction' && p[0] === conflict.hash() ? txResponse(conflict) : normal(u, m, p),
+    );
+    await expect(recoverConflict(ws, chain, plan.contractId, plan.approvalDigest, conflict.hash())).rejects.toThrow(
+      /migration|regular deployment/,
+    );
+    expect(new Workspace(root).entries(chain.network)[0].archivePending).toBe(true);
+    for (const f of [file, toml]) expect(fs.lstatSync(f)).toBeDefined();
+    fs.unlinkSync(damaged);
+    fs.writeFileSync(damaged, original);
+    await reconcile(new Workspace(root), chain);
+    expect(new Workspace(root).entries(chain.network)[0].archivePending).toBeUndefined();
+    for (const f of [file, toml]) expect(fs.existsSync(f)).toBe(false);
   },
 );
+
+it('returns every current and historical output for a transaction hash exactly once', async () => {
+  const { chain, plan, signature, tx } = await fixture(Network.testnet, false);
+  const shared = tx.clone();
+  shared.outputs[1] = shared.outputs[0];
+  shared.outputsData[1] = shared.outputsData[0];
+  const normal = request.getMockImplementation()!;
+  request.mockImplementation(async (u, m, p) =>
+    m === 'get_transaction' && p[0] === shared.hash() ? txResponse(shared) : normal(u, m, p),
+  );
+  const ws = new Workspace(root);
+  const point = { txHash: shared.hash(), index: 0 };
+  await importVersion(ws, chain, plan.contractId, undefined, point, 'old.bc', plan.name);
+  await publish(ws, chain, plan, signature, true);
+  await importVersion(ws, chain, 'second', undefined, { ...point, index: 1 }, 'second.bc');
+  jest.spyOn(chainModule, 'deploymentChain').mockResolvedValue(chain);
+  await contractRecords('status', shared.hash(), { network: chain.network, output: root });
+  expect(logger.result).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      records: [
+        expect.objectContaining({
+          id: 'second',
+          status: 'confirmed',
+          lastConfirmed: expect.objectContaining({ index: 1 }),
+        }),
+        expect.objectContaining({
+          id: plan.contractId,
+          status: 'historical',
+          txHash: shared.hash(),
+          index: 0,
+          inclusion: 'confirmed',
+        }),
+      ],
+    }),
+  );
+});

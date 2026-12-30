@@ -39,6 +39,9 @@ export function readReceipt(file: string) {
   if (!stat.isFile() || stat.size > 1024 * 1024) throw new Error('Expected a single migration JSON file');
   const data: MigrationJson = JSON.parse(fs.readFileSync(file, 'utf8'));
   const receipt = data?.cell_recipes?.[0];
+  const validCapacity = (value: unknown) =>
+    value == null ||
+    (typeof value === 'string' && /^[0-9]{1,20}$/.test(value) && BigInt(value) < BigInt(1) << BigInt(64));
   const isHash = (value: unknown) => typeof value === 'string' && /^0x[0-9a-f]{64}$/.test(value);
   if (
     !Array.isArray(data?.cell_recipes) ||
@@ -52,6 +55,10 @@ export function readReceipt(file: string) {
     !Number.isInteger(receipt.index) ||
     receipt.index < 0 ||
     receipt.index > 0xffffffff ||
+    !Number.isSafeInteger(receipt.occupied_capacity) ||
+    receipt.occupied_capacity < 0 ||
+    !validCapacity(receipt.min_cell_capacity) ||
+    !validCapacity(receipt.cell_capacity) ||
     !isHash(receipt.data_hash) ||
     (receipt.type_id != null && !isHash(receipt.type_id))
   )

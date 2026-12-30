@@ -190,12 +190,9 @@ export async function contractRecords(action: string, id: string | undefined, op
     const filtered = id
       ? entries.filter((c) => c.id === id || (c.txHash === id && (c.status === 'pending' || c.lastConfirmed)))
       : entries;
-    if (id && !filtered.length) {
-      const history = await historicalStatus(ws, chain, id);
-      if (!history.length) throw new Error('Unknown contract ID or transaction hash.');
-      return history;
-    }
-    return filtered;
+    const history = id && /^0x[0-9a-f]{64}$/.test(id) ? await historicalStatus(ws, chain, id) : [];
+    if (id && !filtered.length && !history.length) throw new Error('Unknown contract ID or transaction hash.');
+    return [...filtered, ...history];
   });
   logger.info(JSON.stringify(result, null, 2));
   logger.result({ command: 'contract.' + action, network, records: result });

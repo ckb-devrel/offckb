@@ -113,6 +113,10 @@ export function getMigrationFolderPath(baseFolder: string, scriptName: string, n
   return path.resolve(baseFolder, `${network}/${scriptName}/migrations`);
 }
 
+export function compareMigrationFiles(a: string, b: string) {
+  return path.basename(a).split('.json')[0].localeCompare(path.basename(b).split('.json')[0]);
+}
+
 export function getNewestMigrationFile(folderPath: string): string | null {
   if (!fs.existsSync(folderPath) || !fs.lstatSync(folderPath).isDirectory()) {
     return null;
@@ -120,12 +124,7 @@ export function getNewestMigrationFile(folderPath: string): string | null {
   const files = fs
     .readdirSync(folderPath)
     .filter((file) => file.endsWith('.json')) // Ensure only JSON files are considered
-    .sort((a, b) => {
-      // Extract the timestamp part of the filename and compare them
-      const timestampA = a.split('.json')[0];
-      const timestampB = b.split('.json')[0];
-      return timestampA.localeCompare(timestampB);
-    });
+    .sort(compareMigrationFiles);
 
   // Return the full path of the newest file (last in sorted array) or undefined if no files
   return files.length > 0 ? path.join(folderPath, files[files.length - 1]) : null;

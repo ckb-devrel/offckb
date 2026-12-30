@@ -9,7 +9,12 @@ import { NetworkMyScripts } from '../scripts/type';
 import { getScriptInfoFrom } from '../scripts/util';
 import { isProcessAlive } from '../util/daemon';
 import { safeName, sha256 } from './identity';
-import { deploymentRecipeFromJson, getFormattedMigrationDate } from './migration';
+import {
+  deploymentRecipeFromJson,
+  getFormattedMigrationDate,
+  getNewestMigrationFile,
+  compareMigrationFiles,
+} from './migration';
 import { deploymentToml, tryRealpathNative, deploymentArtifactPath } from './toml';
 import { Plan, Receipt, readReceipt, sameReceipt } from './prepare';
 import { Signature } from './sign';
@@ -23,6 +28,7 @@ export interface Version {
   migration: string;
   approvalDigest?: string;
   inclusion?: 'superseded' | 'conflicted';
+  archived?: boolean;
 }
 export interface Submission {
   plan: Plan;
@@ -97,8 +103,11 @@ function load<T>(file: string, fallback: T): T {
   return JSON.parse(fs.readFileSync(file, 'utf8'));
 }
 
-export function latest(entry: RecordEntry) {
-  return entry.versions[entry.versions.length - 1] as Version | undefined;
+// Settled replays stay in the audit trail but never become active again.
+export function latest(entry: RecordEntry, before?: Version) {
+  for (let i = (before ? entry.versions.indexOf(before) : entry.versions.length) - 1; i >= 0; i--) {
+    if (entry.versions[i].inclusion !== 'conflicted') return entry.versions[i];
+  }
 }
 
 export function scriptFor(receipt: Receipt) {
@@ -114,18 +123,25 @@ function folder(root: string, ...segments: string[]) {
   return root;
 }
 
+function regularFile(file: string) {
+  const info = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (info && !info.isFile()) throw new Error('Expected a regular deployment file: ' + file);
+  return !!info;
+}
+
+function matchingMigration(file: string, receipt: Receipt) {
+  if (!regularFile(file)) return false;
+  if (!sameReceipt(readReceipt(file), receipt)) throw new Error('Conflicting migration file: ' + file);
+  return true;
+}
+
 // Reserve a monotonically increasing legacy filename even when the clock moves
 // backwards or two deployments complete in the same second.
 export function nextMigration(dir: string) {
-  const existing = fs.existsSync(dir)
-    ? fs
-        .readdirSync(dir)
-        .filter((f) => f.endsWith('.json'))
-        .sort()
-    : [];
-  const last = existing.at(-1);
+  const newest = getNewestMigrationFile(dir);
   const now = getFormattedMigrationDate() + '.json';
-  if (!last || now > last) return now;
+  if (!newest || compareMigrationFiles(now, newest) > 0) return now;
+  const last = path.basename(newest);
   const match = /^(\d{4}-\d{2}-\d{2})-(\d\d)(\d\d)(\d\d)\.json$/.exec(last);
   if (!match) throw new Error('Invalid migration timestamp');
   const date = new Date(Date.parse(match[1] + 'T' + match[2] + ':' + match[3] + ':' + match[4] + 'Z') + 1000);
@@ -321,7 +337,7 @@ export class Workspace {
     if (
       id !== key &&
       (Object.prototype.hasOwnProperty.call(this.scripts[network], id) ||
-        fs.existsSync(path.join(this.root, network, id, 'migrations')))
+        getNewestMigrationFile(path.join(this.root, network, id, 'migrations')))
     )
       throw new Error('Contract ID conflicts with an existing legacy export key.');
     const matches = this.entries(network).filter((c) => [c.id, c.exportKey].some((n) => n === id || n === key));
@@ -376,11 +392,20 @@ export class Workspace {
   // Mutating callers hold the output lock. Validate the actual filesystem
   // before recording a pending release, an import or a changed binding.
   preflightExport(network: Network, key: string) {
-    const dir = folder(this.root, network, key);
-    const migrations = folder(dir, 'migrations');
-    for (const target of [dir, migrations]) fs.accessSync(target, fs.constants.W_OK | fs.constants.X_OK);
-    const toml = fs.lstatSync(path.join(dir, 'deployment.toml'), { throwIfNoEntry: false });
-    if (toml && !toml.isFile()) throw new Error('Expected a regular deployment TOML.');
+    const net = path.join(this.root, safeName(network));
+    const dir = path.join(net, safeName(key));
+    const migrations = path.join(dir, 'migrations');
+    // Inspect existing ancestors without creating empty legacy directories.
+    for (const target of [net, dir, migrations]) {
+      const stat = fs.lstatSync(target, { throwIfNoEntry: false });
+      if (!stat) {
+        fs.accessSync(path.dirname(target), fs.constants.W_OK | fs.constants.X_OK);
+        break;
+      }
+      if (!stat.isDirectory()) throw new Error('Expected a real deployment directory: ' + target);
+      if (target !== net) fs.accessSync(target, fs.constants.W_OK | fs.constants.X_OK);
+    }
+    regularFile(path.join(dir, 'deployment.toml'));
     return { dir, migrations };
   }
   // Commit the intent first. After any crash status can rebuild both projections
@@ -477,34 +502,50 @@ export class Workspace {
   archiveRollback(c: RecordEntry) {
     if (!c.archivePending) return;
     const old = c.conflicts?.at(-1)?.rolledBack;
-    if (!old) throw new Error('Missing rollback receipt.');
-    const dir = folder(this.root, c.network, c.exportKey);
-    const archive = folder(dir, 'orphaned', old.receipt.tx_hash);
-    const file = path.join(folder(dir, 'migrations'), safeName(old.migration));
-    if (fs.existsSync(file)) {
-      const existing = load<{ cell_recipes: Receipt[] }>(file, { cell_recipes: [] }).cell_recipes[0];
-      if (existing?.tx_hash !== old.receipt.tx_hash || existing.index !== old.receipt.index)
-        throw new Error('Conflicting rollback migration.');
-      fs.renameSync(file, path.join(archive, old.migration));
+    const retired = c.versions.filter((v) => v.inclusion === 'conflicted' && !v.archived);
+    if (old) retired.push(old);
+    if (!retired.length) throw new Error('Missing rollback receipt.');
+    const { dir, migrations } = this.preflightExport(c.network, c.exportKey);
+    const moves: [string, string][] = [];
+    for (const version of retired) {
+      const file = path.join(migrations, safeName(version.migration));
+      const archive = folder(this.root, c.network, c.exportKey, 'orphaned', version.receipt.tx_hash);
+      const destination = path.join(archive, version.migration);
+      const exists = matchingMigration(file, version.receipt);
+      const archived = matchingMigration(destination, version.receipt);
+      if (exists && archived) throw new Error('Conflicting rollback migration: ' + destination);
+      if (exists) moves.push([file, destination]);
+      // Settling a historical replay never moves a newer release's TOML.
+      if (version === old) {
+        const toml = path.join(dir, 'deployment.toml');
+        const saved = path.join(archive, 'deployment.toml');
+        const hasToml = regularFile(toml);
+        if (regularFile(saved) && hasToml) throw new Error('Conflicting rollback TOML: ' + saved);
+        if (hasToml) moves.push([toml, saved]);
+      }
     }
-    const toml = path.join(dir, 'deployment.toml');
-    if (fs.existsSync(toml)) {
-      if (!fs.lstatSync(toml).isFile()) throw new Error('Expected a regular deployment TOML.');
-      fs.renameSync(toml, path.join(archive, 'deployment.toml'));
-    }
+    // Validate every source and destination before moving the first file.
+    for (const [from, to] of moves) fs.renameSync(from, to);
+    for (const version of retired) version.archived = true;
     delete c.archivePending;
   }
-  private versionTarget(c: RecordEntry, v: Version) {
+  versionTarget(c: RecordEntry, v: Version) {
     const { dir, migrations } = this.preflightExport(c.network, c.exportKey);
     const file = path.join(migrations, safeName(v.migration));
-    const existing = fs.lstatSync(file, { throwIfNoEntry: false });
-    if (existing && (!existing.isFile() || !sameReceipt(readReceipt(file), v.receipt)))
-      throw new Error('Conflicting migration file: ' + file);
-    return { dir, file, existing: !!existing };
+    const existing = matchingMigration(file, v.receipt);
+    // A missing receipt can be recreated only if it will be the effective
+    // migration selected by the legacy reader after the write.
+    const newest = getNewestMigrationFile(migrations);
+    if (newest && newest !== file && compareMigrationFiles(newest, file) >= 0)
+      throw new Error('Conflicting newer migration file: ' + newest);
+    return { dir, file, existing };
   }
   writeVersion(c: RecordEntry, v: Version, target = this.versionTarget(c, v)) {
     const { dir, file, existing } = target;
-    if (!existing) atomic(file, JSON.stringify({ cell_recipes: [v.receipt], dep_group_recipes: [] }, null, 2));
+    if (!existing) {
+      folder(this.root, c.network, c.exportKey, 'migrations');
+      atomic(file, JSON.stringify({ cell_recipes: [v.receipt], dep_group_recipes: [] }, null, 2));
+    }
     if (v.file)
       atomic(
         path.join(dir, 'deployment.toml'),

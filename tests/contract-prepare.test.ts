@@ -137,7 +137,14 @@ describe('artifact and migration selection', () => {
     const dir = path.join(root, 'devnet', path.basename(artifact), 'migrations');
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(artifact, bytes);
-    const record = { name: 'my counter.bc', tx_hash: hash('12'), index: 0, data_hash: hash('34'), type_id: hash('56') };
+    const record = {
+      name: 'my counter.bc',
+      tx_hash: hash('12'),
+      index: 0,
+      occupied_capacity: 100000000,
+      data_hash: hash('34'),
+      type_id: hash('56'),
+    };
     function write(file: string, receipt: object) {
       const name = path.join(dir, file);
       fs.writeFileSync(name, JSON.stringify({ cell_recipes: [receipt], dep_group_recipes: [] }));
