@@ -203,6 +203,15 @@ export async function refreshEntry(ws: Workspace, chain: DeployChain, entry: Rec
     ws.archiveRollback(entry);
     ws.save();
   }
+  for (const v of entry.versions) {
+    if (v.inclusion !== 'superseded') continue;
+    const inclusion = await confirmed(chain, v.receipt.tx_hash);
+    if (inclusion) {
+      v.height = inclusion.height;
+      v.blockHash = inclusion.blockHash;
+      delete v.inclusion;
+    }
+  }
   const plan = entry.pending?.plan;
   const active = latest(entry);
   const hash = plan?.txHash ?? active?.receipt.tx_hash;
@@ -249,6 +258,7 @@ export async function refreshEntry(ws: Workspace, chain: DeployChain, entry: Rec
     if (!entry.ownershipWithdrawn && (entry.unavailable || ws.repairing(entry.network))) ws.writeVersion(entry, active);
     active.height = v.height;
     active.blockHash = v.blockHash;
+    delete active.inclusion;
     entry.unavailable = spent ? 'cell_spent' : undefined;
   }
 }
@@ -480,6 +490,20 @@ function dependsOn(child: Plan, parent: Plan) {
   );
 }
 
+// Keep retry selection and input reservations tied to the same set of
+// direct dependents, even when a parent's ID now has a newer release.
+function* dependents(ws: Workspace, entries: RecordEntry[]) {
+  for (const entry of entries) {
+    const active = latest(entry);
+    let child = entry.pending?.plan;
+    if (child) checkIntent(entry, child, child.approvalDigest);
+    else if (entry.unavailable === 'reorg_rollback' && active?.approvalDigest)
+      child = approvedVersion(ws, entry, active, active.approvalDigest).plan;
+    else continue;
+    yield { entry, child };
+  }
+}
+
 // Resolve a recovery dependency by the transaction that created the input.
 // The approval may live under a different ID or in a private recovery file.
 function assertFreeInputs(ws: Workspace, chain: DeployChain, plan: Plan) {
@@ -491,13 +515,7 @@ function assertFreeInputs(ws: Workspace, chain: DeployChain, plan: Plan) {
     if (reserved.transaction.inputs.some(({ previous_output: p }) => inputs.has(p.tx_hash + ':' + p.index)))
       throw new Error('An input is reserved by another pending deployment.');
   }
-  for (const entry of entries) {
-    const active = latest(entry);
-    let child = entry.pending?.plan;
-    if (child) checkIntent(entry, child, child.approvalDigest);
-    else if (entry.unavailable === 'reorg_rollback' && active?.approvalDigest)
-      child = approvedVersion(ws, entry, active, active.approvalDigest).plan;
-    else continue;
+  for (const { child } of dependents(ws, entries)) {
     reserve(child);
     for (const { previous_output } of child.transaction.inputs) parents.add(previous_output.tx_hash);
   }
@@ -522,21 +540,38 @@ async function retryPredecessor(
   const release = approvedVersion(ws, entry, current, approve);
   const { plan, signature } = release;
   const active = latest(entry)!;
-  const child = entry.pending?.plan ?? approvedVersion(ws, entry, active, active.approvalDigest!).plan;
-  checkIntent(entry, child, child.approvalDigest);
-  if (!dependsOn(child, plan)) throw new Error('The successor does not depend on this predecessor.');
-  await refreshEntry(ws, chain, entry);
-  ws.save();
-  if (!entry.pending && entry.unavailable !== 'reorg_rollback') return ws.summary(entry);
+  const entries = ws.entries(chain.network).filter((c) => sameChain(c, chain));
+  const children = [...dependents(ws, entries)].filter((d) => dependsOn(d.child, plan)).map((d) => d.entry);
+  if (!children.length && !entry.pending && active.approvalDigest && entry.unavailable !== 'reorg_rollback') {
+    const latestPlan = approvedVersion(ws, entry, active, active.approvalDigest).plan;
+    if (dependsOn(latestPlan, plan)) children.push(entry);
+  }
+  if (!children.length) throw new Error('No pending or detached successor depends on this predecessor.');
+  let needed = false;
+  for (const dependent of children) {
+    await refreshEntry(ws, chain, dependent);
+    ws.save();
+    if (dependent.pending || dependent.unavailable === 'reorg_rollback') needed = true;
+  }
+  if (!needed) return ws.summary(entry);
   const known = await callJsonRpc(chain.rpcUrl, 'get_transaction', [plan.txHash]);
-  if (known !== null && !['unknown', 'rejected'].includes(known?.tx_status?.status))
+  if (known !== null && !['unknown', 'rejected'].includes(known?.tx_status?.status)) {
+    const inclusion = await confirmed(chain, plan.txHash);
+    if (inclusion) {
+      current.height = inclusion.height;
+      current.blockHash = inclusion.blockHash;
+      delete current.inclusion;
+    } else current.inclusion = 'superseded';
+    ws.save();
     return { ...ws.summary(entry), predecessor: { txHash: plan.txHash, status: 'known' } };
+  }
   assertOwnership(ws, entry, plan.txHash, 0, plan.typeId);
   ws.assertArtifact(chain.network, entry.id, entry.file);
   assertFreeInputs(ws, chain, plan);
   const tx = await checkSubmission(chain, plan, signature);
   // Preserve the pending or detached successor, its approval and its
   // reservations even if the predecessor broadcast is interrupted.
+  current.inclusion = 'superseded';
   const retried = { ...release, attempts: release.attempts + 1 };
   if (active === current) entry.replay = retried;
   else (entry.previousReplays ??= {})[approve] = retried;
@@ -550,8 +585,7 @@ export async function retryRelease(ws: Workspace, chain: DeployChain, id: string
   const entry = ws.entries(chain.network).find((c) => c.id === id);
   if (!entry) throw new Error('Unknown contract ID.');
   const successor = entry.pending?.plan.approvalDigest ?? latest(entry)?.approvalDigest;
-  const predecessor =
-    approve && successor && successor !== approve && entry.versions.find((v) => v.approvalDigest === approve);
+  const predecessor = approve && successor !== approve && entry.versions.find((v) => v.approvalDigest === approve);
   if (predecessor) return retryPredecessor(ws, chain, entry, predecessor, approve);
   const { plan, signature } = approvedRelease(ws, entry, chain, approve);
   return publish(ws, chain, plan, signature, entry.managed, true);
@@ -580,7 +614,7 @@ function approvedAncestor(ws: Workspace, chain: DeployChain, child: Plan, approv
     }
     if (dependsOn(child, plan)) return { owner, plan };
   }
-  throw new Error('Expected a separately approved managed transaction providing an input to the pending release.');
+  throw new Error('Expected a separately approved managed transaction providing an input to this release.');
 }
 
 async function requireAbsent(chain: DeployChain, hash: string) {
@@ -614,9 +648,10 @@ export async function recoverConflict(
   if (imported && approve !== txHash) throw new Error('Approve the exact orphaned imported transaction hash.');
   if (imported && rpc.transactionTo(source!).hash() !== txHash)
     throw new Error('Imported transaction does not match its hash.');
-  if (ancestorApprove !== undefined && !entry.pending) throw new Error('Ancestor recovery requires a pending release.');
+  if (ancestorApprove !== undefined && !release)
+    throw new Error('Ancestor recovery requires an approved managed release.');
   const parent =
-    ancestorApprove !== undefined ? approvedAncestor(ws, chain, entry.pending!.plan, ancestorApprove) : undefined;
+    ancestorApprove !== undefined ? approvedAncestor(ws, chain, release!.plan, ancestorApprove) : undefined;
   const inputs = parent?.plan.transaction.inputs ?? (imported ? source!.inputs : release!.plan.transaction.inputs);
   if (!/^0x[0-9a-f]{64}$/.test(conflictingTx) || conflictingTx === txHash || conflictingTx === parent?.plan.txHash)
     throw new Error('Specify a distinct conflicting transaction hash.');
@@ -641,11 +676,27 @@ export async function recoverConflict(
     const live = await checkedVersion(chain, entry.exportKey, prior.receipt.tx_hash, prior.receipt.index, prior.file);
     if (
       !live ||
-      live.spent ||
       !sameReceipt(prior.receipt, live.version.receipt) ||
       !rpc.scriptTo(prior.lock).eq(rpc.scriptTo(live.version.lock))
     )
       throw new Error('Expected a confirmed live predecessor with the same lock and Type ID.');
+    if (live.spent) {
+      // A competing external upgrade can spend the predecessor itself.
+      // Verify the successor without exporting it until explicit import.
+      const point = ccc.OutPoint.from({ txHash: prior.receipt.tx_hash, index: prior.receipt.index });
+      const idx = evidence.tx.outputs.findIndex((o) => o.type?.hash() === prior.receipt.type_id);
+      const replacement =
+        idx >= 0 && evidence.tx.inputs.some((i) => i.previousOutput.eq(point))
+          ? await checkedVersion(chain, entry.exportKey, conflictingTx, idx, entry.file)
+          : null;
+      if (
+        !replacement ||
+        replacement.spent ||
+        replacement.version.receipt.type_id !== prior.receipt.type_id ||
+        !rpc.scriptTo(prior.lock).eq(rpc.scriptTo(replacement.version.lock))
+      )
+        throw new Error('Expected a live predecessor or a confirmed live replacement with the same lock and Type ID.');
+    }
   }
   await chain.verify();
   if (!(await hasDepth(chain, evidence.height, evidence.blockHash)))

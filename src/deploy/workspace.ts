@@ -22,6 +22,7 @@ export interface Version {
   file: string;
   migration: string;
   approvalDigest?: string;
+  inclusion?: 'superseded';
 }
 export interface Submission {
   plan: Plan;
@@ -148,6 +149,7 @@ export class Workspace {
   journal: Journal;
   scripts: NetworkMyScripts;
   private needsQuarantine = false;
+  private newerStatus?: { generation: number; backup: string };
   get splitExport() {
     return !!Object.keys(this.journal.unverified ?? {}).length;
   }
@@ -189,13 +191,35 @@ export class Workspace {
         status.generation !== this.journal.generation ||
         !fs.existsSync(file) ||
         sha256(fs.readFileSync(file)) !== status.scriptsSha256);
+    // An older backup is not an interrupted forward write. Preserve the
+    // newer status (including pending tx hashes) until its journal is restored.
+    const backup = status && 'exports-' + sha256(JSON.stringify(status)) + '.json';
+    if (status && backup && status.generation > this.journal.generation)
+      this.newerStatus = { generation: status.generation, backup };
+    const recoveryDir = this.file('.offckb-recovery');
+    const withheld =
+      mismatch && backup && fs.existsSync(recoveryDir) && fs.lstatSync(recoveryDir).isDirectory()
+        ? load<Partial<NetworkMyScripts>>(path.join(recoveryDir, backup), {})
+        : {};
     for (const net of Object.values(Network)) {
       const records = this.entries(net);
-      if (mismatch && (this.repairing(net) || records.length || Object.keys(this.scripts[net]).length)) {
+      if (
+        mismatch &&
+        (this.newerStatus ||
+          Object.keys(withheld[net] ?? {}).length ||
+          this.repairing(net) ||
+          records.length ||
+          Object.keys(this.scripts[net]).length)
+      ) {
         // Another checkout may add exports between failed repair attempts.
         // Merge those keys into quarantine so every incoming claim is checked.
-        const legacy = Object.assign(Object.create(null), this.journal.unverified?.[net], this.scripts[net]);
-        for (const c of records) delete legacy[c.exportKey];
+        const legacy = Object.assign(
+          Object.create(null),
+          this.journal.unverified?.[net],
+          withheld[net],
+          this.scripts[net],
+        );
+        if (!this.newerStatus) for (const c of records) delete legacy[c.exportKey];
         (this.journal.unverified ??= {})[net] = legacy;
       }
       const quarantined = this.journal.unverified?.[net];
@@ -207,6 +231,17 @@ export class Workspace {
     this.needsQuarantine = mismatch && this.splitExport;
   }
   quarantine() {
+    if (this.newerStatus) {
+      const { generation, backup } = this.newerStatus;
+      const dir = folder(this.root, '.offckb-recovery');
+      atomic(path.join(dir, backup), JSON.stringify(this.journal.unverified));
+      atomic(this.file('scripts.json'), JSON.stringify(this.scripts, null, 2));
+      throw new Error(
+        'journal_behind: restore deployments.json generation ' +
+          generation +
+          ' and its recovery files before running contract status. Newer deployment evidence was preserved.',
+      );
+    }
     if (this.needsQuarantine) this.save();
   }
   legacyScripts(network: Network) {
@@ -293,28 +328,31 @@ export class Workspace {
         !entry.unavailable &&
         !entry.ownershipWithdrawn &&
         !this.repairing(entry.network),
-      reason: this.repairing(entry.network)
-        ? 'split_export'
-        : (entry.unavailable ??
-          (entry.pending
-            ? entry.pending.plan.previous
-              ? 'upgrade_pending'
-              : 'deployment_pending'
-            : !current && conflict
-              ? 'input_conflict'
-              : undefined)),
+      reason: this.newerStatus
+        ? 'journal_behind'
+        : this.repairing(entry.network)
+          ? 'split_export'
+          : (entry.unavailable ??
+            (entry.pending
+              ? entry.pending.plan.previous
+                ? 'upgrade_pending'
+                : 'deployment_pending'
+              : !current && conflict
+                ? 'input_conflict'
+                : undefined)),
       txHash: entry.pending?.plan.txHash ?? current?.receipt.tx_hash ?? conflict?.txHash,
       approvalDigest:
         entry.pending?.plan.approvalDigest ??
         current?.approvalDigest ??
         (!current ? conflict?.approvalDigest : undefined),
       lastConfirmed: current?.receipt,
-      blockHash: current?.blockHash,
+      blockHash: current?.inclusion === 'superseded' ? undefined : current?.blockHash,
     };
   }
   // Commit the intent first. After any crash status can rebuild both projections
   // from the journal. The plain JSON reader loses a pending outpoint before send.
   save(options: { verifiedNetwork?: Network; promotion?: RecordEntry } = {}) {
+    if (this.newerStatus) this.quarantine();
     const { verifiedNetwork, promotion } = options;
     const { contracts, unverified } = this.journal;
     for (const c of contracts) {

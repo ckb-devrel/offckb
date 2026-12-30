@@ -380,7 +380,7 @@ for (const action of ['list', 'status', 'history', 'retry', 'recover']) {
     if (action === 'recover')
       cmd
         .requiredOption('--conflicting-tx <hash>', 'Confirmed transaction spending an approved input')
-        .option('--ancestor-approve <digest>', 'Also approve the managed parent providing a pending input');
+        .option('--ancestor-approve <digest>', 'Also approve the managed parent of a pending or detached release');
     cmd.action((id, options) => contractRecords(action, id, { ...options }));
   }
 }
