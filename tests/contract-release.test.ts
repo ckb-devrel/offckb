@@ -17,6 +17,7 @@ import { Plan, prepareContract } from '../src/deploy/prepare';
 import { assemble, assertApproved, validatePlan } from '../src/deploy/sign';
 import {
   CONFIRMATIONS,
+  historicalStatus,
   importVersion,
   publish,
   reconcile,
@@ -2371,4 +2372,116 @@ it('preserves edited TOML on a receipt-only refresh and replaces it only for an 
   await refresh('dist/rebound.bc');
   expect(fs.readFileSync(file, 'utf8')).toContain('dist/rebound.bc');
   expect(new Workspace(root).scripts.testnet[plan.name]?.codeHash).toBe(plan.typeId);
+});
+
+it('persists a verified spend before a direct receipt refresh encounters a TOML conflict', async () => {
+  const { chain, plan, signature, state } = await fixture(Network.testnet, false);
+  const ws = new Workspace(root);
+  await publish(ws, chain, plan, signature, true);
+  const v = ws.entries(chain.network)[0].versions[0];
+  const file = path.join(root, chain.network, plan.name, 'deployment.toml');
+  const edit = 'name = "edited"\n';
+  fs.writeFileSync(file, edit);
+  state.spent = true;
+  await expect(
+    importVersion(ws, chain, plan.contractId, v.receipt, { txHash: plan.txHash, index: 0 }, ''),
+  ).rejects.toThrow('Conflicting deployment TOML');
+  const disk = new Workspace(root);
+  expect(disk.summary(disk.entries(chain.network)[0])).toMatchObject({ reason: 'cell_spent', usable: false });
+  expect(disk.scripts.testnet[plan.name]).toBeUndefined();
+  expect(fs.readFileSync(file, 'utf8')).toBe(edit);
+});
+
+it.each(['edited', 'sibling', 'successor'])(
+  'checks pending promotion against the recorded predecessor and effective migration (%s)',
+  async (mode) => {
+    const first = await fixture(Network.testnet, false);
+    const { chain, plan } = first;
+    const ws = new Workspace(root);
+    await publish(ws, chain, plan, first.signature, true);
+    const next = await fixture(Network.testnet, false, hash('66'));
+    next.state.failSend = true;
+    await expect(publish(ws, chain, next.plan, next.signature, true)).rejects.toThrow('Deployment pending');
+    next.state.committed = true;
+    const v = ws.entries(chain.network)[0].versions[0];
+    const dir = path.join(root, chain.network, plan.name, 'migrations');
+    const recorded = path.join(dir, v.migration);
+    const prior = fs.readFileSync(recorded);
+    const file = mode === 'edited' ? recorded : path.join(dir, '2099-01-01-000000.json');
+    const injected = JSON.stringify({
+      cell_recipes: [{ ...v.receipt, tx_hash: mode === 'successor' ? next.plan.txHash : hash('12') }],
+      dep_group_recipes: [],
+    });
+    fs.writeFileSync(file, injected);
+    const status = () => withOutputLock(root, (disk) => reconcile(disk, chain));
+    if (mode !== 'successor') {
+      await expect(status()).rejects.toThrow(/migration/);
+      const blocked = new Workspace(root);
+      expect(blocked.entries(chain.network)[0].pending?.plan.txHash).toBe(next.plan.txHash);
+      expect(blocked.scripts.testnet[plan.name]).toBeUndefined();
+      expect(fs.readFileSync(file, 'utf8')).toBe(injected);
+      if (mode === 'edited') fs.writeFileSync(recorded, prior);
+      else fs.unlinkSync(file);
+    }
+    expect((await status())[0]).toMatchObject({ usable: true, txHash: next.plan.txHash });
+    expect(fs.readdirSync(dir)).toHaveLength(2);
+    expect(fs.readFileSync(recorded)).toEqual(prior);
+  },
+);
+
+it('clears a resolved artifact withdrawal on receipt refresh without replacing local TOML', async () => {
+  const { chain, plan, state, tx } = await fixture(Network.testnet, false);
+  state.committed = true;
+  const other = tx.clone();
+  other.inputs[0].previousOutput.txHash = hash('68');
+  const normal = request.getMockImplementation()!;
+  request.mockImplementation(async (u, m, p) =>
+    m === 'get_transaction' && p[0] === other.hash() ? txResponse(other) : normal(u, m, p),
+  );
+  const ws = new Workspace(root);
+  const a = path.join(root, 'a.bc'),
+    b = path.join(root, 'b.bc');
+  fs.writeFileSync(a, 'a');
+  fs.writeFileSync(b, 'b');
+  const point = { txHash: plan.txHash, index: 0 };
+  const c = await importVersion(ws, chain, 'first', undefined, point, a);
+  await importVersion(ws, chain, 'second', undefined, { txHash: other.hash(), index: 0 }, b);
+  fs.unlinkSync(b);
+  fs.linkSync(a, b);
+  await reconcile(ws, chain);
+  expect(c.artifactWithdrawn).toBe(true);
+  fs.unlinkSync(b);
+  fs.writeFileSync(b, 'b');
+  const file = path.join(root, chain.network, 'first', 'deployment.toml');
+  const comment = '# keep\n' + fs.readFileSync(file, 'utf8');
+  fs.writeFileSync(file, comment);
+  const disk = new Workspace(root);
+  const refreshed = await importVersion(disk, chain, c.id, c.versions[0].receipt, point, '');
+  expect(disk.summary(refreshed).usable).toBe(true);
+  expect(disk.scripts.testnet.first?.cellDeps[0].cellDep.outPoint.txHash).toBe(plan.txHash);
+  expect(fs.readFileSync(file, 'utf8')).toBe(comment);
+});
+
+it('prefers a later historical approval over a retired attempt for the same output', async () => {
+  const { chain, plan, signature, state } = await fixture(Network.testnet, false);
+  const ws = new Workspace(root);
+  await publish(ws, chain, plan, signature, true);
+  const original = request.getMockImplementation()!;
+  const next = await fixture(Network.testnet, false, hash('64'));
+  await publish(ws, chain, next.plan, next.signature, true);
+  const entry = ws.entries(chain.network)[0];
+  entry.versions[0].inclusion = 'superseded';
+  entry.conflicts = [
+    { txHash: plan.txHash, approvalDigest: 'retired', attempts: 1, conflictingTx: hash('09'), blockHash: hash('ab') },
+  ];
+  ws.save();
+  request.mockImplementation(original);
+  for (const committed of [false, true]) {
+    state.committed = committed;
+    const [record] = await historicalStatus(new Workspace(root), chain, plan.txHash);
+    expect(record).toMatchObject({
+      approvalDigest: plan.approvalDigest,
+      inclusion: committed ? 'confirmed' : 'unconfirmed',
+    });
+  }
 });

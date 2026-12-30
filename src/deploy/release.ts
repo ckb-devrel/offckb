@@ -14,7 +14,16 @@ import { getNewestMigrationFile } from './migration';
 import { Plan, Receipt, readReceipt, findReceipt, sameReceipt } from './prepare';
 import { Signature, checkSubmission, assertApproved } from './sign';
 import { readLiveCell, UnavailableCell } from './verify-prepared';
-import { Workspace, OwnershipConflict, RecordEntry, Submission, Version, latest, nextMigration } from './workspace';
+import {
+  Workspace,
+  OwnershipConflict,
+  RecordEntry,
+  Submission,
+  Version,
+  latest,
+  nextMigration,
+  matchingMigration,
+} from './workspace';
 
 export const CONFIRMATIONS = { devnet: 1, testnet: 2, mainnet: 24 };
 
@@ -101,16 +110,18 @@ async function checkedVersion(
 }
 
 function migrationFile(ws: Workspace, entry: RecordEntry, v: Version) {
-  const dir = path.join(ws.root, entry.network, entry.exportKey, 'migrations');
-  const file = getNewestMigrationFile(dir);
-  if (file) {
-    if (!fs.lstatSync(file).isFile()) throw new Error('Expected a regular migration file: ' + file);
-    const receipt = readReceipt(file);
-    if (sameReceipt(receipt, v.receipt)) return path.basename(file);
-    if (receipt.tx_hash === v.receipt.tx_hash && receipt.index === v.receipt.index)
-      throw new Error('Conflicting migration file: ' + file);
+  const { migrations } = ws.preflightExport(entry.network, entry.exportKey);
+  const newest = getNewestMigrationFile(migrations);
+  const active = latest(entry);
+  const previous = active && path.join(migrations, safeName(active.migration));
+  // A late sibling must not be hidden by allocating an even newer timestamp.
+  // Validate the named predecessor even when the successor already exists.
+  if (active && previous) matchingMigration(previous, active.receipt);
+  if (newest && newest !== previous) {
+    if (matchingMigration(newest, v.receipt)) return path.basename(newest);
+    throw new Error('Conflicting migration file: ' + newest);
   }
-  return nextMigration(dir);
+  return nextMigration(migrations);
 }
 
 function reserves(other: RecordEntry, hash: string, index: number, typeId?: string | null) {
@@ -442,8 +453,8 @@ function newEntry(chain: DeployChain, id: string, key: string, file: string, man
   };
 }
 
-// Validate imports without changing the output. Batch deployment commits these
-// closures only after every target's name, live receipt and signer have passed.
+// Stage new bindings until preparation succeeds. An independently verified
+// spend of a tracked Cell invalidates its export even if the import fails.
 export async function stageImport(
   ws: Workspace,
   chain: DeployChain,
@@ -459,7 +470,21 @@ export async function stageImport(
   if (entry?.pending) throw new Error('Resolve the pending transaction before importing.');
   ws.assertArtifact(chain.network, id, file || entry?.file || '');
   if (entry?.archivePending) throw new Error('Run contract status to finish rollback recovery.');
+  const current = entry && latest(entry);
+  const recordSpend = () => {
+    if (!entry || entry.unavailable === 'cell_spent') return;
+    entry.unavailable = 'cell_spent';
+    ws.save();
+  };
   const result = await checkedVersion(chain, key, point.txHash, point.index, file);
+  if (
+    entry &&
+    current &&
+    sameChain(entry, chain) &&
+    result?.spent &&
+    sameReceipt(current.receipt, result.version.receipt)
+  )
+    recordSpend();
   if (
     !result ||
     (receipt && !sameReceipt(receipt, result.version.receipt)) ||
@@ -469,7 +494,6 @@ export async function stageImport(
   const { version, spent } = result;
   const candidate = entry ?? newEntry(chain, id, key, file, managed);
   assertOwnership(ws, candidate, point.txHash, point.index, version.receipt.type_id);
-  const current = latest(candidate);
   if (entry) {
     if (!sameChain(entry, chain)) throw new Error('Different deployment already registered.');
     if (current && !sameReceipt(current.receipt, version.receipt)) {
@@ -484,6 +508,7 @@ export async function stageImport(
       const old = await checkedVersion(chain, key, current.receipt.tx_hash, current.receipt.index, entry.file);
       if (!old?.spent || !sameReceipt(current.receipt, old.version.receipt))
         throw new Error('Previous deployment is not confirmed spent.');
+      recordSpend();
     }
   } else {
     const legacy = ws.scripts[chain.network][key]?.cellDeps?.[0]?.cellDep.outPoint;
@@ -495,20 +520,24 @@ export async function stageImport(
   return {
     version,
     commit() {
+      const refresh = current && sameReceipt(current.receipt, version.receipt);
+      if (refresh && !file) {
+        ws.assertArtifact(chain.network, id, candidate.file);
+        if (spent) ws.ensureVersion(candidate, current);
+        else checkExport(ws, candidate, () => ws.ensureVersion(candidate, current));
+        delete candidate.artifactWithdrawn;
+      }
       if (managed) candidate.managed = true;
-      if (
-        version.receipt.type_id &&
-        (!current || !sameReceipt(current.receipt, version.receipt) || !current.approvalDigest)
-      )
+      if (version.receipt.type_id && (!refresh || !current.approvalDigest))
         (candidate.importedTransactions ??= {})[version.receipt.tx_hash] = result.transaction;
-      if (current && sameReceipt(current.receipt, version.receipt)) {
+      if (refresh) {
         current.blockHash = version.blockHash;
         current.height = version.height;
         delete current.inclusion;
         if (!spent) delete candidate.ownershipWithdrawn;
         candidate.unavailable = spent ? 'cell_spent' : undefined;
         if (file) ws.rebind(candidate, file);
-        else ws.save({ promotion: candidate });
+        else ws.save();
       } else {
         if (!entry) ws.journal.contracts.push(candidate);
         promote(ws, candidate, version, spent);
@@ -912,13 +941,17 @@ export async function historicalStatus(ws: Workspace, chain: DeployChain, hash: 
       else if (current.lastConfirmed) excluded.add(current.lastConfirmed.index);
     }
     const matches = new Map<number, { approvalDigest?: string; retired: boolean }>();
-    for (const v of c.versions) {
-      if (v.receipt.tx_hash === hash)
-        matches.set(v.receipt.index, { approvalDigest: v.approvalDigest, retired: v.inclusion === 'conflicted' });
-    }
+    // Retired attempts are a fallback. The same output can be approved
+    // again, so the latest non-retired version wins for each index.
     for (const v of c.conflicts ?? []) {
       if (v.txHash === hash)
         matches.set(v.rolledBack?.receipt.index ?? 0, { approvalDigest: v.approvalDigest, retired: true });
+    }
+    for (const v of c.versions) {
+      if (v.receipt.tx_hash !== hash) continue;
+      const retired = v.inclusion === 'conflicted';
+      if (!retired || !matches.has(v.receipt.index))
+        matches.set(v.receipt.index, { approvalDigest: v.approvalDigest, retired });
     }
     for (const [index, match] of matches) {
       if (excluded.has(index)) continue;

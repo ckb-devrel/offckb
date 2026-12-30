@@ -155,7 +155,7 @@ function sameBinding(actual: string, expected: string) {
   return isDeepStrictEqual(normalized(actual), normalized(expected));
 }
 
-function matchingMigration(file: string, receipt: Receipt) {
+export function matchingMigration(file: string, receipt: Receipt) {
   if (!regularFile(file)) return false;
   if (!sameReceipt(readReceipt(file), receipt)) throw new Error('Conflicting migration file: ' + file);
   return true;
