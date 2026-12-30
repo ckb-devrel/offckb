@@ -86,7 +86,11 @@ describe('public deployment controls', () => {
 
 // Only synthetic transactions are used. The RPC mock is also the boundary that
 // checks journal durability before the first attempted broadcast.
-async function fixture(network: Network.mainnet | Network.testnet = Network.testnet, typeId = true) {
+async function fixture(
+  network: Network.mainnet | Network.testnet = Network.testnet,
+  typeId = true,
+  source: ccc.Hex | ccc.Transaction = hash('44'),
+) {
   const main = network === Network.mainnet;
   const genesisHash = main ? MAINNET_GENESIS_HASH : TESTNET_GENESIS_HASH;
   const chain: DeployChain = {
@@ -101,7 +105,9 @@ async function fixture(network: Network.mainnet | Network.testnet = Network.test
   const from = await addressForKey(network, key);
   const lock = (await ownerAddress(network, from)).script;
   const dep = chain.scripts.secp256k1_blake160_sighash_all!.script.cellDeps[0].cellDep;
-  const input = ccc.CellInput.from({ previousOutput: { txHash: hash('44'), index: 0 } });
+  const input = ccc.CellInput.from({
+    previousOutput: typeof source === 'string' ? { txHash: source, index: 0 } : { txHash: source.hash(), index: 1 },
+  });
   const type = typeId ? ccc.Script.from({ ...TYPE_ID_SCRIPT.script, args: ccc.hashTypeId(input, 0) }) : undefined;
   const bytes = Buffer.from('test artifact');
   const tx = ccc.Transaction.from({
@@ -109,11 +115,13 @@ async function fixture(network: Network.mainnet | Network.testnet = Network.test
     cellDeps: [dep],
     outputs: [
       { lock, type },
-      { lock, capacity: BigInt('10000000000') },
+      { lock, capacity: BigInt('100000000000') },
     ],
     outputsData: [ccc.hexFrom(bytes), '0x'],
     witnesses: [ccc.hexFrom(ccc.WitnessArgs.from({ lock: '0x' + '00'.repeat(65) }).toBytes())],
   });
+  if (typeof source !== 'string')
+    tx.outputs[1].capacity = source.outputs[1].capacity - tx.outputs[0].capacity - tx.estimateFee(1000);
   const raw = rpc.transactionFrom(tx);
   const info = {
     cell_tx: { ...raw, outputs: raw.outputs.map((o) => ({ ...o, type: o.type ?? null })) },
@@ -171,7 +179,7 @@ async function fixture(network: Network.mainnet | Network.testnet = Network.test
   const result = await prepareContract(
     {
       ...chain,
-      directory: root,
+      directory: source === hash('44') ? root : fs.mkdtempSync(path.join(root, 'next-')),
       identity: { version: '2.0.0', binarySha256: 'ab'.repeat(32) },
       generate: async () => info,
     },
@@ -719,7 +727,8 @@ it.each(['spent', 'pending', 'promoted'])(
 );
 
 it('preserves a legacy export across a crash publishing the repaired projection', async () => {
-  const { chain, plan } = await fixture();
+  const { chain, plan, state } = await fixture();
+  state.committed = true;
   const ws = new Workspace(root);
   ws.scripts.testnet['legacy.bc'] = {
     codeHash: plan.typeId as ccc.Hex,
@@ -743,8 +752,10 @@ it('preserves a legacy export across a crash publishing the repaired projection'
 });
 
 it('prunes a restored stale legacy Type ID before promoting the live managed successor', async () => {
-  const { chain, state, plan, ws } = await pendingFixture();
-  const previous = hash('73');
+  const { chain, state, plan, ws, tx } = await pendingFixture();
+  const old = tx.clone();
+  old.outputs[1].capacity -= BigInt(1);
+  const previous = old.hash();
   fs.writeFileSync(
     ws.file('scripts.json'),
     JSON.stringify({
@@ -759,7 +770,11 @@ it('prunes a restored stale legacy Type ID before promoting the live managed suc
   );
   const normal = request.getMockImplementation()!;
   request.mockImplementation(async (u, m, p) =>
-    m === 'get_live_cell' && (p[0] as { tx_hash: string }).tx_hash === previous ? { status: 'dead' } : normal(u, m, p),
+    m === 'get_transaction' && p[0] === previous
+      ? txResponse(old)
+      : m === 'get_live_cell' && (p[0] as { tx_hash: string }).tx_hash === previous
+        ? { status: 'dead' }
+        : normal(u, m, p),
   );
   state.committed = true;
   expect((await reconcile(new Workspace(root), chain))[0]).toMatchObject({ usable: true, txHash: plan.txHash });
@@ -968,4 +983,192 @@ it('treats an inherited object property as an unused export key', async () => {
   await expect(
     preview('deploy', file, { network: chain.network, output: root, from: plan.fromAddress }, new Set()),
   ).rejects.toThrow('reached generator');
+});
+
+function legacyScript(plan: Plan, txHash: ccc.Hex = plan.txHash as ccc.Hex) {
+  return {
+    codeHash: (plan.typeId ?? plan.artifact.dataHash) as ccc.Hex,
+    hashType: plan.typeId ? ('type' as const) : ('data2' as const),
+    cellDeps: [{ cellDep: { outPoint: { txHash, index: 0 }, depType: 'code' as const } }],
+  };
+}
+
+it.each([Network.testnet, Network.mainnet] as const)(
+  'rechecks legacy depth, liveness and canonicality across restarts on %s',
+  async (network) => {
+    const { chain, plan, state } = await fixture(network);
+    const ws = new Workspace(root);
+    const script = legacyScript(plan);
+    ws.scripts[network]['legacy.bc'] = script;
+    ws.save();
+    fs.unlinkSync(ws.file('deployments-status.json'));
+    const refresh = async () => {
+      await reconcile(new Workspace(root), chain);
+      return new Workspace(root).scripts[network]['legacy.bc'];
+    };
+    state.committed = true;
+    state.tip = CONFIRMATIONS[network] - 1;
+    expect(await refresh()).toBeUndefined();
+    state.tip++;
+    expect(await refresh()).toEqual(script);
+    state.spent = true;
+    expect(await refresh()).toBeUndefined();
+    state.spent = false;
+    state.canonical = false;
+    expect(await refresh()).toBeUndefined();
+    state.canonical = true;
+    expect(await refresh()).toEqual(script);
+    state.spent = true;
+    await refresh();
+    state.spent = false;
+    await importVersion(
+      new Workspace(root),
+      chain,
+      'managed',
+      undefined,
+      { txHash: plan.txHash, index: 0 },
+      'dist/managed.bc',
+    );
+    expect(await refresh()).toBeUndefined();
+    expect(Object.keys(new Workspace(root).scripts[network])).toEqual(['managed']);
+  },
+);
+
+it('rechecks keys added while another tracked export is quarantined', async () => {
+  const { chain, plan, tx, state } = await fixture(Network.testnet, false);
+  state.committed = true;
+  const ws = new Workspace(root);
+  ws.scripts.testnet['first.bc'] = legacyScript(plan);
+  ws.save();
+  fs.unlinkSync(ws.file('deployments-status.json'));
+  request.mockRejectedValueOnce(Error('offline'));
+  await expect(reconcile(new Workspace(root), chain)).rejects.toThrow('offline');
+  const next = tx.clone();
+  next.inputs[0].previousOutput.txHash = hash('47');
+  fs.writeFileSync(
+    ws.file('scripts.json'),
+    JSON.stringify({ testnet: { 'second.bc': legacyScript(plan, next.hash()) } }),
+  );
+  const normal = request.getMockImplementation()!;
+  request.mockImplementation(async (u, m, p) =>
+    m === 'get_transaction' && p[0] === next.hash() ? txResponse(next) : normal(u, m, p),
+  );
+  await reconcile(new Workspace(root), chain);
+  expect(Object.keys(new Workspace(root).scripts.testnet).sort()).toEqual(['first.bc', 'second.bc']);
+});
+
+it.each(['absent', 'spent', 'interrupted'])(
+  'retains the predecessor receipt and approved package after rollback (%s)',
+  async (mode) => {
+    const parent = await fixture(Network.testnet, false);
+    const { chain } = parent;
+    const ws = new Workspace(root);
+    await publish(ws, chain, parent.plan, parent.signature, true);
+    const parentRpc = request.getMockImplementation()!;
+    const next = await fixture(Network.testnet, false, hash('67'));
+    const conflict = next.tx.clone();
+    conflict.outputs[1].capacity -= BigInt(1);
+    const normal = request.getMockImplementation()!;
+    request.mockImplementation(async (u, m, p) => {
+      if (m === 'get_transaction' && p[0] === conflict.hash()) return txResponse(conflict);
+      if (
+        (m === 'get_transaction' && p[0] === parent.tx.hash()) ||
+        (m === 'get_live_cell' && (p[0] as { tx_hash: string }).tx_hash === parent.tx.hash())
+      )
+        return parentRpc(u, m, p);
+      return normal(u, m, p);
+    });
+    if (mode === 'interrupted') {
+      const write = ws.writeVersion.bind(ws);
+      jest.spyOn(ws, 'writeVersion').mockImplementationOnce((c, v) => {
+        write(c, v);
+        throw Error('crash after migration');
+      });
+      await expect(publish(ws, chain, next.plan, next.signature, true)).rejects.toThrow('Deployment pending');
+      expect(new Workspace(root).splitExport).toBe(true);
+    } else await publish(ws, chain, next.plan, next.signature, true);
+    next.state.committed = false;
+    parent.state.committed = mode !== 'absent';
+    parent.state.spent = mode === 'spent';
+    await reconcile(new Workspace(root), chain);
+    const recovered = await recoverConflict(
+      new Workspace(root),
+      chain,
+      'counter',
+      next.plan.approvalDigest,
+      conflict.hash(),
+    );
+    expect(recovered.txHash).toBe(parent.tx.hash());
+    expect(recovered.usable).toBe(mode === 'interrupted');
+    const disk = new Workspace(root);
+    const c = disk.entries(chain.network)[0];
+    expect(c.ownershipWithdrawn).toBeFalsy();
+    expect(() => disk.assertArtifact(chain.network, 'another', parent.plan.artifact.file)).toThrow('belongs');
+    const migrations = ws.file(path.join(chain.network, parent.plan.name, 'migrations'));
+    const files = fs.readdirSync(migrations);
+    expect(files).toHaveLength(1);
+    expect(JSON.parse(fs.readFileSync(path.join(migrations, files[0]), 'utf8')).cell_recipes[0].tx_hash).toBe(
+      parent.tx.hash(),
+    );
+    const digest = c.previousReplays?.[parent.plan.approvalDigest];
+    expect(digest).toMatch(/^[a-f0-9]{64}$/);
+    expect(fs.readFileSync(ws.file('deployments.json'), 'utf8')).not.toContain(parent.signature.signature);
+    if (mode === 'absent') {
+      const file = ws.file('.offckb-recovery/' + digest + '.json');
+      const data = fs.readFileSync(file);
+      fs.writeFileSync(file, '{}');
+      const retry = () => retryRelease(new Workspace(root), chain, 'counter', parent.plan.approvalDigest);
+      await expect(retry()).rejects.toThrow('Corrupt');
+      fs.writeFileSync(file, data);
+      request.mockImplementation(parentRpc);
+      expect((await retry()).usable).toBe(true);
+      expect(parent.state.attempts).toBe(2);
+    }
+  },
+);
+
+it('releases a single-input descendant only with both approvals and a canonical parent conflict', async () => {
+  const parent = await fixture(Network.testnet, false);
+  const { chain } = parent;
+  const ws = new Workspace(root);
+  await publish(ws, chain, parent.plan, parent.signature, true);
+  const child = await fixture(Network.testnet, false, parent.tx);
+  child.state.failSend = true;
+  await expect(publish(ws, chain, child.plan, child.signature, true)).rejects.toThrow('Deployment pending');
+  expect(child.plan.transaction.inputs).toHaveLength(1);
+  const conflict = parent.tx.clone();
+  conflict.outputs[1].capacity -= BigInt(1);
+  const unrelated = conflict.clone();
+  unrelated.inputs[0].previousOutput.txHash = hash('74');
+  const normal = request.getMockImplementation()!;
+  request.mockImplementation(async (u, m, p) => {
+    if (m === 'get_transaction') {
+      if (p[0] === conflict.hash()) return txResponse(conflict);
+      if (p[0] === unrelated.hash()) return txResponse(unrelated);
+      if (p[0] === parent.tx.hash()) return parent.state.committed ? txResponse(parent.tx) : null;
+    }
+    return normal(u, m, p);
+  });
+  const recover = (ancestor?: string, evidence = conflict.hash()) =>
+    recoverConflict(new Workspace(root), chain, 'counter', child.plan.approvalDigest, evidence, ancestor);
+  const digest = parent.plan.approvalDigest;
+  await expect(recover()).rejects.toThrow('No confirmed');
+  await expect(recover('bogus')).rejects.toThrow('separately approved');
+  await expect(recover(digest, unrelated.hash())).rejects.toThrow('No confirmed');
+  await expect(recover(digest)).rejects.toThrow('still be active');
+  parent.state.committed = false;
+  child.state.committed = true;
+  await expect(recover(digest)).rejects.toThrow('still be active');
+  child.state.committed = false;
+  child.state.tip = 1;
+  await expect(recover(digest)).rejects.toThrow('No confirmed');
+  child.state.tip = 2;
+  expect(new Workspace(root).entries(chain.network)[0].pending).toBeDefined();
+  expect((await recover(digest)).reason).toBe('reorg_rollback');
+  const after = new Workspace(root).entries(chain.network)[0];
+  expect(after.pending).toBeUndefined();
+  expect(after.conflicts?.[0].ancestor).toEqual({ approvalDigest: digest, txHash: parent.tx.hash() });
+  expect((await recoverConflict(new Workspace(root), chain, 'counter', digest, conflict.hash())).reason).toBe(
+    'input_conflict',
+  );
 });

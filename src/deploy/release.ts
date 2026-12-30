@@ -118,23 +118,28 @@ function migrationFile(ws: Workspace, entry: RecordEntry, v: Version) {
   return nextMigration(dir);
 }
 
+function reserves(other: RecordEntry, hash: string, index: number, typeId?: string | null) {
+  const receipt = other.ownershipWithdrawn ? undefined : latest(other)?.receipt;
+  const plan = other.pending?.plan;
+  return (
+    (receipt && ((receipt.tx_hash === hash && receipt.index === index) || (!!typeId && typeId === receipt.type_id))) ||
+    (plan && ((plan.txHash === hash && index === 0) || (!!typeId && typeId === plan.typeId)))
+  );
+}
+
 function assertOwnership(ws: Workspace, entry: RecordEntry, hash: string, index: number, typeId?: string | null) {
-  const matches = (txHash: string, i: number, type?: string | null) =>
-    (txHash === hash && i === index) || (!!typeId && typeId === type);
   for (const other of ws.entries(entry.network)) {
-    if (other === entry) continue;
-    const receipt = other.ownershipWithdrawn ? undefined : latest(other)?.receipt;
-    const plan = other.pending?.plan;
-    if (
-      (receipt && matches(receipt.tx_hash, receipt.index, receipt.type_id)) ||
-      (plan && matches(plan.txHash, 0, plan.typeId))
-    )
+    if (other !== entry && reserves(other, hash, index, typeId))
       throw new OwnershipConflict('Cell or Type ID is already tracked by another contract (' + other.id + ').');
   }
   for (const [name, script] of Object.entries(ws.legacyScripts(entry.network))) {
     if (name === entry.exportKey) continue;
     const point = script?.cellDeps?.[0]?.cellDep?.outPoint;
-    if (point && matches(point.txHash, Number(point.index), script?.hashType === 'type' ? script.codeHash : null))
+    if (
+      point &&
+      ((point.txHash === hash && Number(point.index) === index) ||
+        (!!typeId && script?.hashType === 'type' && script.codeHash === typeId))
+    )
       throw new OwnershipConflict('Cell already has an export key (' + name + '). Import its original migration.');
   }
 }
@@ -145,17 +150,6 @@ function matchesVersion(release: Submission, version: Version) {
   return release.plan.txHash === version.receipt.tx_hash && release.plan.approvalDigest === version.approvalDigest;
 }
 
-function restoreOwnership(entry: RecordEntry, version: Version) {
-  delete entry.ownershipWithdrawn;
-  const digest = version.approvalDigest;
-  if (!digest || !entry.previousReplays || entry.replay) return;
-  const saved = entry.previousReplays[digest];
-  if (saved && matchesVersion(saved, version)) {
-    entry.replay = saved;
-    delete entry.previousReplays[digest];
-  }
-}
-
 function promote(ws: Workspace, c: RecordEntry, version: Version, spent: boolean) {
   const r = version.receipt;
   assertOwnership(ws, c, r.tx_hash, r.index, r.type_id);
@@ -164,7 +158,6 @@ function promote(ws: Workspace, c: RecordEntry, version: Version, spent: boolean
   if (replay) version.file = c.file;
   ws.assertArtifact(c.network, c.id, version.file);
   version.migration = replay ? active.migration : migrationFile(ws, c, version);
-  ws.writeVersion(c, version);
   c.file = version.file;
   if (replay) c.versions[c.versions.length - 1] = version;
   else c.versions.push(version);
@@ -174,7 +167,7 @@ function promote(ws: Workspace, c: RecordEntry, version: Version, spent: boolean
   delete c.pending;
   delete c.ownershipWithdrawn;
   c.unavailable = spent ? 'cell_spent' : undefined;
-  ws.save();
+  ws.save({ promotion: c });
 }
 
 function sameChain(entry: RecordEntry, chain: DeployChain) {
@@ -248,9 +241,9 @@ export async function refreshEntry(ws: Workspace, chain: DeployChain, entry: Rec
         ws.save();
         throw e;
       }
-      if (entry.unavailable) ws.writeVersion(entry, active);
-      restoreOwnership(entry, active);
+      delete entry.ownershipWithdrawn;
     }
+    if (!entry.ownershipWithdrawn && (entry.unavailable || ws.repairing(entry.network))) ws.writeVersion(entry, active);
     active.height = v.height;
     active.blockHash = v.blockHash;
     entry.unavailable = spent ? 'cell_spent' : undefined;
@@ -268,25 +261,43 @@ export async function reconcile(ws: Workspace, chain: DeployChain) {
   // An obsolete legacy export may still point to a spent predecessor of
   // a pending Type ID upgrade. Check it before deciding ownership.
   const scripts = ws.legacyScripts(chain.network);
-  for (const [name, script] of Object.entries(scripts)) {
-    if (entries.some((c) => c.exportKey === name)) continue;
+  const withdrawn = ws.withdrawnScripts(chain.network);
+  // A live incumbent wins over an older, previously withdrawn alias.
+  const candidates = new Set([...Object.keys(scripts), ...Object.keys(withdrawn)]);
+  const claims = new Set<string>();
+  for (const name of candidates) {
+    const script = scripts[name] ?? withdrawn[name];
+    if (entries.some((c) => c.exportKey === name)) {
+      delete withdrawn[name];
+      continue;
+    }
     const dep = script?.cellDeps?.[0]?.cellDep;
     if (!script || !dep || dep.depType !== 'code' || script.cellDeps.length !== 1) {
       if (ws.repairing(chain.network)) throw new Error('Cannot verify legacy export ' + name + ' during split repair.');
       continue;
     }
-    try {
-      const live = await readLiveCell(chain.rpcUrl, ccc.OutPoint.from(dep.outPoint));
-      if (
-        (script.hashType === 'type' ? live.cell.type?.hash() : live.dataHash) === script.codeHash &&
-        (!script.dataHash || script.dataHash === live.dataHash)
-      )
-        continue;
-    } catch (e) {
-      if (!(e instanceof UnavailableCell)) throw e;
+    const point = ccc.OutPoint.from(dep.outPoint);
+    const index = Number(point.index);
+    const checked = await checkedVersion(chain, name, point.txHash, index, '');
+    const r = checked?.version.receipt;
+    const id = r?.type_id;
+    const claim = id ?? point.txHash + ':' + index;
+    if (
+      r &&
+      !checked?.spent &&
+      (script.hashType === 'type' ? id : r.data_hash) === script.codeHash &&
+      (!script.dataHash || script.dataHash === r.data_hash) &&
+      !entries.some((c) => c.id === name || reserves(c, point.txHash, index, id)) &&
+      !claims.has(claim)
+    ) {
+      scripts[name] = script;
+      // save() retires the private copy only after the export is on disk.
+      claims.add(claim);
+    } else if (Object.prototype.hasOwnProperty.call(scripts, name)) {
+      withdrawn[name] = script;
+      delete scripts[name];
+      ws.save();
     }
-    delete scripts[name];
-    ws.save();
   }
   // Persist each verified withdrawal before another RPC can fail. Keep the
   // original RPC error visible, and leave unchecked records untouched.
@@ -303,7 +314,7 @@ export async function reconcile(ws: Workspace, chain: DeployChain) {
     }
     if (entry.unavailable && before !== entry.unavailable) ws.save();
   }
-  ws.save(chain.network);
+  ws.save({ verifiedNetwork: chain.network });
   return entries.map((c) => ws.summary(c));
 }
 
@@ -389,7 +400,7 @@ export async function stageImport(
         };
         ws.rebind(candidate, refreshed.file);
         Object.assign(current, refreshed);
-        if (!spent) restoreOwnership(candidate, current);
+        if (!spent) delete candidate.ownershipWithdrawn;
         candidate.unavailable = spent ? 'cell_spent' : undefined;
         ws.save();
       } else {
@@ -425,21 +436,63 @@ export function assertCurrent(entry: RecordEntry | undefined, chain: DeployChain
     throw new Error('Deployment unavailable on this chain. Run contract status and check the output directory.');
 }
 
-function approvedRelease(entry: RecordEntry, chain: DeployChain, approve: string) {
-  if (!sameChain(entry, chain)) throw new Error('Deployment belongs to a different chain.');
-  const current = latest(entry);
-  const release = entry.pending ?? entry.replay;
-  if (!release || (!entry.pending && (!current || !matchesVersion(release, current))))
-    throw new Error('No approved release for this contract.');
+function approvedVersion(ws: Workspace, entry: RecordEntry, version: Version, approve: string) {
+  const ref = version.approvalDigest && entry.previousReplays?.[version.approvalDigest];
+  const release =
+    entry.replay && matchesVersion(entry.replay, version)
+      ? entry.replay
+      : ref
+        ? ws.readRecovery<Submission>(ref)
+        : undefined;
+  if (!release || !matchesVersion(release, version)) throw new Error('No approved release for this contract.');
   checkIntent(entry, release.plan, approve);
   return release;
+}
+
+function approvedRelease(ws: Workspace, entry: RecordEntry, chain: DeployChain, approve: string) {
+  if (!sameChain(entry, chain)) throw new Error('Deployment belongs to a different chain.');
+  if (entry.pending) {
+    checkIntent(entry, entry.pending.plan, approve);
+    return entry.pending;
+  }
+  const current = latest(entry);
+  if (!current) throw new Error('No approved release for this contract.');
+  return approvedVersion(ws, entry, current, approve);
 }
 
 export async function retryRelease(ws: Workspace, chain: DeployChain, id: string, approve: string) {
   const entry = ws.entries(chain.network).find((c) => c.id === id);
   if (!entry) throw new Error('Unknown contract ID.');
-  const { plan, signature } = approvedRelease(entry, chain, approve);
+  const { plan, signature } = approvedRelease(ws, entry, chain, approve);
   return publish(ws, chain, plan, signature, entry.managed, true);
+}
+
+// A dependent transaction can become impossible without a direct double
+// spend. Require the approved parent transaction itself, not a guessed link
+// from a filename or a transaction supplied by the RPC.
+function approvedAncestor(ws: Workspace, chain: DeployChain, child: Plan, approve: string) {
+  for (const owner of ws.entries(chain.network)) {
+    if (!sameChain(owner, chain)) continue;
+    const version =
+      owner.versions.find((v) => v.approvalDigest === approve) ??
+      owner.conflicts?.find((c) => c.rolledBack?.approvalDigest === approve)?.rolledBack;
+    if (!version) continue;
+    const { plan } = approvedVersion(ws, owner, version, approve);
+    if (
+      child.txHash !== plan.txHash &&
+      child.transaction.inputs.some(
+        ({ previous_output: p }) => p.tx_hash === plan.txHash && !!plan.transaction.outputs[Number(p.index)],
+      )
+    )
+      return { owner, plan };
+  }
+  throw new Error('Expected a separately approved managed transaction providing an input to the pending release.');
+}
+
+async function requireAbsent(chain: DeployChain, hash: string) {
+  const original = await callJsonRpc(chain.rpcUrl, 'get_transaction', [hash]);
+  if (original !== null && !['unknown', 'rejected'].includes(original?.tx_status?.status))
+    throw new Error('The original transaction may still be active.');
 }
 
 // An absent transaction or a dead input alone cannot prove failure. Require
@@ -450,6 +503,7 @@ export async function recoverConflict(
   id: string,
   approve: string,
   conflictingTx: string,
+  ancestorApprove?: string,
 ) {
   const entry = ws.entries(chain.network).find((c) => c.id === id);
   if (!entry) throw new Error('Unknown contract ID.');
@@ -457,15 +511,20 @@ export async function recoverConflict(
   if (!sameChain(entry, chain)) throw new Error('Deployment belongs to a different chain.');
   if (entry.archivePending) throw new Error('Run contract status to finish rollback recovery.');
   const current = latest(entry);
-  const source = current && entry.importedTransactions?.[current.receipt.tx_hash];
-  const imported = !entry.pending && !entry.replay && source ? current : undefined;
-  const release = imported ? undefined : approvedRelease(entry, chain, approve);
+  const imported = !entry.pending && !current?.approvalDigest ? current : undefined;
+  const ref = imported && entry.importedTransactions?.[imported.receipt.tx_hash];
+  const source = ref ? ws.readRecovery<Plan['transaction']>(ref) : undefined;
+  if (imported && !source) throw new Error('No approved release for this contract.');
+  const release = imported ? undefined : approvedRelease(ws, entry, chain, approve);
   const txHash = imported?.receipt.tx_hash ?? release!.plan.txHash;
   if (imported && approve !== txHash) throw new Error('Approve the exact orphaned imported transaction hash.');
   if (imported && rpc.transactionTo(source!).hash() !== txHash)
     throw new Error('Imported transaction does not match its hash.');
-  const inputs = imported ? source!.inputs : release!.plan.transaction.inputs;
-  if (!/^0x[0-9a-f]{64}$/.test(conflictingTx) || conflictingTx === txHash)
+  if (ancestorApprove !== undefined && !entry.pending) throw new Error('Ancestor recovery requires a pending release.');
+  const parent =
+    ancestorApprove !== undefined ? approvedAncestor(ws, chain, entry.pending!.plan, ancestorApprove) : undefined;
+  const inputs = parent?.plan.transaction.inputs ?? (imported ? source!.inputs : release!.plan.transaction.inputs);
+  if (!/^0x[0-9a-f]{64}$/.test(conflictingTx) || conflictingTx === txHash || conflictingTx === parent?.plan.txHash)
     throw new Error('Specify a distinct conflicting transaction hash.');
   await chain.verify();
   const evidence = await confirmed(chain, conflictingTx);
@@ -474,9 +533,8 @@ export async function recoverConflict(
     !evidence.tx.inputs.some((i) => inputs.some((p) => i.previousOutput.eq(rpc.outPointTo(p.previous_output))))
   )
     throw new Error('No confirmed transaction spending an approved input.');
-  const original = await callJsonRpc(chain.rpcUrl, 'get_transaction', [txHash]);
-  if (original !== null && !['unknown', 'rejected'].includes(original?.tx_status?.status))
-    throw new Error('The original transaction may still be active.');
+  await requireAbsent(chain, txHash);
+  if (parent) await requireAbsent(chain, parent.plan.txHash);
   if (imported) {
     const prior = entry.versions.at(-2);
     if (
@@ -500,9 +558,23 @@ export async function recoverConflict(
     throw new Error('Conflicting transaction is no longer canonical.');
   const rolledBack = current?.receipt.tx_hash === txHash ? entry.versions.pop() : undefined;
   if (rolledBack) {
+    if (release) (entry.previousReplays ??= {})[approve] = release;
     delete entry.replay;
-    entry.file = latest(entry)?.file ?? entry.file;
-    if (latest(entry)) entry.ownershipWithdrawn = true;
+    const previous = latest(entry);
+    entry.file = previous?.file ?? entry.file;
+    // Reserve an unavailable predecessor unless another owner already has
+    // its identity. Liveness alone cannot release a Type ID or artifact path.
+    if (previous) {
+      try {
+        const r = previous.receipt;
+        assertOwnership(ws, entry, r.tx_hash, r.index, r.type_id);
+        ws.assertArtifact(chain.network, entry.id, entry.file);
+        delete entry.ownershipWithdrawn;
+      } catch (e) {
+        if (!(e instanceof OwnershipConflict)) throw e;
+        entry.ownershipWithdrawn = true;
+      }
+    }
     entry.archivePending = true;
   }
   (entry.conflicts ??= []).push({
@@ -512,7 +584,10 @@ export async function recoverConflict(
     conflictingTx,
     blockHash: evidence.blockHash,
     rolledBack,
+    ancestor: parent ? { txHash: parent.plan.txHash, approvalDigest: parent.plan.approvalDigest } : undefined,
   });
+  if (parent && latest(parent.owner)?.receipt.tx_hash === parent.plan.txHash)
+    parent.owner.unavailable = 'reorg_rollback';
   delete entry.pending;
   entry.unavailable = latest(entry) ? 'revalidation_required' : undefined;
   ws.save();
@@ -530,10 +605,12 @@ export async function publish(
   retry = false,
 ) {
   let entry = ws.lookup(chain.network, plan.contractId, plan.name);
+  let attempts = 0;
   if (retry) {
     if (!entry) throw new Error('Unknown contract ID.');
-    const release = approvedRelease(entry, chain, plan.approvalDigest);
+    const release = approvedRelease(ws, entry, chain, plan.approvalDigest);
     assertApproved(plan, release.plan.approvalDigest);
+    attempts = release.attempts;
     if (release.signature.signature !== signature.signature)
       throw new Error('Only the exact pending transaction can be retried.');
     await refreshEntry(ws, chain, entry);
@@ -584,7 +661,7 @@ export async function publish(
   entry.pending = {
     plan,
     signature,
-    attempts: (entry.pending?.attempts ?? (retry ? entry.replay?.attempts : 0) ?? 0) + 1,
+    attempts: attempts + 1,
   };
   ws.save();
   logger.info('Submitting ' + plan.name + ' ' + plan.txHash);

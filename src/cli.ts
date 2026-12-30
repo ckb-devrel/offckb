@@ -378,7 +378,9 @@ for (const action of ['list', 'status', 'history', 'retry', 'recover']) {
         action === 'retry' ? 'Exact approval digest' : 'Approval digest or orphaned imported transaction hash',
       );
     if (action === 'recover')
-      cmd.requiredOption('--conflicting-tx <hash>', 'Confirmed transaction spending an approved input');
+      cmd
+        .requiredOption('--conflicting-tx <hash>', 'Confirmed transaction spending an approved input')
+        .option('--ancestor-approve <digest>', 'Also approve the managed parent providing a pending input');
     cmd.action((id, options) => contractRecords(action, id, { ...options }));
   }
 }

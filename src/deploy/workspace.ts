@@ -41,13 +41,13 @@ export interface RecordEntry {
   pending?: Submission;
   // Private recovery packages must stay out of public versions and status.
   replay?: Submission;
-  previousReplays?: Record<string, Submission>;
+  previousReplays?: Record<string, string | Submission>;
   // A rollback may expose a predecessor now owned by another contract.
   // Its ownership stays withdrawn independently of subsequent liveness changes.
   ownershipWithdrawn?: boolean;
   // Store the verified external transaction without witnesses so that later
   // conflict evidence can be checked against the exact imported hash.
-  importedTransactions?: Record<string, Plan['transaction']>;
+  importedTransactions?: Record<string, string | Plan['transaction']>;
   conflicts?: {
     txHash: string;
     approvalDigest: string;
@@ -55,6 +55,7 @@ export interface RecordEntry {
     conflictingTx: string;
     blockHash: string;
     rolledBack?: Version;
+    ancestor?: { txHash: string; approvalDigest: string };
   }[];
   archivePending?: boolean;
   unavailable?: string;
@@ -66,6 +67,7 @@ interface Journal {
   // Unmanaged exports survive interrupted repair here. While a network is in
   // this map its entire public projection stays empty until all reads succeed.
   unverified?: Partial<NetworkMyScripts>;
+  withdrawn?: Partial<NetworkMyScripts>;
 }
 
 function atomic(file: string, body: string) {
@@ -103,7 +105,7 @@ export function scriptFor(receipt: Receipt) {
 function folder(root: string, ...segments: string[]) {
   for (const segment of segments) {
     root = path.join(root, safeName(segment));
-    if (!fs.existsSync(root)) fs.mkdirSync(root);
+    if (!fs.existsSync(root)) fs.mkdirSync(root, { mode: 0o700 });
     if (!fs.lstatSync(root).isDirectory()) throw new Error('Refusing a linked deployment directory.');
   }
   return root;
@@ -189,8 +191,10 @@ export class Workspace {
         sha256(fs.readFileSync(file)) !== status.scriptsSha256);
     for (const net of Object.values(Network)) {
       const records = this.entries(net);
-      if (mismatch && !this.repairing(net) && (records.length || Object.keys(this.scripts[net]).length)) {
-        const legacy = this.scripts[net];
+      if (mismatch && (this.repairing(net) || records.length || Object.keys(this.scripts[net]).length)) {
+        // Another checkout may add exports between failed repair attempts.
+        // Merge those keys into quarantine so every incoming claim is checked.
+        const legacy = Object.assign(Object.create(null), this.journal.unverified?.[net], this.scripts[net]);
         for (const c of records) delete legacy[c.exportKey];
         (this.journal.unverified ??= {})[net] = legacy;
       }
@@ -203,6 +207,34 @@ export class Workspace {
   }
   legacyScripts(network: Network) {
     return this.journal.unverified?.[network] ?? this.scripts[network];
+  }
+  withdrawnScripts(network: Network) {
+    const withdrawn = (this.journal.withdrawn ??= {});
+    return (withdrawn[network] = Object.assign(Object.create(null), withdrawn[network]) as NetworkMyScripts[Network]);
+  }
+  // Historical payloads are immutable and private. Only their content hashes
+  // are rewritten on each journal save. Do not trust a filename from disk.
+  storeRecovery(value: Submission | Plan['transaction']) {
+    const dir = folder(this.root, '.offckb-recovery');
+    if (!fs.existsSync(path.join(dir, '.gitignore'))) atomic(path.join(dir, '.gitignore'), '*\n');
+    const data = JSON.stringify(value);
+    const digest = sha256(data);
+    const file = path.join(dir, digest + '.json');
+    if (!fs.existsSync(file)) atomic(file, data);
+    else if (!fs.lstatSync(file).isFile() || sha256(fs.readFileSync(file)) !== digest)
+      throw new Error('Corrupt deployment recovery package.');
+    return digest;
+  }
+  readRecovery<T>(value: T | string): T {
+    if (typeof value !== 'string') return value; // Earlier journals stored the full object.
+    if (!/^[a-f0-9]{64}$/.test(value)) throw new Error('Invalid deployment recovery reference.');
+    const dir = this.file('.offckb-recovery');
+    const file = path.join(dir, value + '.json');
+    if (!fs.existsSync(dir) || !fs.lstatSync(dir).isDirectory() || !fs.existsSync(file) || !fs.lstatSync(file).isFile())
+      throw new Error('Missing private deployment recovery package. Restore .offckb-recovery from backup.');
+    const data = fs.readFileSync(file);
+    if (sha256(data) !== value) throw new Error('Corrupt deployment recovery package.');
+    return JSON.parse(data.toString('utf8')) as T;
   }
   assertArtifact(network: Network, id: string, file: string) {
     if (!file) return;
@@ -278,11 +310,22 @@ export class Workspace {
   }
   // Commit the intent first. After any crash status can rebuild both projections
   // from the journal. The plain JSON reader loses a pending outpoint before send.
-  save(verifiedNetwork?: Network) {
+  save(options: { verifiedNetwork?: Network; promotion?: RecordEntry } = {}) {
+    const { verifiedNetwork, promotion } = options;
     const { contracts, unverified } = this.journal;
+    for (const c of contracts) {
+      for (const refs of [c.previousReplays, c.importedTransactions]) {
+        if (!refs) continue;
+        for (const [key, value] of Object.entries(refs))
+          if (typeof value !== 'string') refs[key] = this.storeRecovery(value);
+      }
+    }
     this.journal.generation++;
     const saveJournal = () => atomic(this.file('deployments.json'), JSON.stringify(this.journal, null, 2));
     saveJournal();
+    // A crash after writing a migration must leave its exact filename in
+    // the journal so status can repair it or recovery can archive it.
+    if (promotion) this.writeVersion(promotion, latest(promotion)!);
     // Keep the last copy of legacy keys in the journal until the verified
     // scripts file has been durably replaced. A restart can then retry either write.
     const repaired = verifiedNetwork && unverified?.[verifiedNetwork];
@@ -298,7 +341,17 @@ export class Workspace {
     }
     const body = JSON.stringify(this.scripts, null, 2);
     atomic(this.file('scripts.json'), body);
-    if (repaired) saveJournal();
+    let restored = false;
+    for (const network of Object.values(Network)) {
+      const hidden = this.journal.withdrawn?.[network];
+      if (!hidden) continue;
+      for (const name of Object.keys(hidden)) {
+        if (!this.scripts[network][name]) continue;
+        delete hidden[name];
+        restored = true;
+      }
+    }
+    if (repaired || restored) saveJournal();
     atomic(
       this.file('deployments-status.json'),
       JSON.stringify(

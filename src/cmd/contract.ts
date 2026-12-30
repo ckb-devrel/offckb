@@ -24,6 +24,7 @@ interface Options extends PrepareOptions {
   artifact?: string;
   outPoint?: string;
   conflictingTx?: string;
+  ancestorApprove?: string;
 }
 
 function checkFile(file: string) {
@@ -174,7 +175,8 @@ export async function contractRecords(action: string, id: string | undefined, op
       return [ws.summary(c)];
     }
     if (action === 'retry') return [await retryRelease(ws, chain, id!, options.approve!)];
-    if (action === 'recover') return [await recoverConflict(ws, chain, id!, options.approve!, options.conflictingTx!)];
+    if (action === 'recover')
+      return [await recoverConflict(ws, chain, id!, options.approve!, options.conflictingTx!, options.ancestorApprove)];
     const entries = await reconcile(ws, chain);
     const filtered = id ? entries.filter((c) => c.id === id || c.txHash === id) : entries;
     if (id && !filtered.length) throw new Error('Unknown contract ID or transaction hash.');
