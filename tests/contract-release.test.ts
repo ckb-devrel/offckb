@@ -472,38 +472,68 @@ it('treats a disappeared header as a rollback but rejects malformed fallback hea
   await expect(reconcile(ws, chain)).rejects.toThrow('confirmation height');
 });
 
-it('archives confirmed but spent pending code and can import its live Type ID successor', async () => {
-  const { chain, ws, state, plan, tx } = await pendingFixture();
-  state.committed = true;
-  state.spent = true;
-  expect((await reconcile(ws, chain))[0]).toMatchObject({
-    status: 'unavailable',
-    reason: 'cell_spent',
-    lastConfirmed: { tx_hash: plan.txHash },
-  });
-  const disk = new Workspace(root);
-  expect(disk.entries(chain.network)[0].pending).toBeUndefined();
-  expect(disk.scripts.testnet).toEqual({});
-  const next = tx.clone();
-  next.outputs[1].capacity -= BigInt(1);
-  const normal = request.getMockImplementation()!;
-  request.mockImplementation(async (url, method, params) => {
-    if (method === 'get_transaction' && params[0] === next.hash()) return txResponse(next);
-    if (method === 'get_live_cell' && (params[0] as { tx_hash: string }).tx_hash === next.hash())
-      return {
-        status: 'live',
-        cell: {
-          output: rpc.cellOutputFrom(next.outputs[0]),
-          data: { content: next.outputsData[0], hash: plan.artifact.dataHash },
-        },
-      };
-    return normal(url, method, params);
-  });
-  const updated = await importVersion(disk, chain, 'counter', undefined, { txHash: next.hash(), index: 0 }, '');
-  expect(updated.versions).toHaveLength(2);
-  expect(updated.unavailable).toBeUndefined();
-  expect(disk.scripts.testnet['counter.bc']?.cellDeps[0].cellDep.outPoint.txHash).toBe(next.hash());
-});
+it.each(['no files', 'two upgrades', 'missing predecessor', 'wrong intermediate Type ID', 'wrong latest receipt'])(
+  'archives spent code and checks external Type ID upgrades on import (%s)',
+  async (mode) => {
+    const { chain, ws, state, plan, tx } = await pendingFixture();
+    state.committed = true;
+    state.spent = true;
+    expect((await reconcile(ws, chain))[0]).toMatchObject({
+      status: 'unavailable',
+      reason: 'cell_spent',
+      lastConfirmed: { tx_hash: plan.txHash },
+    });
+    const disk = new Workspace(root);
+    expect(disk.entries(chain.network)[0].pending).toBeUndefined();
+    expect(disk.scripts.testnet).toEqual({});
+    const middle = tx.clone();
+    middle.inputs[0].previousOutput.txHash = tx.hash();
+    const next = tx.clone();
+    next.inputs[0].previousOutput.txHash = mode === 'no files' ? tx.hash() : middle.hash();
+    const normal = request.getMockImplementation()!;
+    request.mockImplementation(async (url, method, params) => {
+      if (method === 'get_transaction' && params[0] === next.hash()) return txResponse(next);
+      if (method === 'get_live_cell' && (params[0] as { tx_hash: string }).tx_hash === next.hash())
+        return {
+          status: 'live',
+          cell: {
+            output: rpc.cellOutputFrom(next.outputs[0]),
+            data: { content: next.outputsData[0], hash: plan.artifact.dataHash },
+          },
+        };
+      return normal(url, method, params);
+    });
+    const prior = disk.entries(chain.network)[0].versions[0];
+    const dir = path.join(root, chain.network, plan.name, 'migrations');
+    const intermediate = path.join(dir, '2099-01-01-000000.json');
+    const newest = '2099-01-02-000000.json';
+    const write = (file: string, tx_hash: string, type_id = prior.receipt.type_id) =>
+      fs.writeFileSync(
+        file,
+        JSON.stringify({ cell_recipes: [{ ...prior.receipt, tx_hash, type_id }], dep_group_recipes: [] }),
+      );
+    if (mode !== 'no files') {
+      if (mode === 'missing predecessor') fs.unlinkSync(path.join(dir, prior.migration));
+      write(intermediate, middle.hash(), mode === 'wrong intermediate Type ID' ? hash('15') : prior.receipt.type_id);
+      write(path.join(dir, newest), mode === 'wrong latest receipt' ? hash('19') : next.hash());
+    }
+    const adopt = () => importVersion(disk, chain, 'counter', undefined, { txHash: next.hash(), index: 0 }, '');
+    if (mode.startsWith('wrong')) {
+      await expect(adopt()).rejects.toThrow('Conflicting migration');
+      expect(new Workspace(root).entries(chain.network)[0].versions).toHaveLength(1);
+      return;
+    }
+    const updated = await adopt();
+    if (mode !== 'no files') {
+      expect(updated.versions[1].migration).toBe(newest);
+      expect(JSON.parse(fs.readFileSync(intermediate, 'utf8')).cell_recipes[0].tx_hash).toBe(middle.hash());
+      expect((await reconcile(new Workspace(root), chain))[0]).toMatchObject({ usable: true, txHash: next.hash() });
+    }
+    expect(updated.versions).toHaveLength(2);
+    expect(updated.unavailable).toBeUndefined();
+    expect(disk.scripts.testnet['counter.bc']?.cellDeps[0].cellDep.outPoint.txHash).toBe(next.hash());
+  },
+);
 
 it('requires a sufficiently confirmed conflicting spend before releasing a blocked input', async () => {
   const { chain, ws, state, plan, tx } = await pendingFixture();
@@ -2392,7 +2422,7 @@ it('persists a verified spend before a direct receipt refresh encounters a TOML 
   expect(fs.readFileSync(file, 'utf8')).toBe(edit);
 });
 
-it.each(['edited', 'sibling', 'successor'])(
+it.each(['edited', 'sibling', 'sibling before successor', 'successor'])(
   'checks pending promotion against the recorded predecessor and effective migration (%s)',
   async (mode) => {
     const first = await fixture(Network.testnet, false);
@@ -2413,6 +2443,12 @@ it.each(['edited', 'sibling', 'successor'])(
       dep_group_recipes: [],
     });
     fs.writeFileSync(file, injected);
+    if (mode === 'sibling before successor') {
+      fs.writeFileSync(
+        path.join(dir, '2099-01-02-000000.json'),
+        JSON.stringify({ cell_recipes: [{ ...v.receipt, tx_hash: next.plan.txHash }], dep_group_recipes: [] }),
+      );
+    }
     const status = () => withOutputLock(root, (disk) => reconcile(disk, chain));
     if (mode !== 'successor') {
       await expect(status()).rejects.toThrow(/migration/);

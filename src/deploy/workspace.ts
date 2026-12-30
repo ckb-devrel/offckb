@@ -625,7 +625,7 @@ export class Workspace {
   }
   // Submission and promotion must agree about the exact successor. A
   // removed predecessor still sets the lower bound for the next filename.
-  migrationFor(c: RecordEntry, receipt: ReceiptIdentity) {
+  migrationFor(c: RecordEntry, receipt: ReceiptIdentity, operation: 'release' | 'import' = 'release') {
     const { migrations } = this.preflightExport(c.network, c.exportKey);
     const previous = latest(c)?.migration;
     if (previous !== undefined) checkedTimestamp(previous);
@@ -648,13 +648,13 @@ export class Workspace {
         (known && !sameReceipt(actual, known))
       )
         throw new Error('Conflicting migration file: ' + file);
-      const isSuccessor = previous
-        ? compareMigrationFiles(name, previous) > 0
-        : !!c.pending || !!c.conflicts?.length || name === names.at(-1);
-      if (isSuccessor) {
-        if (!sameReceipt(actual, receipt)) throw new Error('Conflicting migration file: ' + file);
-        successor = name;
-      }
+      if (previous && compareMigrationFiles(name, previous) <= 0) continue;
+      // An explicit import can span several external upgrades. Only the
+      // newest file must identify the verified live Cell. A local release
+      // authorizes exactly one successor, including during retry.
+      if (operation === 'import' && name !== names.at(-1)) continue;
+      if (!sameReceipt(actual, receipt)) throw new Error('Conflicting migration file: ' + file);
+      successor = name;
     }
     return successor ?? nextMigration(migrations, previous);
   }

@@ -208,7 +208,9 @@ function promote(ws: Workspace, c: RecordEntry, version: Version, spent: boolean
     if (replay) updateArtifactClaim(ws, c);
     else ws.assertArtifact(c.network, c.id, version.file);
     ws.checkNames(c.network, c.id, c.exportKey);
-    version.migration = replay ? active.migration : ws.migrationFor(c, version.receipt);
+    version.migration = replay
+      ? active.migration
+      : ws.migrationFor(c, version.receipt, c.pending ? 'release' : 'import');
     if (!c.pending || (replay && c.artifactWithdrawn)) return undefined;
     const previous = ws.snapshotBinding(c);
     ws.versionTarget(c, version, true);
