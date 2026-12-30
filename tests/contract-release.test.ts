@@ -2486,30 +2486,53 @@ it('prefers a later historical approval over a retired attempt for the same outp
   }
 });
 
-it('orders a pending successor after its missing predecessor while keeping earlier migrations', async () => {
-  const first = await fixture(Network.testnet, false);
-  const { chain, plan } = first;
-  const ws = new Workspace(root);
-  await publish(ws, chain, plan, first.signature, true);
-  const second = await fixture(Network.testnet, false, hash('67'));
-  await publish(ws, chain, second.plan, second.signature, true);
-  const third = await fixture(Network.testnet, false, hash('68'));
-  third.state.failSend = true;
-  await expect(publish(ws, chain, third.plan, third.signature, true)).rejects.toThrow('Deployment pending');
-  const { versions } = ws.entries(chain.network)[0];
-  const dir = path.join(root, chain.network, plan.name, 'migrations');
-  const firstFile = path.join(dir, versions[0].migration);
-  const prior = fs.readFileSync(firstFile);
-  fs.unlinkSync(path.join(dir, versions[1].migration));
-  versions[1].migration = '2099-01-01-235959.json';
-  ws.save();
-  third.state.committed = true;
-  const [status] = await withOutputLock(root, (disk) => reconcile(disk, chain));
-  expect(status).toMatchObject({ usable: true, txHash: third.plan.txHash });
-  expect(new Workspace(root).entries(chain.network)[0].versions[2].migration).toBe('2099-01-02-000000.json');
-  expect(Migration.find(root, plan.name, chain.network)?.cellRecipes[0].txHash).toBe(third.plan.txHash);
-  expect(fs.readFileSync(firstFile)).toEqual(prior);
-});
+it.each(['intact', 'data_hash', 'tx_hash', 'index', 'type_id', 'legacy type mismatch'])(
+  'checks surviving history before promoting after a missing predecessor (%s)',
+  async (mode) => {
+    const first = await fixture(Network.testnet, false);
+    const { chain, plan } = first;
+    const ws = new Workspace(root);
+    await publish(ws, chain, plan, first.signature, true);
+    const second = await fixture(Network.testnet, false, hash('67'));
+    await publish(ws, chain, second.plan, second.signature, true);
+    const third = await fixture(Network.testnet, false, hash('68'));
+    third.state.failSend = true;
+    await expect(publish(ws, chain, third.plan, third.signature, true)).rejects.toThrow('Deployment pending');
+    const { versions } = ws.entries(chain.network)[0];
+    const dir = path.join(root, chain.network, plan.name, 'migrations');
+    const firstFile = path.join(dir, versions[0].migration);
+    const prior = fs.readFileSync(firstFile);
+    fs.unlinkSync(path.join(dir, versions[1].migration));
+    versions[1].migration = '2099-01-01-235959.json';
+    ws.save();
+    const check = () => withOutputLock(root, (disk) => reconcile(disk, chain));
+    if (mode !== 'intact') {
+      const legacy = mode === 'legacy type mismatch';
+      const file = legacy ? path.join(dir, '2020-01-01-000000.json') : firstFile;
+      const wrong = { ...versions[0].receipt, [legacy ? 'type_id' : mode]: mode === 'index' ? 1 : hash('19') };
+      const contents = JSON.stringify({ cell_recipes: [wrong], dep_group_recipes: [] });
+      fs.writeFileSync(file, contents);
+      await expect(
+        retryRelease(new Workspace(root), chain, plan.contractId, third.plan.approvalDigest),
+      ).rejects.toThrow('Conflicting migration');
+      expect(third.state.attempts).toBe(1);
+      third.state.committed = true;
+      await expect(check()).rejects.toThrow('Conflicting migration');
+      const disk = new Workspace(root);
+      expect(disk.entries(chain.network)[0].pending?.plan.txHash).toBe(third.plan.txHash);
+      expect(disk.scripts.testnet[plan.name]).toBeUndefined();
+      expect(fs.readFileSync(file, 'utf8')).toBe(contents);
+      if (legacy) fs.unlinkSync(file);
+      else fs.writeFileSync(file, prior);
+    }
+    third.state.committed = true;
+    const [status] = await check();
+    expect(status).toMatchObject({ usable: true, txHash: third.plan.txHash });
+    expect(new Workspace(root).entries(chain.network)[0].versions[2].migration).toBe('2099-01-02-000000.json');
+    expect(Migration.find(root, plan.name, chain.network)?.cellRecipes[0].txHash).toBe(third.plan.txHash);
+    expect(fs.readFileSync(firstFile)).toEqual(prior);
+  },
+);
 
 it('retries the latest eligible predecessor even if an older attempt retired the same approval', async () => {
   const { chain, plan, signature } = await fixture(Network.testnet, false);
@@ -2565,4 +2588,69 @@ it('rejects a conflicting first-release receipt before retry and reuses the exac
   expect(await retry()).toMatchObject({ usable: true, txHash: plan.txHash });
   expect(state.attempts).toBe(2);
   expect(fs.readdirSync(dir)).toEqual([filename]);
+});
+
+it.each(['z.json', '01.json', '2030-02-29-120000.json', '2030-02-28-240000.json', 'x'.repeat(201) + '.json'])(
+  'does not retry or adopt an exact receipt with an invalid filename (%s)',
+  async (name) => {
+    const { chain, plan, state } = await pendingFixture(false);
+    const dir = path.join(root, chain.network, plan.name, 'migrations');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, name);
+    const data = JSON.stringify({
+      cell_recipes: [
+        {
+          name: plan.name,
+          tx_hash: plan.txHash,
+          index: 0,
+          occupied_capacity: plan.artifact.size * 1e8,
+          data_hash: plan.artifact.dataHash,
+        },
+      ],
+      dep_group_recipes: [],
+    });
+    fs.writeFileSync(file, data);
+    const rejected = /migration timestamp|deployment name/;
+    await expect(retryRelease(new Workspace(root), chain, plan.contractId, plan.approvalDigest)).rejects.toThrow(
+      rejected,
+    );
+    expect(state.attempts).toBe(1);
+    state.committed = true;
+    const check = () => withOutputLock(root, (disk) => reconcile(disk, chain));
+    await expect(check()).rejects.toThrow(rejected);
+    const entry = new Workspace(root).entries(chain.network)[0];
+    expect(entry.versions).toHaveLength(0);
+    expect(entry.pending?.plan.txHash).toBe(plan.txHash);
+    expect(fs.readFileSync(file, 'utf8')).toBe(data);
+    const valid = '2024-02-29-000000.json';
+    fs.renameSync(file, path.join(dir, valid));
+    expect((await check())[0]).toMatchObject({ usable: true, txHash: plan.txHash });
+    expect(new Workspace(root).entries(chain.network)[0].versions[0].migration).toBe(valid);
+    expect(fs.readdirSync(dir)).toEqual([valid]);
+  },
+);
+
+it('adopts the latest legacy receipt while preserving earlier unjournaled versions', async () => {
+  const { chain, plan, state } = await fixture(Network.testnet, false);
+  state.committed = true;
+  const dir = path.join(root, chain.network, plan.name, 'migrations');
+  fs.mkdirSync(dir, { recursive: true });
+  const receipt = {
+    name: plan.name,
+    tx_hash: plan.txHash,
+    index: 0,
+    occupied_capacity: plan.artifact.size * 1e8,
+    data_hash: plan.artifact.dataHash,
+  };
+  const older = '2024-02-29-235959.json';
+  const newer = '2024-03-01-000000.json';
+  const save = (name: string, record: typeof receipt) =>
+    fs.writeFileSync(path.join(dir, name), JSON.stringify({ cell_recipes: [record], dep_group_recipes: [] }));
+  save(older, { ...receipt, tx_hash: hash('42'), data_hash: hash('16') });
+  save(newer, receipt);
+  const ws = new Workspace(root);
+  const imported = await importVersion(ws, chain, plan.contractId, receipt, { txHash: plan.txHash, index: 0 }, '');
+  expect(imported.versions.map((v) => v.migration)).toEqual([newer]);
+  expect(fs.readdirSync(dir).sort()).toEqual([older, newer]);
+  expect(ws.summary(imported).usable).toBe(true);
 });

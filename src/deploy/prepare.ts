@@ -11,7 +11,7 @@ import { defaultArtifactSkipReason, MAX_DEPLOY_ARTIFACT_BYTES } from './artifact
 import { computeMinCellCapacityShannons } from './capacity';
 import { deploymentArtifactPath } from './toml';
 import { DeployTool } from './ckb-cli';
-import { getMigrationFolderPath, MigrationJson } from './migration';
+import { getMigrationFolderPath, MigrationJson, migrationTimestamp } from './migration';
 import { FEE_RATE, readLiveCell, verifyPrepared } from './verify-prepared';
 
 export interface PrepareOptions {
@@ -97,11 +97,7 @@ export function findReceipt(action: string, name: string, options: PrepareOption
   let last: ReturnType<typeof readReceipt> | undefined;
   for (const file of files) {
     const record = readReceipt(path.join(folder, file));
-    if (
-      !/^\d{4}-\d{2}-\d{2}-\d{6}\.json$/.test(file) ||
-      record.name !== name ||
-      (last && last.type_id !== record.type_id)
-    )
+    if (migrationTimestamp(file) === undefined || record.name !== name || (last && last.type_id !== record.type_id))
       throw new Error(
         'Ambiguous deployment history. Select the intended Type ID explicitly with prepare upgrade --migration <file>.',
       );

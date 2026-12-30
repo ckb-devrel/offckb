@@ -16,6 +16,8 @@ import {
   getFormattedMigrationDate,
   getNewestMigrationFile,
   compareMigrationFiles,
+  migrationFiles,
+  migrationTimestamp,
 } from './migration';
 import { DeploymentToml, deploymentToml, tryRealpathNative, deploymentArtifactPath } from './toml';
 import { Plan, Receipt, ReceiptIdentity, readReceipt, sameReceipt } from './prepare';
@@ -161,18 +163,24 @@ function matchingMigration(file: string, receipt: ReceiptIdentity) {
   return true;
 }
 
+function checkedTimestamp(name: string) {
+  const timestamp = migrationTimestamp(safeName(name));
+  if (timestamp === undefined) throw new Error('Invalid migration timestamp: ' + name);
+  return timestamp;
+}
+
 // Reserve a monotonically increasing legacy filename even when the clock moves
 // backwards or two deployments complete in the same second.
 export function nextMigration(dir: string, floor?: string) {
   const disk = getNewestMigrationFile(dir);
   const newest = floor && (!disk || compareMigrationFiles(floor, disk) > 0) ? floor : disk;
   const now = getFormattedMigrationDate() + '.json';
-  if (!newest || compareMigrationFiles(now, newest) > 0) return now;
-  const last = path.basename(newest);
-  const match = /^(\d{4}-\d{2}-\d{2})-(\d\d)(\d\d)(\d\d)\.json$/.exec(last);
-  if (!match) throw new Error('Invalid migration timestamp');
-  const date = new Date(Date.parse(match[1] + 'T' + match[2] + ':' + match[3] + ':' + match[4] + 'Z') + 1000);
-  return date.toISOString().slice(0, 19).replace('T', '-').replace(/:/g, '') + '.json';
+  if (!newest) return now;
+  const time = checkedTimestamp(path.basename(newest));
+  if (compareMigrationFiles(now, newest) > 0) return now;
+  const next = new Date(time + 1000).toISOString().slice(0, 19).replace('T', '-').replace(/:/g, '') + '.json';
+  checkedTimestamp(next);
+  return next;
 }
 
 export class OwnershipConflict extends Error {}
@@ -619,21 +627,36 @@ export class Workspace {
   // removed predecessor still sets the lower bound for the next filename.
   migrationFor(c: RecordEntry, receipt: ReceiptIdentity) {
     const { migrations } = this.preflightExport(c.network, c.exportKey);
-    const active = latest(c);
-    const previous = active && path.join(migrations, safeName(active.migration));
-    if (active && previous) matchingMigration(previous, active.receipt);
-    const newest = getNewestMigrationFile(migrations);
-    if (newest && newest !== previous) {
-      if (!previous || compareMigrationFiles(newest, previous) >= 0) {
-        if (matchingMigration(newest, receipt)) return path.basename(newest);
-        throw new Error('Conflicting migration file: ' + newest);
+    const previous = latest(c)?.migration;
+    if (previous !== undefined) checkedTimestamp(previous);
+    const recorded = new Map(
+      c.versions.filter((v) => v.inclusion !== 'conflicted').map((v) => [v.migration, v.receipt]),
+    );
+    const names = migrationFiles(migrations);
+    let successor: string | undefined;
+    for (const name of names) {
+      checkedTimestamp(name);
+      const file = path.join(migrations, name);
+      if (!regularFile(file)) throw new Error('Missing migration file: ' + file);
+      const actual = readReceipt(file);
+      const known = recorded.get(name);
+      // A legacy import can have older, unjournaled versions. Validate
+      // their lineage and check every recorded version against its receipt.
+      if (
+        actual.name !== c.exportKey ||
+        (actual.type_id ?? null) !== (receipt.type_id ?? null) ||
+        (known && !sameReceipt(actual, known))
+      )
+        throw new Error('Conflicting migration file: ' + file);
+      const isSuccessor = previous
+        ? compareMigrationFiles(name, previous) > 0
+        : !!c.pending || !!c.conflicts?.length || name === names.at(-1);
+      if (isSuccessor) {
+        if (!sameReceipt(actual, receipt)) throw new Error('Conflicting migration file: ' + file);
+        successor = name;
       }
-      // Only older history remains. Do not reuse an earlier timestamp or
-      // mistake this record for a new sibling added during confirmation.
-      if (!regularFile(newest) || readReceipt(newest).name !== c.exportKey)
-        throw new Error('Invalid earlier migration file: ' + newest);
     }
-    return nextMigration(migrations, previous);
+    return successor ?? nextMigration(migrations, previous);
   }
   versionTarget(c: RecordEntry, v: Version, replaceBinding = false) {
     this.checkNames(c.network, c.id, c.exportKey);
