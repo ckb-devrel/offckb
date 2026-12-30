@@ -11,7 +11,7 @@ import { findReceipt, prepareContract, PrepareOptions, readReceipt, selectContra
 import { assertCurrent, stageImport, publish, refreshEntry } from './release';
 import { deploymentArtifactPath } from './toml';
 import { signPlan } from './sign';
-import { latest, Workspace, withOutputLock } from './workspace';
+import { artifactKeys, latest, Workspace, withOutputLock } from './workspace';
 
 function selection(ws: Workspace, action: string, target: string, opt: PrepareOptions, legacy = false): Selection {
   const network = networkOf(opt.network);
@@ -97,7 +97,17 @@ export async function runDeployments(
   return withOutputLock(options.output ?? 'deployment', async (ws) => {
     // Resolve the entire batch and its ownership before the first broadcast.
     const selected = targets.map((t) => selection(ws, action, t, { ...options, from }, legacy));
-    if (new Set(selected.map((s) => s.name)).size !== selected.length) throw new Error('Duplicate deployment target');
+    const names = new Set<string>();
+    const artifacts = new Set<string>();
+    for (const item of selected) {
+      if (names.has(item.id) || names.has(item.name)) throw new Error('Duplicate deployment target');
+      names.add(item.id);
+      names.add(item.name);
+      for (const key of artifactKeys(item.file)) {
+        if (artifacts.has(key)) throw new Error('Duplicate deployment artifact: ' + item.file);
+        artifacts.add(key);
+      }
+    }
     const chain = await deploymentChain(network);
     const imports: Array<Awaited<ReturnType<typeof stageImport>>> = [];
     for (const item of selected) {

@@ -13,7 +13,7 @@ import { safeName } from './identity';
 import { Plan, Receipt, readReceipt, findReceipt } from './prepare';
 import { Signature, checkSubmission, assertApproved } from './sign';
 import { readLiveCell, UnavailableCell } from './verify-prepared';
-import { Workspace, OwnershipConflict, RecordEntry, Version, latest, nextMigration } from './workspace';
+import { Workspace, OwnershipConflict, RecordEntry, Submission, Version, latest, nextMigration } from './workspace';
 
 export const CONFIRMATIONS = { devnet: 1, testnet: 2, mainnet: 24 };
 
@@ -123,7 +123,7 @@ function assertOwnership(ws: Workspace, entry: RecordEntry, hash: string, index:
     (txHash === hash && i === index) || (!!typeId && typeId === type);
   for (const other of ws.entries(entry.network)) {
     if (other === entry) continue;
-    const receipt = other.unavailable === 'ownership_conflict' ? undefined : latest(other)?.receipt;
+    const receipt = other.ownershipWithdrawn ? undefined : latest(other)?.receipt;
     const plan = other.pending?.plan;
     if (
       (receipt && matches(receipt.tx_hash, receipt.index, receipt.type_id)) ||
@@ -139,6 +139,23 @@ function assertOwnership(ws: Workspace, entry: RecordEntry, hash: string, index:
   }
 }
 
+// Matching both identifiers prevents a newer release's signature from being
+// selected for a restored predecessor. Retry also verifies the full approval.
+function matchesVersion(release: Submission, version: Version) {
+  return release.plan.txHash === version.receipt.tx_hash && release.plan.approvalDigest === version.approvalDigest;
+}
+
+function restoreOwnership(entry: RecordEntry, version: Version) {
+  delete entry.ownershipWithdrawn;
+  const digest = version.approvalDigest;
+  if (!digest || !entry.previousReplays || entry.replay) return;
+  const saved = entry.previousReplays[digest];
+  if (saved && matchesVersion(saved, version)) {
+    entry.replay = saved;
+    delete entry.previousReplays[digest];
+  }
+}
+
 function promote(ws: Workspace, c: RecordEntry, version: Version, spent: boolean) {
   const r = version.receipt;
   assertOwnership(ws, c, r.tx_hash, r.index, r.type_id);
@@ -151,8 +168,11 @@ function promote(ws: Workspace, c: RecordEntry, version: Version, spent: boolean
   c.file = version.file;
   if (replay) c.versions[c.versions.length - 1] = version;
   else c.versions.push(version);
+  if (!replay && active && c.replay && matchesVersion(c.replay, active))
+    (c.previousReplays ??= {})[c.replay.plan.approvalDigest] = c.replay;
   c.replay = c.pending;
   delete c.pending;
+  delete c.ownershipWithdrawn;
   c.unavailable = spent ? 'cell_spent' : undefined;
   ws.save();
 }
@@ -223,11 +243,13 @@ export async function refreshEntry(ws: Workspace, chain: DeployChain, entry: Rec
         ws.assertArtifact(entry.network, entry.id, entry.file);
       } catch (e) {
         if (!(e instanceof OwnershipConflict)) throw e;
+        entry.ownershipWithdrawn = true;
         entry.unavailable = 'ownership_conflict';
         ws.save();
         throw e;
       }
       if (entry.unavailable) ws.writeVersion(entry, active);
+      restoreOwnership(entry, active);
     }
     active.height = v.height;
     active.blockHash = v.blockHash;
@@ -240,24 +262,11 @@ export async function reconcile(ws: Workspace, chain: DeployChain) {
     logger.warn('split_export: repairing deployment exports from the journal and live Cells.');
     // Withdraw stale/pending keys before the first fallible RPC. Even saves
     // during promotion keep the network hidden until the full pass succeeds.
-    ws.save();
+    ws.quarantine();
   }
   const entries = ws.entries(chain.network);
-  // Persist each verified withdrawal before another RPC can fail. Keep the
-  // original RPC error visible, and leave unchecked records untouched.
-  for (const entry of entries) {
-    const before = entry.unavailable;
-    try {
-      await refreshEntry(ws, chain, entry);
-    } catch (e) {
-      // A withdrawn historical claimant must not prevent the current owner
-      // and unrelated contracts from being checked in this pass.
-      if (!(e instanceof OwnershipConflict) || entry.unavailable !== 'ownership_conflict') throw e;
-      logger.warn(entry.id + ': ' + e.message);
-      continue;
-    }
-    if (entry.unavailable && before !== entry.unavailable) ws.save();
-  }
+  // An obsolete legacy export may still point to a spent predecessor of
+  // a pending Type ID upgrade. Check it before deciding ownership.
   const scripts = ws.legacyScripts(chain.network);
   for (const [name, script] of Object.entries(scripts)) {
     if (entries.some((c) => c.exportKey === name)) continue;
@@ -278,6 +287,21 @@ export async function reconcile(ws: Workspace, chain: DeployChain) {
     }
     delete scripts[name];
     ws.save();
+  }
+  // Persist each verified withdrawal before another RPC can fail. Keep the
+  // original RPC error visible, and leave unchecked records untouched.
+  for (const entry of entries) {
+    const before = entry.unavailable;
+    try {
+      await refreshEntry(ws, chain, entry);
+    } catch (e) {
+      // A withdrawn historical claimant must not prevent the current owner
+      // and unrelated contracts from being checked in this pass.
+      if (!(e instanceof OwnershipConflict) || entry.unavailable !== 'ownership_conflict') throw e;
+      logger.warn(entry.id + ': ' + e.message);
+      continue;
+    }
+    if (entry.unavailable && before !== entry.unavailable) ws.save();
   }
   ws.save(chain.network);
   return entries.map((c) => ws.summary(c));
@@ -365,6 +389,7 @@ export async function stageImport(
         };
         ws.rebind(candidate, refreshed.file);
         Object.assign(current, refreshed);
+        if (!spent) restoreOwnership(candidate, current);
         candidate.unavailable = spent ? 'cell_spent' : undefined;
         ws.save();
       } else {
@@ -404,11 +429,7 @@ function approvedRelease(entry: RecordEntry, chain: DeployChain, approve: string
   if (!sameChain(entry, chain)) throw new Error('Deployment belongs to a different chain.');
   const current = latest(entry);
   const release = entry.pending ?? entry.replay;
-  if (
-    !release ||
-    (!entry.pending &&
-      (current?.approvalDigest !== release.plan.approvalDigest || current.receipt.tx_hash !== release.plan.txHash))
-  )
+  if (!release || (!entry.pending && (!current || !matchesVersion(release, current))))
     throw new Error('No approved release for this contract.');
   checkIntent(entry, release.plan, approve);
   return release;
@@ -481,6 +502,7 @@ export async function recoverConflict(
   if (rolledBack) {
     delete entry.replay;
     entry.file = latest(entry)?.file ?? entry.file;
+    if (latest(entry)) entry.ownershipWithdrawn = true;
     entry.archivePending = true;
   }
   (entry.conflicts ??= []).push({

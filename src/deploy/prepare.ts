@@ -47,6 +47,8 @@ export function readReceipt(file: string) {
   )
     throw new Error('Expected a single code Cell in the migration');
   safeName(receipt.name);
+  // Legacy serializers encode a plain Cell with either null or no type_id.
+  if (receipt.type_id == null) delete receipt.type_id;
   return receipt;
 }
 

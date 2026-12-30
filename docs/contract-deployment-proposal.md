@@ -104,14 +104,14 @@ offckb contract history counter --network testnet
 
 | 文件 | 用途 |
 | --- | --- |
-| `deployments.json` | 保存网络身份、合约路径、版本历史和待确认交易。待确认记录和最近一次受管发布保留计划、分离签名和尝试次数，供重组后的显式重试使用，应限制读写权限 |
+| `deployments.json` | 保存网络身份、合约路径、版本历史和待确认交易。待确认记录和受管版本保留计划、分离签名和尝试次数。回滚后只恢复与已核验版本的交易哈希和审批摘要均匹配的重试包。限制文件读写权限，不纳入版本控制 |
 | `scripts.json` | 兼容 CCC 和 v4 模板的网络分组，按键合并。普通部署为 `data2`，Type ID 为 `type`，两者都含 `dataHash` |
 | `deployments-status.json` | 每个 ID 的最新确认记录、`usable`、原因、代次及 `scripts.json` 的 SHA-256 |
 | `<network>/<key>/migrations/*.json`、`deployment.toml` | 核验确认后写入兼容记录。时间戳递增，保留旧版数据容量字段。有产物路径时才生成 TOML |
 
 1. 宿主完成验签和试运行后，先原子替换提交意图，再从 `scripts.json` 撤回这个键，最后更新状态文件。三步成功后才允许广播。待确认升级保留最后确认版本，旧依赖不可用。
 2. Devnet 最多轮询约一分钟，Testnet 约两分钟。Mainnet 节点返回预期哈希即返回 `pending`。每笔分别保存，后续合约失败不会撤销其他已确认记录。
-3. `contract status [id或交易哈希] --network <network>` 对账整个网络并按需过滤显示。核对交易哈希、主链区块、确认深度、存活状态和输出内容。确认后回填 migration、TOML 和导出。发生重组、Cell 被花费、实例变化时撤下依赖。代次或摘要不一致时本地读取报告 `split_export`，由 `status` 修复。修复中断时，未完成核验的网络不导出依赖，按 `deployments-status.json` 中的 `unverifiedNetworks` 逐网对账。外部花费和重组需主动刷新。
+3. `contract status [id或交易哈希] --network <network>` 对账整个网络并按需过滤显示。核对交易哈希、主链区块、确认深度、存活状态和输出内容。确认后回填 migration、TOML 和导出。发生重组、Cell 被花费、实例变化时撤下依赖。代次或摘要不一致时本地读取报告 `split_export`，由 `status` 修复。取得输出目录锁后，先撤下未核验的依赖再连接节点。先验证旧导出，再检查受管合约的归属。修复中断时，未完成核验的网络不导出依赖，按 `deployments-status.json` 中的 `unverifiedNetworks` 逐网对账。外部花费和重组需主动刷新。
 4. 网络中断或链重组后，先执行 `status`。核实审批摘要后才使用 `contract retry <id> --approve <digest>` 原样重试。已在池中或已上链的交易不会重复发送。若有另一笔达到确认要求的主链交易花费了原输入，用 `contract recover <id> --approve <digest> --conflicting-tx <hash>` 核实并归档冲突，重新核验前一版本。仅凭超时、查不到交易或输入不可用不能解除待确认状态。
 5. 已确认但随后被花费的代码 Cell 进入历史，撤回对应依赖。普通部署可以沿用原 ID 重新部署。Type ID 在外部升级后，可向原 ID 迁入经核验的同一 Type ID 和控制锁的存活输出。
 6. 对已迁入的外部 Type ID 升级，若链重组使前一版重新存活，可用 `contract recover` 指定失效版本交易哈希作为 `--approve`，并提供经过确认的冲突交易。核验原交易输入、冲突花费、前一版本控制锁、Type ID 和归属后才能恢复。已回滚版本的 migration 和 TOML 归档到 `orphaned/<tx-hash>/`。普通合约可以先显式迁入已花费的确认凭据，以不可用状态留档，再分步准备替代交易。

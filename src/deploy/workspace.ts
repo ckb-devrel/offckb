@@ -39,9 +39,12 @@ export interface RecordEntry {
   file: string;
   versions: Version[];
   pending?: Submission;
-  // Keep the latest approved transaction private so an explicit retry can
-  // recover it after a reorg. Never copy signed packages into status/history.
+  // Private recovery packages must stay out of public versions and status.
   replay?: Submission;
+  previousReplays?: Record<string, Submission>;
+  // A rollback may expose a predecessor now owned by another contract.
+  // Its ownership stays withdrawn independently of subsequent liveness changes.
+  ownershipWithdrawn?: boolean;
   // Store the verified external transaction without witnesses so that later
   // conflict evidence can be checked against the exact imported hash.
   importedTransactions?: Record<string, Plan['transaction']>;
@@ -126,9 +129,23 @@ export function nextMigration(dir: string) {
 
 export class OwnershipConflict extends Error {}
 
+// Use the same identity for new batches, stored bindings and pending releases.
+// A reviewed plan may refer to an artifact absent from the submission host.
+export function artifactKeys(file: string) {
+  const keys = ['path:' + deploymentArtifactPath(file)];
+  const absolute = tryRealpathNative(file);
+  if (absolute) {
+    keys.push('real:' + absolute);
+    const stat = fs.statSync(absolute, { bigint: true });
+    if (stat.ino) keys.push('inode:' + stat.dev + ':' + stat.ino);
+  }
+  return keys;
+}
+
 export class Workspace {
   journal: Journal;
   scripts: NetworkMyScripts;
+  private needsQuarantine = false;
   get splitExport() {
     return !!Object.keys(this.journal.unverified ?? {}).length;
   }
@@ -152,6 +169,7 @@ export class Workspace {
     for (const c of this.journal.contracts) {
       safeName(c.id);
       safeName(c.exportKey);
+      if (c.unavailable === 'ownership_conflict') c.ownershipWithdrawn = true;
       if (!Object.values(Network).includes(c.network) || !Array.isArray(c.versions))
         throw new Error('Invalid deployment entry');
     }
@@ -178,23 +196,23 @@ export class Workspace {
       }
       if (this.repairing(net)) this.scripts[net] = Object.create(null);
     }
+    this.needsQuarantine = mismatch && this.splitExport;
+  }
+  quarantine() {
+    if (this.needsQuarantine) this.save();
   }
   legacyScripts(network: Network) {
     return this.journal.unverified?.[network] ?? this.scripts[network];
   }
   assertArtifact(network: Network, id: string, file: string) {
     if (!file) return;
-    const physical = tryRealpathNative(file);
-    const relative = deploymentArtifactPath(file);
+    const keys = new Set(artifactKeys(file));
     for (const c of this.entries(network)) {
-      if (c.id === id || c.unavailable === 'ownership_conflict') continue;
+      if (c.id === id) continue;
       const pendingFile =
         c.pending?.plan.txHash === latest(c)?.receipt.tx_hash ? undefined : c.pending?.plan.artifact.file;
-      for (const other of [c.file, pendingFile]) {
-        if (
-          other &&
-          (deploymentArtifactPath(other) === relative || (physical && tryRealpathNative(other) === physical))
-        )
+      for (const other of [c.ownershipWithdrawn ? undefined : c.file, pendingFile]) {
+        if (other && artifactKeys(other).some((k) => keys.has(k)))
           throw new OwnershipConflict('This artifact belongs to another deployment (' + c.id + '). Specify its --id.');
       }
     }
@@ -228,8 +246,17 @@ export class Workspace {
       id: entry.id,
       exportKey: entry.exportKey,
       artifact: entry.file,
-      status: entry.pending ? 'pending' : entry.unavailable || !current ? 'unavailable' : 'confirmed',
-      usable: !!current && !entry.pending && !entry.unavailable && !this.repairing(entry.network),
+      status: entry.pending
+        ? 'pending'
+        : entry.unavailable || entry.ownershipWithdrawn || !current
+          ? 'unavailable'
+          : 'confirmed',
+      usable:
+        !!current &&
+        !entry.pending &&
+        !entry.unavailable &&
+        !entry.ownershipWithdrawn &&
+        !this.repairing(entry.network),
       reason: this.repairing(entry.network)
         ? 'split_export'
         : (entry.unavailable ??
@@ -265,7 +292,7 @@ export class Workspace {
     }
     for (const c of contracts) {
       const current = latest(c);
-      if (this.repairing(c.network) || c.pending || c.unavailable || !current)
+      if (this.repairing(c.network) || c.pending || c.unavailable || c.ownershipWithdrawn || !current)
         delete this.scripts[c.network][c.exportKey];
       else this.scripts[c.network][c.exportKey] = scriptFor(current.receipt);
     }
@@ -286,6 +313,7 @@ export class Workspace {
         2,
       ),
     );
+    this.needsQuarantine = false;
   }
   rebind(c: RecordEntry, file: string) {
     this.assertArtifact(c.network, c.id, file);
@@ -413,7 +441,10 @@ export async function withOutputLock<T>(output: string, use: (workspace: Workspa
   try {
     claim(lock, temp, token);
     try {
-      return await use(new Workspace(root));
+      const ws = new Workspace(root);
+      // Persist withdrawals under the same lock before even opening the RPC.
+      ws.quarantine();
+      return await use(ws);
     } finally {
       releaseLock(lock, token);
     }

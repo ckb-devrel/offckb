@@ -26,6 +26,9 @@ import {
 } from '../src/deploy/release';
 import { nextMigration, withOutputLock, Workspace } from '../src/deploy/workspace';
 import { preview, runDeployments } from '../src/deploy/commands';
+import { contractRecords } from '../src/cmd/contract';
+
+jest.mock('@inquirer/prompts', () => ({ confirm: jest.fn() }));
 
 jest.mock('../src/util/json-rpc', () => ({ callJsonRpc: jest.fn() }));
 jest.mock('../src/util/logger', () => ({ logger: { info: jest.fn(), warn: jest.fn(), debug: jest.fn() } }));
@@ -309,6 +312,49 @@ it('reserves an import key atomically and rejects batch conflicts before any RPC
   expect(request).not.toHaveBeenCalled();
   expect(state.attempts).toBe(0);
 });
+
+it('withdraws a split export before the first connection attempt even when initialization fails', async () => {
+  const { chain, plan, signature } = await fixture();
+  const ws = new Workspace(root);
+  await publish(ws, chain, plan, signature, true);
+  const stale = ['scripts.json', 'deployments-status.json'].map((f) => [f, fs.readFileSync(ws.file(f), 'utf8')]);
+  ws.entries(chain.network)[0].unavailable = 'reorg_rollback';
+  ws.save();
+  for (const [f, body] of stale) fs.writeFileSync(ws.file(f), body);
+  jest.spyOn(chainModule, 'deploymentChain').mockRejectedValue(new Error('connection unavailable'));
+  await expect(contractRecords('status', undefined, { network: chain.network, output: root })).rejects.toThrow(
+    'connection unavailable',
+  );
+  expect(JSON.parse(fs.readFileSync(ws.file('scripts.json'), 'utf8')).testnet).toEqual({});
+  const status = JSON.parse(fs.readFileSync(ws.file('deployments-status.json'), 'utf8'));
+  expect(status.contracts[0]).toMatchObject({ usable: false, reason: 'split_export' });
+  expect(status.unverifiedNetworks).toEqual([chain.network]);
+});
+
+it.each(['hard link', 'symlink'])(
+  'rejects a batch artifact %s before opening the network or deploying',
+  async (kind) => {
+    if (kind === 'symlink' && process.platform === 'win32') return;
+    const original = path.join(root, 'alpha.bc'),
+      alias = path.join(root, 'beta.bc');
+    fs.writeFileSync(original, 'abc');
+    if (kind === 'symlink') fs.symlinkSync(original, alias);
+    else fs.linkSync(original, alias);
+    const init = jest.spyOn(chainModule, 'deploymentChain').mockRejectedValue(new Error('unexpected RPC'));
+    await expect(
+      runDeployments(
+        [original, alias],
+        'deploy',
+        { network: Network.testnet, output: root },
+        hash('17'),
+        new Set(),
+        true,
+      ),
+    ).rejects.toThrow('Duplicate deployment artifact');
+    expect(init).not.toHaveBeenCalled();
+    expect(fs.existsSync(path.join(root, 'deployments.json'))).toBe(false);
+  },
+);
 
 it('does not let an imported id hide a legacy key or duplicate its live outpoint', async () => {
   const { chain, plan, state } = await fixture();
@@ -696,49 +742,86 @@ it('preserves a legacy export across a crash publishing the repaired projection'
   expect(new Workspace(root).scripts.testnet['legacy.bc']).toEqual(ws.scripts.testnet['legacy.bc']);
 });
 
-it('recovers a reorged external successor only with a conflicting spend and a live verified predecessor', async () => {
-  const { chain, state, plan, tx } = await fixture();
-  const ws = new Workspace(root);
-  state.committed = true;
-  await importVersion(ws, chain, 'counter', undefined, { txHash: plan.txHash, index: 0 }, 'dist/prior.bc');
-  const external = tx.clone();
-  external.inputs[0].previousOutput.txHash = hash('54');
-  external.inputs.push(ccc.CellInput.from({ previousOutput: { txHash: plan.txHash, index: 0 } }));
-  const conflict = external.clone();
-  conflict.inputs.pop();
-  const normal = request.getMockImplementation()!;
-  let rolledBack = false;
-  request.mockImplementation(async (u, m, p) => {
-    if (m === 'get_transaction' && p[0] === external.hash()) return rolledBack ? null : txResponse(external);
-    if (m === 'get_transaction' && p[0] === conflict.hash()) return txResponse(conflict);
-    if (m === 'get_live_cell' && (p[0] as { tx_hash: string }).tx_hash === external.hash())
-      return {
-        status: 'live',
-        cell: {
-          output: rpc.cellOutputFrom(external.outputs[0]),
-          data: { content: external.outputsData[0], hash: plan.artifact.dataHash },
+it('prunes a restored stale legacy Type ID before promoting the live managed successor', async () => {
+  const { chain, state, plan, ws } = await pendingFixture();
+  const previous = hash('73');
+  fs.writeFileSync(
+    ws.file('scripts.json'),
+    JSON.stringify({
+      testnet: {
+        'old.bc': {
+          codeHash: plan.typeId,
+          hashType: 'type',
+          cellDeps: [{ cellDep: { depType: 'code', outPoint: { txHash: previous, index: 0 } } }],
         },
-      };
-    return normal(u, m, p);
-  });
-  state.spent = true;
-  await importVersion(ws, chain, 'counter', undefined, { txHash: external.hash(), index: 0 }, 'dist/next.bc');
-  const orphan = ws.entries(chain.network)[0].versions[1];
-  rolledBack = true;
-  expect((await reconcile(ws, chain))[0].reason).toBe('reorg_rollback');
-  const disk = new Workspace(root);
-  const restore = (hash: string) => recoverConflict(disk, chain, 'counter', external.hash(), hash);
-  await expect(restore(hash('55'))).rejects.toThrow('different transaction');
-  await expect(restore(conflict.hash())).rejects.toThrow('live predecessor');
-  state.spent = false;
-  const restored = await restore(conflict.hash());
-  expect(restored).toMatchObject({ usable: true, txHash: plan.txHash, artifact: 'dist/prior.bc' });
-  const directory = path.join(root, chain.network, 'counter');
-  expect(fs.readdirSync(path.join(directory, 'migrations'))).toHaveLength(1);
-  expect(fs.existsSync(path.join(directory, 'orphaned', external.hash(), orphan.migration))).toBe(true);
-  expect(fs.readFileSync(path.join(directory, 'deployment.toml'), 'utf8')).toContain('dist/prior.bc');
-  expect(disk.entries(chain.network)[0].conflicts?.[0].rolledBack?.receipt.tx_hash).toBe(external.hash());
+      },
+    }),
+  );
+  const normal = request.getMockImplementation()!;
+  request.mockImplementation(async (u, m, p) =>
+    m === 'get_live_cell' && (p[0] as { tx_hash: string }).tx_hash === previous ? { status: 'dead' } : normal(u, m, p),
+  );
+  state.committed = true;
+  expect((await reconcile(new Workspace(root), chain))[0]).toMatchObject({ usable: true, txHash: plan.txHash });
+  expect(Object.keys(new Workspace(root).scripts.testnet)).toEqual([plan.name]);
 });
+
+it.each([false, true])(
+  'recovers an imported external successor with verified evidence (managed predecessor %s)',
+  async (managed) => {
+    const { chain, state, plan, tx, signature } = await fixture();
+    const ws = new Workspace(root);
+    if (managed) await publish(ws, chain, plan, signature, true);
+    state.committed = true;
+    await importVersion(ws, chain, 'counter', undefined, { txHash: plan.txHash, index: 0 }, 'dist/prior.bc', plan.name);
+    const external = tx.clone();
+    external.inputs[0].previousOutput.txHash = hash('54');
+    external.inputs.push(ccc.CellInput.from({ previousOutput: { txHash: plan.txHash, index: 0 } }));
+    const conflict = external.clone();
+    conflict.inputs.pop();
+    const normal = request.getMockImplementation()!;
+    let rolledBack = false;
+    request.mockImplementation(async (u, m, p) => {
+      if (m === 'get_transaction' && p[0] === external.hash()) return rolledBack ? null : txResponse(external);
+      if (m === 'get_transaction' && p[0] === conflict.hash()) return txResponse(conflict);
+      if (m === 'get_live_cell' && (p[0] as { tx_hash: string }).tx_hash === external.hash())
+        return {
+          status: 'live',
+          cell: {
+            output: rpc.cellOutputFrom(external.outputs[0]),
+            data: { content: external.outputsData[0], hash: plan.artifact.dataHash },
+          },
+        };
+      return normal(u, m, p);
+    });
+    state.spent = true;
+    await importVersion(ws, chain, 'counter', undefined, { txHash: external.hash(), index: 0 }, 'dist/next.bc');
+    const orphan = ws.entries(chain.network)[0].versions[1];
+    rolledBack = true;
+    expect((await reconcile(ws, chain))[0].reason).toBe('reorg_rollback');
+    const disk = new Workspace(root);
+    const restore = (hash: string) => recoverConflict(disk, chain, 'counter', external.hash(), hash);
+    await expect(restore(hash('55'))).rejects.toThrow('different transaction');
+    await expect(restore(conflict.hash())).rejects.toThrow('live predecessor');
+    state.spent = false;
+    const restored = await restore(conflict.hash());
+    expect(restored).toMatchObject({ usable: true, txHash: plan.txHash, artifact: 'dist/prior.bc' });
+    const directory = path.join(root, chain.network, plan.name);
+    expect(fs.readdirSync(path.join(directory, 'migrations'))).toHaveLength(1);
+    expect(fs.existsSync(path.join(directory, 'orphaned', external.hash(), orphan.migration))).toBe(true);
+    expect(fs.readFileSync(path.join(directory, 'deployment.toml'), 'utf8')).toContain('dist/prior.bc');
+    expect(disk.entries(chain.network)[0].conflicts?.[0].rolledBack?.receipt.tx_hash).toBe(external.hash());
+    if (managed) {
+      expect(fs.readFileSync(ws.file('deployments-status.json'), 'utf8')).not.toContain(signature.signature);
+      expect(JSON.stringify(disk.entries(chain.network)[0].versions)).not.toContain(signature.signature);
+      state.committed = false;
+      await reconcile(new Workspace(root), chain);
+      await expect(retryRelease(new Workspace(root), chain, 'counter', hash('01'))).rejects.toThrow();
+      expect((await retryRelease(new Workspace(root), chain, 'counter', plan.approvalDigest)).usable).toBe(true);
+      expect(state.attempts).toBe(2);
+    }
+  },
+);
 
 it('keeps a historical plain predecessor unavailable when another ID owns it', async () => {
   const { chain, state, plan, tx, signature } = await fixture(Network.testnet, false);
@@ -764,13 +847,17 @@ it('keeps a historical plain predecessor unavailable when another ID owns it', a
   expect(disk.scripts.testnet.another?.cellDeps[0].cellDep.outPoint.txHash).toBe(prior.hash());
   expect(disk.entries(chain.network)[0].unavailable).toBe('ownership_conflict');
   // A dormant claimant must not block the real owner's status refresh.
-  state.canonical = false;
+  state.spent = true;
   await reconcile(disk, chain);
-  state.canonical = true;
+  // The real owner may be visited first. Its claim must survive the other
+  // record changing from an ownership conflict to spent and back to live.
+  disk.journal.contracts.reverse();
+  disk.save();
+  state.spent = false;
   const statuses = await reconcile(new Workspace(root), chain);
   expect(statuses).toMatchObject([
-    { id: 'counter', usable: false, reason: 'ownership_conflict' },
     { id: 'another', usable: true },
+    { id: 'counter', usable: false, reason: 'ownership_conflict' },
   ]);
 });
 

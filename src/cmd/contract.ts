@@ -103,10 +103,11 @@ export async function contractPackage(action: string, options: Options, reserved
   const network = networkOf(options.network);
   if (plan.network !== network) throw new Error('Plan does not match the selected network.');
   if (action !== 'review') assertApproved(plan, options.approve);
-  const chain = await deploymentChain(network);
   if (action === 'submit') {
     const signature = loadJson(options.signed!);
-    const release = await withOutputLock(options.output!, (ws) => publish(ws, chain, plan, signature, true));
+    const release = await withOutputLock(options.output!, async (ws) =>
+      publish(ws, await deploymentChain(network), plan, signature, true),
+    );
     if (release.status === 'pending') {
       logger.info(
         `Submitted ${release.txHash}. Run offckb contract status --network ${network} --output ${JSON.stringify(options.output)} to check for ${CONFIRMATIONS[network]} confirmations.`,
@@ -116,6 +117,7 @@ export async function contractPackage(action: string, options: Options, reserved
     logger.result({ command: 'contract.submit', network, release });
     return;
   }
+  const chain = await deploymentChain(network);
   if (action === 'review') {
     const verified = await validatePlan(chain, plan);
     describe(verified);
@@ -156,8 +158,8 @@ export async function contractRecords(action: string, id: string | undefined, op
     logger.result({ command: 'contract.' + action, network, records, splitExport: ws.splitExport });
     return;
   }
-  const chain = await deploymentChain(network);
   const result = await withOutputLock(output, async (ws) => {
+    const chain = await deploymentChain(network);
     if (action === 'import') {
       if (!!options.migration === !!options.outPoint)
         throw new Error('Specify either --migration or --out-point <tx-hash:index>.');

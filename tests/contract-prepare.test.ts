@@ -173,6 +173,13 @@ describe('artifact and migration selection', () => {
     }
     expect(selectContract('upgrade', artifact, { migration }).receipt).toEqual(record);
   });
+  it('accepts a plain migration history with both null and omitted type IDs', () => {
+    const { artifact, record, write } = fixture();
+    write('2025-01-01-000000.json', { ...record, type_id: null });
+    write('2025-01-02-000000.json', { ...record, type_id: undefined, tx_hash: hash('89') });
+    expect(selectContract('deploy', artifact, { output: root }).typeId).toBe(false);
+    expect(() => selectContract('upgrade', artifact, { output: root })).toThrow('requires a Type ID');
+  });
   it('requires explicit disambiguation for non-standard filenames, invalid receipts and distinct Type IDs', () => {
     const { artifact, record, write } = fixture();
     const choose = () => selectContract('upgrade', artifact, { output: root });
