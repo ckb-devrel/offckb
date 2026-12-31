@@ -101,25 +101,25 @@ export async function contractQuick(action: string, artifact: string, options: O
   const key = resolvePrivateKey(options, network === Network.devnet ? deployerAccount.privkey : undefined);
   if (network === Network.testnet && isBuiltInDevKey(key))
     throw new Error('Use a dedicated Testnet key for contract deployment.');
-  if (action === 'deploy')
-    options = {
-      ...options,
-      typeId: await firstDeploymentMode(network, options.output ?? 'deployment', [artifact], options),
-    };
+  const typeId =
+    action === 'deploy'
+      ? await firstDeploymentMode(network, options.output ?? 'deployment', [artifact], options)
+      : options.typeId;
+  const deployment = { ...options, typeId, firstOnly: !!typeId && !options.typeId };
   if (network === Network.testnet) {
     if (!options.yes) {
       if (!process.stdin.isTTY || logger.isJsonMode() || process.env.CI)
         throw new Error('Testnet requires explicit --yes in non-interactive mode.');
       if (
         !(await confirm({
-          message: 'Confirm Testnet ' + action + ' of ' + artifact + (options.typeId ? ' with Type ID?' : '?'),
+          message: 'Confirm Testnet ' + action + ' of ' + artifact + (typeId ? ' with Type ID?' : '?'),
           default: false,
         }))
       )
         return;
     }
   }
-  const result = await runDeployments([artifact], action, options, key, reserved);
+  const result = await runDeployments([artifact], action, deployment, key, reserved);
   logger.result({ command: 'contract.' + action, ...result });
 }
 

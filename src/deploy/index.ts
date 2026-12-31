@@ -2,7 +2,6 @@ import { DeploymentOptions, generateDeploymentTomlInPath } from './toml';
 import {
   DeploymentRecipe,
   generateDeploymentMigrationFileInPath,
-  getFormattedMigrationDate,
   getMigrationFolderPath,
   Migration,
 } from './migration';
@@ -15,7 +14,9 @@ import { readSettings } from '../cfg/setting';
 import { readForkState } from '../devnet/fork';
 import { checkDirectoryMode } from './mode';
 import { AmbiguousHistoryError, findReceipt } from './prepare';
-import { runDeployments } from './commands';
+import { nextMigration, scriptFor, withOutputLock, Workspace } from './workspace';
+import { batchResult, BatchFailure, BatchRelease, SubmissionProgress } from './results';
+import { assertDistinctTargets, claimReceipt, runDeployments } from './commands';
 import { HexString } from '../type/base';
 import { ccc } from '@ckb-ccc/core';
 import { MyScriptsRecord } from '../scripts/type';
@@ -62,13 +63,8 @@ export async function saveArtifacts(artifactsPath: string, results: DeployedInte
     logger.info(`- 📄 Saving artifacts for ${result.deploymentOptions.name}...`);
     const tomlPath = path.join(artifactsPath, network, result.deploymentOptions.name, 'deployment.toml');
     generateDeploymentTomlInPath(result.deploymentOptions, tomlPath);
-    const migrationPath = path.join(
-      artifactsPath,
-      network,
-      result.deploymentOptions.name,
-      'migrations',
-      `${getFormattedMigrationDate()}.json`,
-    );
+    const folder = getMigrationFolderPath(artifactsPath, result.deploymentOptions.name, network);
+    const migrationPath = path.join(folder, nextMigration(folder));
     generateDeploymentMigrationFileInPath(result.deploymentRecipe, migrationPath);
     const { name, scriptsInfo } = getScriptInfoFrom(result.deploymentRecipe);
     deployedScriptsInfo[name] = scriptsInfo;
@@ -117,27 +113,81 @@ export async function deployBinaries(
   // Forked chains need the SDK's copied-input and ancestry checks.
   if (fs.existsSync(path.join(outputFolder, 'deployments.json')))
     throw new Error('Use a separate --output directory for fork deployments.');
-  // Check every history before the first SDK call. A later mismatch must
-  // never strand earlier transactions without their deployment receipts.
-  for (const bin of binPaths) forkUpgrade(outputFolder, bin, network, enableTypeId, context.firstOnly);
-  const ckb = new CKB({ network });
-  const results: DeployedInterfaceType[] = [];
-  for (const bin of binPaths) {
-    const result = await deployBinary(
-      outputFolder,
-      bin,
-      privateKey,
-      enableTypeId,
-      ckb,
-      rejectInputsAtOrBeforeBlock,
-      context.firstOnly,
-    );
-    results.push(result);
-  }
-  return results;
+  const releases: BatchRelease[] = [];
+  const summary = () => ({ network, ...batchResult(releases, context.skipped ?? 0) });
+  const execute = async (ws: Workspace) => {
+    if (fs.existsSync(ws.file('deployments.json')))
+      throw new Error('Use a separate --output directory for fork deployments.');
+    const selected = binPaths.map((file) => ({ file, name: path.basename(file), id: path.basename(file) }));
+    assertDistinctTargets(ws, selected);
+    const claims = new Set<string>();
+    for (const item of selected) {
+      const prior = forkReceipt(outputFolder, item.file, network, enableTypeId, context.firstOnly);
+      if (prior) claimReceipt(claims, prior);
+      const exported = ws.scripts[network];
+      const matching = Object.keys(exported).filter((key) => ws.nameKey(key) === ws.nameKey(item.name));
+      if (matching.length) {
+        const actual = exported[item.name];
+        const expected = prior && scriptFor(prior);
+        if (
+          matching.length !== 1 ||
+          !actual ||
+          !expected ||
+          actual.codeHash !== expected.codeHash ||
+          actual.hashType !== expected.hashType ||
+          (actual.dataHash !== undefined && actual.dataHash !== expected.dataHash) ||
+          actual.cellDeps?.length !== 1 ||
+          actual.cellDeps[0]?.cellDep?.depType !== 'code' ||
+          actual.cellDeps[0].cellDep.outPoint?.txHash !== prior.tx_hash ||
+          actual.cellDeps[0].cellDep.outPoint.index !== prior.index
+        )
+          throw new Error(
+            'Fork export for ' +
+              item.name +
+              ' has no matching migration. Preserve the records and reconcile them or use a fresh --output directory.',
+          );
+      }
+    }
+    const ckb = new CKB({ network });
+    for (const { file, id } of selected) {
+      const progress: SubmissionProgress = {};
+      try {
+        const result = await deployBinary(
+          outputFolder,
+          file,
+          privateKey,
+          enableTypeId,
+          ckb,
+          rejectInputsAtOrBeforeBlock,
+          context.firstOnly,
+          progress,
+        );
+        await saveArtifacts(outputFolder, [result], network);
+        releases.push({ id, status: 'confirmed', txHash: progress.txHash });
+      } catch (error) {
+        const remaining = selected.length - releases.length - 1;
+        if (progress.status) releases.push({ id, status: progress.status, txHash: progress.txHash, usable: false });
+        throw new BatchFailure(error, {
+          network,
+          stoppedAt: id,
+          ...batchResult(releases, context.skipped ?? 0, progress.status ? 0 : 1, remaining),
+        });
+      }
+    }
+    return { network, releases };
+  };
+  return withOutputLock(
+    outputFolder,
+    execute,
+    (cleanupErrors) =>
+      new BatchFailure(
+        new Error('Fork deployment finished but output lock cleanup failed. ' + cleanupErrors.join(' ')),
+        { ...summary(), cleanupErrors },
+      ),
+  );
 }
 
-function forkUpgrade(output: string, bin: string, network: Network, typeId: boolean, firstOnly = false) {
+function forkReceipt(output: string, bin: string, network: Network, typeId: boolean, firstOnly = false) {
   const name = path.basename(bin);
   let prior;
   try {
@@ -167,7 +217,7 @@ function forkUpgrade(output: string, bin: string, network: Network, typeId: bool
     );
   }
   checkDirectoryMode(name, prior && !!prior.type_id, typeId, firstOnly);
-  return !!prior?.type_id;
+  return prior;
 }
 
 export async function deployBinary(
@@ -178,6 +228,7 @@ export async function deployBinary(
   ckb: CKB,
   rejectInputsAtOrBeforeBlock?: bigint,
   firstOnly = false,
+  progress: SubmissionProgress = {},
 ): Promise<{
   deploymentRecipe: DeploymentRecipe;
   deploymentOptions: DeploymentOptions;
@@ -185,16 +236,19 @@ export async function deployBinary(
   const bin = await readFileToUint8Array(binPath);
   const contractName = path.basename(binPath);
 
-  const upgrade = forkUpgrade(outputFolder, binPath, ckb.network, enableTypeId, firstOnly);
+  const upgrade = forkReceipt(outputFolder, binPath, ckb.network, enableTypeId, firstOnly)?.type_id;
   const result = !enableTypeId
     ? await ckb.deployScript(bin, privateKey, rejectInputsAtOrBeforeBlock)
     : upgrade
       ? await ckb.upgradeTypeIdScript(outputFolder, contractName, bin, privateKey, rejectInputsAtOrBeforeBlock)
       : await ckb.deployNewTypeIDScript(bin, privateKey, rejectInputsAtOrBeforeBlock);
 
+  progress.txHash = result.txHash;
+  progress.status = 'pending';
   logger.info(`contract ${contractName} deployed, tx hash:`, result.txHash);
   logger.info('wait for tx confirmed on-chain...');
   await ckb.waitForTxConfirm(result.txHash);
+  progress.status = 'confirmed';
   logger.info('tx committed.');
 
   const txHash = result.txHash;

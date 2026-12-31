@@ -6,7 +6,7 @@ import fs from 'fs';
 import { deployerAccount } from '../cfg/account';
 import { isAbsolutePath } from '../util/fs';
 import { validateNetworkOpt } from '../util/validator';
-import { deployBinaries, saveArtifacts } from '../deploy';
+import { deployBinaries } from '../deploy';
 import { MAX_DEPLOY_ARTIFACT_BYTES, selectDeployArtifacts } from '../deploy/artifacts';
 import { computeMinCellCapacityShannons, formatShannonsInCkb } from '../deploy/capacity';
 import { confirm } from '@inquirer/prompts';
@@ -182,15 +182,7 @@ export async function deploy(
     );
 
     logger.info('');
-    // record the deployed contract infos
-    if (Array.isArray(results)) await saveArtifacts(outputFolder, results, network);
-    const releases = Array.isArray(results)
-      ? results.map((r) => ({
-          id: r.deploymentOptions.name,
-          status: 'confirmed',
-          txHash: r.deploymentRecipe.cellRecipes[0].txHash,
-        }))
-      : results.releases;
+    const { releases } = results;
     const result = batchResult(releases, skipped.length);
     logger.info(
       Object.entries(result.counts)

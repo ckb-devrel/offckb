@@ -17,6 +17,7 @@ import {
   generateDeploymentMigrationFileInPath,
 } from '../src/deploy/migration';
 import { computeDataOccupiedCapacityShannons, computeMinCellCapacityShannons } from '../src/deploy/capacity';
+import { CKB } from '../src/sdk/ckb';
 import * as fork from '../src/devnet/fork';
 import { deployBinary, deployBinaries } from '../src/deploy';
 import { getScriptInfoFrom } from '../src/scripts/util';
@@ -687,5 +688,74 @@ describe('full Cell capacity calculations and migration metadata', () => {
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
+  });
+});
+
+describe('fork batch ownership', () => {
+  let root: string;
+  const names = ['a.bc', 'b.bc'];
+  const hash = '0x' + '11'.repeat(32);
+  const run = (typeId = false) =>
+    deployBinaries(
+      root,
+      names.map((name) => path.join(root, name)),
+      hash,
+      typeId,
+      { network: Network.devnet, reserved: new Set() },
+    );
+  function history(name: string, tx_hash: string, type_id?: string) {
+    const dir = path.join(root, 'devnet', name, 'migrations');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, '2026-01-01-000000.json'),
+      JSON.stringify({
+        cell_recipes: [{ name, tx_hash, index: 0, occupied_capacity: 1, data_hash: hash, type_id }],
+        dep_group_recipes: [],
+      }),
+    );
+  }
+  beforeEach(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'fork-batch-'));
+    for (const name of names) fs.writeFileSync(path.join(root, name), 'code');
+    jest.spyOn(fork, 'readForkState').mockReturnValue({} as fork.ForkState);
+    jest.spyOn(CKB.prototype, 'deployScript').mockRejectedValue(new Error('unexpected send'));
+    jest.spyOn(CKB.prototype, 'upgradeTypeIdScript').mockRejectedValue(new Error('unexpected upgrade'));
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  it.each(['cell', 'type', 'artifact'])('blocks duplicate %s claims before sending', async (kind) => {
+    if (kind === 'artifact') {
+      fs.unlinkSync(path.join(root, 'b.bc'));
+      fs.linkSync(path.join(root, 'a.bc'), path.join(root, 'b.bc'));
+    } else {
+      history('a.bc', hash, hash);
+      history('b.bc', kind === 'cell' ? hash : '0x' + '22'.repeat(32), kind === 'type' ? hash : '0x' + '33'.repeat(32));
+    }
+    await expect(run(kind !== 'artifact')).rejects.toThrow('Duplicate deployment');
+    expect(CKB.prototype.deployScript).not.toHaveBeenCalled();
+    expect(CKB.prototype.upgradeTypeIdScript).not.toHaveBeenCalled();
+  });
+  it.each([true, false])('rejects inconsistent exports (migration present %s)', async (present) => {
+    if (present) history('b.bc', hash);
+    fs.writeFileSync(path.join(root, 'scripts.json'), JSON.stringify({ devnet: { 'b.bc': { codeHash: 'wrong' } } }));
+    await expect(run()).rejects.toThrow('no matching migration');
+    expect(CKB.prototype.deployScript).not.toHaveBeenCalled();
+  });
+  it('persists confirmed siblings before later SDK failures', async () => {
+    const tx = ccc.Transaction.from({ outputs: [{ lock: LOCK_SCRIPT }], outputsData: ['0x010203'] });
+    jest
+      .mocked(CKB.prototype.deployScript)
+      .mockResolvedValueOnce({ tx, txHash: hash, isTypeId: false, scriptOutputCellIndex: 0 });
+    jest.spyOn(CKB.prototype, 'waitForTxConfirm').mockResolvedValue(undefined);
+    await expect(run()).rejects.toMatchObject({
+      details: { stoppedAt: 'b.bc', counts: { deployed: 1, failed: 1 }, releases: [{ id: 'a.bc', txHash: hash }] },
+    });
+    expect(
+      JSON.parse(fs.readFileSync(path.join(root, 'scripts.json'), 'utf8')).devnet['a.bc'].cellDeps[0].cellDep.outPoint
+        .txHash,
+    ).toBe(hash);
+    expect(fs.readdirSync(path.join(root, 'devnet', 'a.bc', 'migrations'))).toHaveLength(1);
   });
 });

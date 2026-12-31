@@ -3010,7 +3010,9 @@ describe('directory deployment review regressions', () => {
     const pending = { ...plan, artifact: { ...plan.artifact, file: 'dist/missing-rename.bc' } };
     entry.pending = { plan: pending, signature, attempts: 1 };
     expect(missingManagedBuild([entry])).toBe(false);
+    expect(ws.summary(entry).pendingArtifact).toBeUndefined();
     pending.txHash = hash('37');
+    expect(ws.summary(entry).pendingArtifact).toBe(pending.artifact.file);
     ws.save();
     const fresh = path.join(root, 'new.bc');
     fs.writeFileSync(fresh, 'new');

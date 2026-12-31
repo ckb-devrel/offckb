@@ -5,7 +5,7 @@ import { logger } from '../util/logger';
 import { Network } from '../type/base';
 import { deploymentArtifactPath } from './toml';
 import { getMigrationFolderPath, migrationFiles } from './migration';
-import { Workspace, RecordEntry, pendingBinding } from './workspace';
+import { Workspace, RecordEntry, pendingBinding, withOutputLock } from './workspace';
 
 export function checkDirectoryMode(
   name: string,
@@ -53,11 +53,17 @@ export async function firstDeploymentMode(
     !process.stdout.isTTY
   )
     return !!options.typeId;
-  const ws = new Workspace(path.resolve(output));
+  let ws = new Workspace(path.resolve(output));
+  if (ws.recoveryHint(network)) {
+    // Recheck after acquiring the lock. Its quarantine step withdraws stale
+    // dependencies even when we stop before showing the interactive prompt.
+    ws = await withOutputLock(output, async (locked) => {
+      const recovery = locked.recoveryHint(network);
+      if (recovery) throw new Error(recovery);
+      return locked;
+    });
+  }
   const entries = ws.entries(network);
-
-  const recovery = ws.recoveryHint(network);
-  if (recovery) throw new Error(recovery);
   if (options.directoryRun && missingManagedBuild(entries)) {
     logger.warn(
       'New directory Type IDs are unavailable because a managed build is missing or unbound. Check contract status and restore the build, or use contract deploy --type-id for a new contract.',

@@ -144,6 +144,30 @@ export async function preview(action: string, artifact: string, opt: PrepareOpti
   );
 }
 
+export function assertDistinctTargets(ws: Workspace, selected: Pick<Selection, 'id' | 'name' | 'file'>[]) {
+  const names = new Set<string>();
+  const artifacts = new Set<string>();
+  for (const item of selected) {
+    const id = ws.nameKey(item.id);
+    const key = ws.nameKey(item.name);
+    if (names.has(id) || names.has(key)) throw new Error('Duplicate deployment target');
+    names.add(id);
+    names.add(key);
+    for (const key of artifactKeys(item.file)) {
+      if (artifacts.has(key)) throw new Error('Duplicate deployment artifact: ' + item.file);
+      artifacts.add(key);
+    }
+  }
+}
+
+export function claimReceipt(claims: Set<string>, receipt: { tx_hash: string; index: number; type_id?: string }) {
+  const point = receipt.tx_hash + ':' + receipt.index;
+  if (claims.has(point) || (receipt.type_id && claims.has(receipt.type_id)))
+    throw new Error('Duplicate deployment Cell or Type ID in batch.');
+  claims.add(point);
+  if (receipt.type_id) claims.add(receipt.type_id);
+}
+
 export async function runDeployments(
   targets: string[],
   action: string,
@@ -175,19 +199,7 @@ export async function runDeployments(
       throw new Error(
         'Deployment history changed after the prompt. Review it and use --type-id explicitly to upgrade.',
       );
-    const names = new Set<string>();
-    const artifacts = new Set<string>();
-    for (const item of selected) {
-      const id = ws.nameKey(item.id);
-      const key = ws.nameKey(item.name);
-      if (names.has(id) || names.has(key)) throw new Error('Duplicate deployment target');
-      names.add(id);
-      names.add(key);
-      for (const key of artifactKeys(item.file)) {
-        if (artifacts.has(key)) throw new Error('Duplicate deployment artifact: ' + item.file);
-        artifacts.add(key);
-      }
-    }
+    assertDistinctTargets(ws, selected);
     if (
       network === Network.testnet &&
       isBuiltInDevKey(raw) &&
@@ -195,6 +207,7 @@ export async function runDeployments(
     )
       throw new Error('Use a dedicated Testnet key for managed contracts.');
     const chain = await deploymentChain(network);
+    const claims = new Set<string>();
     const imports = new Map<Selection, Awaited<ReturnType<typeof stageImport>>>();
     for (const item of selected) {
       const entry = ws.lookup(network, item.id, item.name);
@@ -221,15 +234,7 @@ export async function runDeployments(
             !item.typeId,
           );
           owner = staged.version.lock;
-          const receipt = staged.version.receipt;
-          if (
-            [...imports.values()].some(
-              ({ version: { receipt: r } }) =>
-                (r.tx_hash === receipt.tx_hash && r.index === receipt.index) ||
-                (r.type_id && r.type_id === receipt.type_id),
-            )
-          )
-            throw new Error('Duplicate deployment Cell or Type ID in batch.');
+          claimReceipt(claims, staged.version.receipt);
           imports.set(item, staged);
         }
       }

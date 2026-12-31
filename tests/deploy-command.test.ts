@@ -32,6 +32,8 @@ jest.mock('../src/util/logger', () => ({
   },
 }));
 
+import { contractQuick } from '../src/cmd/contract';
+import * as commands from '../src/deploy/commands';
 import { deploy, resolveDeployTargetPath } from '../src/cmd/deploy';
 import { isBuiltInDevKey } from '../src/util/fork-safety';
 import { logger } from '../src/util/logger';
@@ -56,7 +58,7 @@ describe('deploy command Phase 0 guardrails and filtering', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'offckb deploy cmd '));
     jest.clearAllMocks();
     mockConfirm.mockResolvedValue(true);
-    mockDeployBinaries.mockResolvedValue([]);
+    mockDeployBinaries.mockResolvedValue({ releases: [] });
     mockValidateMainnetForkSigning.mockReturnValue(undefined);
     setTty(false);
   });
@@ -217,6 +219,35 @@ describe('deploy command Phase 0 guardrails and filtering', () => {
     expect(mockDeployBinaries.mock.calls[0][3]).toBe(false);
   });
 
+  it('withdraws stale public exports under lock before aborting an interactive deployment', async () => {
+    setTty(true);
+    const output = path.join(tmpDir, 'records');
+    fs.mkdirSync(output);
+    fs.writeFileSync(
+      path.join(output, 'deployments.json'),
+      JSON.stringify({ schema: 1, generation: 1, contracts: [] }),
+    );
+    fs.writeFileSync(path.join(output, 'scripts.json'), JSON.stringify({ devnet: { stale: { codeHash: 'old' } } }));
+    fs.writeFileSync(path.join(tmpDir, 'new.bc'), 'new');
+    await expect(deploy({ network: Network.devnet, target: tmpDir, output })).rejects.toThrow('split_export');
+    expect(JSON.parse(fs.readFileSync(path.join(output, 'scripts.json'), 'utf8')).devnet).toEqual({});
+    expect(mockConfirm).not.toHaveBeenCalled();
+    expect(mockDeployBinaries).not.toHaveBeenCalled();
+  });
+
+  it('preserves first-only consent for a quick deployment', async () => {
+    setTty(true);
+    const run = jest.spyOn(commands, 'runDeployments').mockRejectedValue(new Error('before RPC'));
+    try {
+      await expect(
+        contractQuick('deploy', 'first.bc', { network: 'devnet', output: tmpDir }, new Set()),
+      ).rejects.toThrow('before RPC');
+      expect(run.mock.calls[0][2]).toMatchObject({ firstOnly: true, typeId: true });
+    } finally {
+      run.mockRestore();
+    }
+  });
+
   it('offers upgrades with an empty migration directory', async () => {
     setTty(true);
     const output = path.join(tmpDir, 'records');
@@ -250,8 +281,8 @@ describe('deploy command Phase 0 guardrails and filtering', () => {
         outputs: [{ lock: { codeHash: '0x' + '11'.repeat(32), hashType: 'type', args: '0x' + '22'.repeat(20) } }],
         outputsData: ['0x010203'],
       });
-      mockDeployBinaries.mockImplementation(async (_out: string, bins: string[]) =>
-        bins.map((bin) => ({
+      mockDeployBinaries.mockImplementation(async (out: string, bins: string[]) => {
+        const records = bins.map((bin) => ({
           deploymentOptions: {
             name: path.basename(bin),
             binFilePath: bin,
@@ -270,8 +301,10 @@ describe('deploy command Phase 0 guardrails and filtering', () => {
             ],
             depGroupRecipes: [],
           },
-        })),
-      );
+        }));
+        await jest.requireActual('../src/deploy').saveArtifacts(out, records, Network.devnet);
+        return { releases: [] };
+      });
 
       await deploy({
         network: Network.devnet,

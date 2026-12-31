@@ -306,7 +306,9 @@ After status reports `usable`, use the **export key** printed by the CLI. It can
 import { readFileSync } from 'node:fs';
 import { ccc } from '@ckb-ccc/core';
 
-const scripts = JSON.parse(readFileSync('deployment/scripts.json', 'utf8'));
+// For a one-off --output, use that same directory here.
+const recordsDir = process.env.OFFCKB_DEPLOYMENT_DIR || 'deployment';
+const scripts = JSON.parse(readFileSync(`${recordsDir}/scripts.json`, 'utf8'));
 const beta = scripts.testnet['beta'];
 if (!beta) throw new Error('Check offckb contract status beta --network testnet');
 const deps = beta.cellDeps.map(({ cellDep }) => ccc.CellDep.from(cellDep));
@@ -323,7 +325,7 @@ offckb deploy --network <devnet/testnet> --target <path-to-your-contract-binary-
 - Deployment info is written to the `output-folder-path` you specify.
 - `deployment.toml` stores each artifact `location.file` as a path **relative to the project root directory** (the current working directory where `offckb deploy` runs), using forward slashes, so records can be shared across team machines and CI. Project-internal symlink aliases (e.g. `build/current` pointing to a build/cache target) are preserved as relative aliases when they resolve to the selected file. When reading an existing `deployment.toml`, relative paths are resolved against that project root, while legacy absolute `file` paths are preserved with their exact stored spelling so their filesystem identity is unchanged (including foreign Windows drive/UNC absolute paths).
 
-For CI, use `offckb --json deploy --target dist --yes --fail-on-empty`. An empty selection otherwise succeeds with `outcome: "empty"`. The result includes `releases` and `counts` for deployed, unchanged, pending, uncertain, failed, skipped and unattempted items. An `unsent` release counts as failed. Its signed intent was saved but broadcasting never started. Run `contract status` to reconcile local exports before reviewing a retry. An uncertain result means the node did not acknowledge the expected transaction hash. Run `contract status` before retrying. A confirmed transaction with an unavailable export counts as a failure and exits nonzero. If a batch stops during execution on plain Devnet or Testnet, read `details` on stderr for completed releases, the stopped ID and counts. If output lock cleanup fails, `details.cleanupErrors` accompanies the original batch counts and transaction references. Check status before attempting another deployment. Preflight errors happen before sending. Local forks use the separate SDK path without per-item recovery.
+For CI, use `offckb --json deploy --target dist --yes --fail-on-empty`. An empty selection otherwise succeeds with `outcome: "empty"`. The result includes `releases` and `counts` for deployed, unchanged, pending, uncertain, failed, skipped and unattempted items. An `unsent` release counts as failed. Its signed intent was saved but broadcasting never started. Run `contract status` to reconcile local exports before reviewing a retry. An uncertain result means the node did not acknowledge the expected transaction hash. Run `contract status` before retrying. A confirmed transaction with an unavailable export counts as a failure and exits nonzero. If a batch stops during execution on plain Devnet or Testnet, read `details` on stderr for completed releases, the stopped ID and counts. If output lock cleanup fails, `details.cleanupErrors` accompanies the original batch counts and transaction references. Check status before attempting another deployment. Preflight errors happen before sending. Local forks save each confirmed receipt before moving to the next item. They use the SDK path without signed transaction recovery.
 
 **Artifact selection and `--only` / `--exclude` options**
 

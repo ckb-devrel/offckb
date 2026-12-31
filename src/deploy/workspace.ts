@@ -433,7 +433,7 @@ export class Workspace {
       exportKey: entry.exportKey,
       managed: entry.managed,
       artifact: entry.file,
-      pendingArtifact: entry.pending?.plan.artifact.file,
+      pendingArtifact: pendingBinding(entry),
       status: entry.pending
         ? 'pending'
         : entry.unavailable || entry.ownershipWithdrawn || entry.artifactWithdrawn || !current
