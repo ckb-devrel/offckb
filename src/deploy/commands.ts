@@ -14,7 +14,7 @@ import { deploymentArtifactPath } from './toml';
 import { signPlan } from './sign';
 import { artifactKeys, latest, RecordEntry, Workspace, withOutputLock } from './workspace';
 
-function managedDirectoryError(ws: Workspace, owner: RecordEntry, file: string) {
+function managedDirectoryError(ws: Workspace, owner: RecordEntry, typeId = false) {
   const { usable, lastConfirmed, reason } = ws.summary(owner);
   const recovered =
     reason === 'input_conflict' && !owner.unavailable && !owner.ownershipWithdrawn && !owner.artifactWithdrawn;
@@ -24,13 +24,14 @@ function managedDirectoryError(ws: Workspace, owner: RecordEntry, file: string) 
     return new Error(`${prefix} status for this ID ${options}`);
 
   const command = lastConfirmed?.type_id ? 'upgrade' : 'deploy';
-  const bound = new Set(owner.file ? artifactKeys(owner.file) : []);
-  if (!artifactKeys(file).some((key) => bound.has(key)))
-    return new Error(
-      `${prefix} ${command} <artifact> --id <id> ${options} ` +
-        'This file is not bound to that ID. Verify the intended artifact first, or choose a different filename for a new contract.',
-    );
-  return new Error(`${prefix} ${command} for this ID ${options}`);
+  const mode = !lastConfirmed && typeId ? ' --type-id' : '';
+  return new Error(
+    `${prefix} ${command} <artifact> --id <id>${mode} ${options} ` +
+      'Verify the artifact and ID before proceeding. For a new contract, choose a different filename and ID.' +
+      (typeId && lastConfirmed && !lastConfirmed.type_id
+        ? ' The existing plain deployment cannot become a Type ID.'
+        : ''),
+  );
 }
 
 function selection(ws: Workspace, action: string, target: string, opt: PrepareOptions, legacy = false): Selection {
@@ -52,7 +53,7 @@ function selection(ws: Workspace, action: string, target: string, opt: PrepareOp
     if (owner) {
       ws.lookup(network, owner.id, name);
       ws.assertArtifact(network, owner.id, file);
-      throw managedDirectoryError(ws, owner, file);
+      throw managedDirectoryError(ws, owner, opt.typeId);
     }
   }
   ws.lookup(network, id, name);
@@ -63,7 +64,7 @@ function selection(ws: Workspace, action: string, target: string, opt: PrepareOp
     throw new Error(
       `Deployment is pending for ${id}. Run offckb contract status --network ${network} with the same --output before deploying again.`,
     );
-  if (legacy && entry?.managed) throw managedDirectoryError(ws, entry, file);
+  if (legacy && entry?.managed) throw managedDirectoryError(ws, entry, opt.typeId);
   const known = entry && latest(entry)?.receipt;
   if (explicit && action !== 'upgrade') throw new Error('--migration requires prepare upgrade');
   if (entry && known && !entry.file) {
@@ -94,7 +95,7 @@ function selection(ws: Workspace, action: string, target: string, opt: PrepareOp
   if (legacy && opt.typeId && !prior && entries.some((c) => c.managed))
     throw new Error(
       `Cannot create a new Type ID for ${name} in a directory run because this ${network} project has managed contracts. ` +
-        'For a new contract use offckb contract deploy <artifact> --type-id with the same --network and --output. For an existing Type ID use offckb contract upgrade <id>.',
+        'For a new contract use offckb contract deploy <artifact> --type-id with the same --network and --output. For an existing Type ID verify the artifact and ID, then use offckb contract upgrade <artifact> --id <id>.',
     );
   if (action === 'deploy' && prior?.type_id)
     throw new Error('This name belongs to a Type ID. Use contract upgrade or choose a new name.');

@@ -419,9 +419,10 @@ it.each([true, false])(
     const hint = 'managed contract counter from directory runs. Use offckb contract ' + (typeId ? 'upgrade' : 'deploy');
     // The export key matches, but this build is outside the recorded dist directory.
     await expect(run(selected[0])).rejects.toThrow(hint + ' <artifact> --id <id>');
-    await expect(run(plan.artifact.file)).rejects.toThrow(hint + ' for this ID');
+    await expect(run(plan.artifact.file)).rejects.toThrow(hint + ' <artifact> --id <id> with');
     await expect(run('counter')).rejects.toThrow(hint);
     await expect(run('new.bc')).rejects.toThrow('offckb contract deploy <artifact> --type-id');
+    await expect(run('new.bc')).rejects.toThrow('contract upgrade <artifact> --id <id>');
     expect(request).not.toHaveBeenCalled();
     expect(state.attempts).toBe(1);
   },
@@ -443,6 +444,33 @@ it.each(['dist/renamed.bc', undefined])('avoids an ID shortcut when the stored b
       new Set(),
       true,
     ),
+  ).rejects.toThrow('contract upgrade <artifact> --id <id>');
+  await expect(
+    runDeployments(
+      ['dist/new.bc'],
+      'deploy',
+      { network: chain.network, output: root, typeId: true },
+      hash('17'),
+      new Set(),
+      true,
+    ),
+  ).rejects.toThrow('contract upgrade <artifact> --id <id>');
+  expect(request).not.toHaveBeenCalled();
+});
+
+it('keeps the selected .bc path explicit for a hard link to extensionless bytecode', async () => {
+  const { chain, ws, state } = await pendingFixture();
+  state.committed = true;
+  await reconcile(ws, chain);
+  const stored = path.join(root, 'bytecode');
+  const file = path.join(root, 'counter.bc');
+  fs.writeFileSync(stored, 'bytecode');
+  fs.linkSync(stored, file);
+  ws.entries(chain.network)[0].file = path.relative(process.cwd(), stored).split(path.sep).join('/');
+  ws.save();
+  request.mockClear();
+  await expect(
+    runDeployments([file], 'deploy', { network: chain.network, output: root }, hash('17'), new Set(), true),
   ).rejects.toThrow('contract upgrade <artifact> --id <id>');
   expect(request).not.toHaveBeenCalled();
 });
@@ -773,16 +801,12 @@ it('requires a sufficiently confirmed conflicting spend before releasing a block
   expect(state.attempts).toBe(1);
 
   request.mockClear();
-  await expect(
-    runDeployments(
-      [plan.artifact.file],
-      'deploy',
-      { network: chain.network, output: root },
-      hash('17'),
-      new Set(),
-      true,
-    ),
-  ).rejects.toThrow('offckb contract deploy');
+  for (const typeId of [true, false]) {
+    const options = { network: chain.network, output: root, typeId };
+    await expect(runDeployments([plan.artifact.file], 'deploy', options, hash('17'), new Set(), true)).rejects.toThrow(
+      'offckb contract deploy <artifact> --id <id>' + (typeId ? ' --type-id' : '') + ' with',
+    );
+  }
   expect(request).not.toHaveBeenCalled();
 
   // Historical inclusion can change after a conflict, even with no replacement.
