@@ -30,11 +30,18 @@ function selection(ws: Workspace, action: string, target: string, opt: PrepareOp
   ws.assertArtifact(network, id, file);
   if (!(entry && (opt.id || byId)) && entries.some((c) => c !== entry && (c.exportKey === base || c.id === base)))
     throw new Error('This artifact belongs to another deployment. Specify its --id.');
-  if (legacy && entry?.managed)
-    throw new Error('Use contract upgrade or contract deploy for managed contract ' + entry.id);
-  if (entry?.pending) throw new Error('Deployment is pending. Run contract status.');
-  if (explicit && action !== 'upgrade') throw new Error('--migration requires prepare upgrade');
+  if (entry?.pending)
+    throw new Error(
+      `Deployment is pending for ${id}. Run offckb contract status --network ${network} with the same --output before deploying again.`,
+    );
   const known = entry && latest(entry)?.receipt;
+  if (legacy && entry?.managed) {
+    const command = known?.type_id ? 'upgrade' : 'deploy';
+    throw new Error(
+      `Exclude managed contract ${entry.id} from directory runs. Use offckb contract ${command} for this ID with the same --network and --output.`,
+    );
+  }
+  if (explicit && action !== 'upgrade') throw new Error('--migration requires prepare upgrade');
   if (entry && known && !entry.file) {
     try {
       ws.snapshotBinding(entry, file);
@@ -62,7 +69,8 @@ function selection(ws: Workspace, action: string, target: string, opt: PrepareOp
   if (legacy && opt.typeId && prior?.type_id) action = 'upgrade';
   if (legacy && opt.typeId && !prior && entries.some((c) => c.managed))
     throw new Error(
-      'Unrecognized Type ID target in a managed project. Use contract deploy --type-id for a new contract.',
+      `Cannot create a new Type ID for ${name} in a directory run because this ${network} project has managed contracts. ` +
+        'For a new contract use offckb contract deploy <artifact> --type-id with the same --network and --output. For an existing Type ID use offckb contract upgrade <id>.',
     );
   if (action === 'deploy' && prior?.type_id)
     throw new Error('This name belongs to a Type ID. Use contract upgrade or choose a new name.');

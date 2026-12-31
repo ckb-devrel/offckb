@@ -35,7 +35,7 @@ jest.mock('@inquirer/prompts', () => ({ confirm: jest.fn() }));
 
 jest.mock('../src/util/json-rpc', () => ({ callJsonRpc: jest.fn() }));
 jest.mock('../src/util/logger', () => ({
-  logger: { info: jest.fn(), warn: jest.fn(), debug: jest.fn(), result: jest.fn() },
+  logger: { isJsonMode: jest.fn(() => false), info: jest.fn(), warn: jest.fn(), debug: jest.fn(), result: jest.fn() },
 }));
 const request = jest.mocked(callJsonRpc);
 const hash = (byte: string): ccc.Hex => `0x${byte.repeat(32)}`;
@@ -323,6 +323,62 @@ it('returns the accepted Mainnet hash immediately and waits for 24 confirmations
   state.tip = 24;
   expect((await reconcile(ws, chain))[0]).toMatchObject({ status: 'confirmed', usable: true });
   expect(ws.scripts.mainnet['counter.bc']?.codeHash).toBe(plan.typeId);
+  expect(state.attempts).toBe(1);
+});
+
+it('distinguishes the local list from live status and keeps the detailed JSON result', async () => {
+  const { chain, plan, state } = await pendingFixture();
+  const options = { network: chain.network, output: root };
+  const connect = jest.spyOn(chainModule, 'deploymentChain').mockResolvedValue(chain);
+  state.committed = true;
+  await contractRecords('list', undefined, options);
+  expect(connect).not.toHaveBeenCalled();
+  expect(logger.info).toHaveBeenLastCalledWith(
+    expect.arrayContaining([
+      expect.stringContaining('testnet · local records'),
+      '"counter" → "counter.bc" · pending (deployment_pending) · not usable',
+      '  Tx: ' + plan.txHash,
+    ]),
+  );
+  await contractRecords('status', undefined, options);
+  expect(logger.info).toHaveBeenLastCalledWith(
+    expect.arrayContaining([
+      expect.stringContaining('testnet · chain status'),
+      '"counter" → "counter.bc" · confirmed · usable',
+      '  Type ID: ' + plan.typeId,
+    ]),
+  );
+  jest.mocked(logger.info).mockClear();
+  jest.mocked(logger.isJsonMode).mockReturnValueOnce(true);
+  await contractRecords('list', undefined, options);
+  expect(logger.info).not.toHaveBeenCalled();
+  expect(logger.result).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      command: 'contract.list',
+      records: [expect.objectContaining({ usable: true, approvalDigest: plan.approvalDigest, txHash: plan.txHash })],
+    }),
+  );
+});
+
+it('identifies the selected network and directory for an empty local list', async () => {
+  await contractRecords('list', undefined, { network: 'testnet', output: root });
+  expect(logger.info).toHaveBeenLastCalledWith(
+    expect.arrayContaining([
+      expect.stringContaining('testnet · local records (not rechecked) · 0 contracts · ' + root),
+      expect.stringContaining('Check --network and --output'),
+    ]),
+  );
+});
+
+it('guides directory users to the matching managed command before any RPC or broadcast', async () => {
+  const { chain, plan, state, signature } = await fixture();
+  await publish(new Workspace(root), chain, plan, signature, true);
+  const options = { network: chain.network, output: root, typeId: true };
+  request.mockClear();
+  const run = (name: string) => runDeployments([name], 'deploy', options, hash('17'), new Set(), true);
+  await expect(run('counter')).rejects.toThrow('Use offckb contract upgrade');
+  await expect(run('new.bc')).rejects.toThrow('offckb contract deploy <artifact> --type-id');
+  expect(request).not.toHaveBeenCalled();
   expect(state.attempts).toBe(1);
 });
 

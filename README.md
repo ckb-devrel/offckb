@@ -79,7 +79,7 @@ Commands:
   fiber logs --node <id>                        Show the log of a fiber node
   fiber clean                                   Clean the fiber environment
   create [options] [project-name]               Create a new CKB Smart Contract project in JavaScript.
-  deploy [options]                              Deploy contracts to different networks, only supports devnet and testnet
+  deploy [options]                              Deploy a file or directory on Devnet or Testnet
   contract [command]                            Deploy, review and recover contracts with managed ckb-cli
   debug [options]                               Quickly debug transaction with tx-hash
   system-scripts [options]                      Print/Output system scripts of the CKB blockchain
@@ -287,11 +287,14 @@ offckb deploy --target build/release --network testnet --type-id --privkey-file 
 # After rebuilding only beta
 offckb deploy --target build/release --only beta --network testnet --type-id --privkey-file "$TESTNET_KEY_FILE"
 offckb contract list --network testnet
+offckb contract status --network testnet
 offckb contract status beta --network testnet
 offckb contract history beta --network testnet
 ```
 
-After status reports `usable: true`, use the **export key** printed by the CLI. It can differ from the contract ID. For example, `--id counter` on `dist/counter.bc` normally exports `counter.bc`. CKB identifies the script by code hash, hash type and application-specific args.
+`list` shows the last local snapshot. `status` checks the network and refreshes the exports. Both overviews show the ID, export key when different, availability and transaction hash. Pass an ID or transaction hash to `status` for details. For scripts, use `offckb --json contract status --network testnet` and read `records`.
+
+After status reports `usable`, use the **export key** printed by the CLI. It can differ from the contract ID. For example, `--id counter` on `dist/counter.bc` normally exports `counter.bc`. CKB identifies the script by code hash, hash type and application-specific args.
 
 ```js
 import { readFileSync } from 'node:fs';

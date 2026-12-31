@@ -149,6 +149,44 @@ export async function contractPackage(action: string, options: Options, reserved
   });
 }
 
+function showOverview(
+  action: 'list' | 'status',
+  network: Network,
+  output: string,
+  records: ReturnType<Workspace['summary']>[],
+) {
+  // A local journal can come from another machine. Keep control characters out of the terminal.
+  const text = (value: string) => JSON.stringify(String(value)).slice(1, -1);
+  const source = action === 'list' ? 'local records (not rechecked)' : 'chain status';
+  const lines = [
+    `${network} · ${source} · ${records.length} contract${records.length === 1 ? '' : 's'} · ${path.resolve(output)}`,
+  ];
+  if (!records.length)
+    lines.push('No registered contracts. Check --network and --output, or import an existing deployment.');
+  for (const r of records) {
+    const key = r.exportKey === r.id ? '' : ` → ${JSON.stringify(r.exportKey)}`;
+    const reason = r.reason ? ` (${text(r.reason)})` : '';
+    const fields = [JSON.stringify(r.id) + key, r.status + reason, r.usable ? 'usable' : 'not usable'];
+    if (r.usable && r.lastConfirmed) {
+      if (!r.lastConfirmed.type_id) fields.push('plain');
+      else if (action === 'list') fields.push('Type ID');
+    }
+    if (r.outstandingReplays.length) fields.push(`outstanding replays: ${r.outstandingReplays.length}`);
+    lines.push(fields.join(' · '));
+    if (r.txHash) lines.push(`  Tx: ${text(r.txHash)}`);
+    if (action === 'status' && r.usable && r.lastConfirmed?.type_id)
+      lines.push(`  Type ID: ${text(r.lastConfirmed.type_id)}`);
+  }
+  if (records.length) {
+    lines.push(
+      action === 'list'
+        ? 'Run contract status with the same network and output directory to verify dependencies.'
+        : 'Run contract status <id> with the same network and output directory for details and approval digests.',
+    );
+  }
+  logger.info(lines);
+}
+
 export async function contractRecords(action: string, id: string | undefined, options: Options) {
   const network = networkOf(options.network);
   const output = options.output ?? 'deployment';
@@ -162,7 +200,10 @@ export async function contractRecords(action: string, id: string | undefined, op
         ...(action === 'history' ? { versions: c.versions, conflicts: c.conflicts ?? [] } : {}),
       }));
     if (id && !records.length) throw new Error('Unknown contract ID.');
-    logger.info(JSON.stringify(records, null, 2));
+    if (!logger.isJsonMode()) {
+      if (action === 'list') showOverview(action, network, output, records);
+      else logger.info(JSON.stringify(records, null, 2));
+    }
     logger.result({ command: 'contract.' + action, network, records, splitExport: ws.splitExport });
     return;
   }
@@ -193,6 +234,10 @@ export async function contractRecords(action: string, id: string | undefined, op
     if (id && !filtered.length && !history.length) throw new Error('Unknown contract ID or transaction hash.');
     return [...filtered, ...history];
   });
-  logger.info(JSON.stringify(result, null, 2));
+  if (!logger.isJsonMode()) {
+    if (action === 'status' && !id && result.every((r) => 'exportKey' in r))
+      showOverview(action, network, output, result);
+    else logger.info(JSON.stringify(result, null, 2));
+  }
   logger.result({ command: 'contract.' + action, network, records: result });
 }
