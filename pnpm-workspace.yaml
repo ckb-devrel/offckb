@@ -22,22 +22,25 @@ overrides:
   # GHSA-rfgr-cjwv-66j6: node-semver ReDoS in range parsing. Remove when the lockfile resolves >=6.3.2 / >=7.8.6.
   "semver@>=6.0.0 <6.3.2": "6.3.2"
   "semver@>=7.0.0 <7.8.6": "7.8.6"
-  # ws unbounded automatic pong DoS. Remove when the lockfile resolves >=8.23.0.
-  "ws@>=8.0.0 <8.23.0": "8.23.0"
-  # GHSA-g3hv-75wg-m249 / GHSA-hqmv-qgp3-jx75 / Dependabot #394: minimatch security fixes.
-  # Remove only after regenerating pnpm-lock.yaml without it and verifying every affected consumer resolves to >=11.0.10.
-  "minimatch@>=7.0.0 <11.0.10": "11.0.10"
-  # GHSA-3g3m-2fjr-6pw4 / Dependabot #393: glob security fixes.
-  # Remove only after regenerating pnpm-lock.yaml without it and verifying every affected consumer resolves to >=14.0.7.
-  "glob@>=9.0.0 <14.0.7": "14.0.7"
-  # GHSA-h67p-54hq-rp68: quadratic-complexity DoS in merge key handling. Remove when js-yaml 3.x >=3.15.0.
-  # GHSA-5p4m-2wfm-xmqj: quadratic CPU consumption in !!omap resolution. Remove when js-yaml 3.x >=3.15.1.
-  # GHSA-2883-xcg3-v3hh: maxTotalMergeKeys does not limit CPU use for empty merge sources. Remove when js-yaml 3.x >=3.15.2.
-  "js-yaml@<3.15.2": "3.15.2"
-  # GHSA-h67p-54hq-rp68 / GHSA-52cp-r559-cp3m: quadratic-complexity DoS in merge key handling. Remove when js-yaml 4.x >=4.3.0.
-  # GHSA-5p4m-2wfm-xmqj: quadratic CPU consumption in !!omap resolution. Remove when js-yaml 4.x >=4.3.1.
-  # GHSA-2883-xcg3-v3hh: maxTotalMergeKeys does not limit CPU use for empty merge sources. Remove when js-yaml 4.x >=4.3.2.
-  "js-yaml@>=4.0.0 <4.3.2": "4.3.2"
+  # GHSA-rx28-c24h-x234 / GHSA-w7p6-25gg-jppr / GHSA-8862-65x6-997w / GHSA-25qv-j4h4-x525:
+  # ws DoS via retained buffers, uncaught TypeError, unaborted decompression, and event loop blocking,
+  # plus unbounded automatic pong DoS. Remove when the lockfile resolves >=8.23.4.
+  "ws@>=8.0.0 <8.23.4": "8.23.4"
+  # GHSA-g3hv-75wg-m249 / GHSA-hqmv-qgp3-jx75 / GHSA-2mvf-44v5-7m6v / GHSA-49wm-jrhm-7jr8 /
+  # GHSA-x3pc-7mcg-p4r2 / GHSA-69rp-mmxg-f33g / GHSA-p9q2-3w37-w9wr: minimatch security fixes
+  # (also pulls @isaacs/nonrecursive-glob-match >=1.1.14).
+  # Remove only after regenerating pnpm-lock.yaml without it and verifying every affected consumer resolves to >=11.0.31.
+  "minimatch@>=7.0.0 <11.0.31": "11.0.31"
+  # GHSA-3g3m-2fjr-6pw4 / GHSA-hp5p-9wvv-f553 / GHSA-c2rc-mfgr-7g6v / GHSA-ph72-6qx5-m2gq /
+  # GHSA-w4g8-mp59-hhc3: glob security fixes.
+  # Remove only after regenerating pnpm-lock.yaml without it and verifying every affected consumer resolves to >=15.0.20.
+  "glob@>=9.0.0 <15.0.20": "15.0.20"
+  # GHSA-h67p-54hq-rp68 / GHSA-5p4m-2wfm-xmqj / GHSA-2883-xcg3-v3hh / GHSA-2xrw-5p2q-h55j:
+  # js-yaml 3.x resource consumption / DoS fixes. Remove when js-yaml 3.x >=3.15.3.
+  "js-yaml@<3.15.3": "3.15.3"
+  # GHSA-h67p-54hq-rp68 / GHSA-52cp-r559-cp3m / GHSA-5p4m-2wfm-xmqj / GHSA-2883-xcg3-v3hh / GHSA-2xrw-5p2q-h55j:
+  # js-yaml 4.x resource consumption / DoS fixes. Remove when js-yaml 4.x >=4.3.3.
+  "js-yaml@>=4.0.0 <4.3.3": "4.3.3"
   # GHSA-4x5r-pxfx-6jf8: arbitrary file read via sourceMappingURL. Remove when @babel/core >=7.29.6.
   "@babel/core@<=7.29.0": "7.29.7"
   # GHSA-3jxr-9vmj-r5cp: exponential-time expansion of consecutive non-expanding {} groups. Remove when brace-expansion 1.x >=1.1.16.
@@ -58,8 +61,8 @@ minimumReleaseAgeExclude:
   - "brace-expansion@1.1.21"
   - "brace-expansion@5.0.12"
   - "@babel/core@7.29.7"
-  - "js-yaml@3.15.2"
-  - "js-yaml@4.3.2"
+  - "js-yaml@3.15.3"
+  - "js-yaml@4.3.3"
   - "tar@8.0.5"
   - "zod@4.6.6"
   - "follow-redirects@1.16.3"
@@ -67,9 +70,11 @@ minimumReleaseAgeExclude:
   - "cross-spawn@7.1.2"
   - "semver@6.3.2"
   - "semver@7.8.6"
-  - "ws@8.23.0"
-  - "minimatch@11.0.10"
-  - "glob@14.0.7"
+  - "ws@8.23.4"
+  - "minimatch@11.0.31"
+  - "@isaacs/nonrecursive-glob-match@1.1.14"
+  - "glob@15.0.20"
+  - "path-scurry@4.1.8"
 
 # Build-script approvals read by newer pnpm (11+ fails the install on any unlisted build script).
 # - cpu-features: optional runtime dep of the CLI; src/node/install.ts falls back to the portable CKB
