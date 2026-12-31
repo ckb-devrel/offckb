@@ -1,0 +1,199 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { confirm } from '@inquirer/prompts';
+import { deployerAccount } from '../cfg/account';
+import { logger } from '../util/logger';
+import { isBuiltInDevKey } from '../util/fork-safety';
+import { resolvePrivateKey } from '../util/private-key';
+import { Network } from '../type/base';
+import { networkOf, deploymentChain } from '../deploy/chain';
+import { withDeployTool } from '../deploy/ckb-cli';
+import { preview, runDeployments } from '../deploy/commands';
+import { deploymentArtifactPath } from '../deploy/toml';
+import { formatShannonsInCkb } from '../deploy/capacity';
+import { Plan, Preview, PrepareOptions, readReceipt } from '../deploy/prepare';
+import { assertApproved, loadJson, signPlan, validatePlan } from '../deploy/sign';
+import {
+  CONFIRMATIONS,
+  importVersion,
+  publish,
+  reconcile,
+  retryRelease,
+  recoverConflict,
+  historicalStatus,
+} from '../deploy/release';
+import { withOutputLock, Workspace } from '../deploy/workspace';
+
+interface Options extends PrepareOptions {
+  privkeyFile?: string;
+  yes?: boolean;
+  signed?: string;
+  approve?: string;
+  artifact?: string;
+  outPoint?: string;
+  conflictingTx?: string;
+  ancestorApprove?: string;
+}
+
+function checkFile(file: string) {
+  if (fs.existsSync(file)) throw new Error('Refusing to overwrite an existing plan or signature. Choose a new file.');
+  const dir = fs.realpathSync(path.dirname(file));
+  if (
+    path.basename(dir).toLowerCase() === 'migrations' ||
+    /^(scripts\.json|deployments(-status)?\.json|deployment\.toml|\.offckb-deploy\.lock)$/i.test(path.basename(file))
+  )
+    throw new Error('Keep the plan separate from deployment records and migrations.');
+}
+
+function writeFile(file: string, value: object) {
+  checkFile(file);
+  fs.writeFileSync(file, JSON.stringify(value, null, 2) + '\n', { flag: 'wx', mode: 0o600, flush: true });
+}
+
+function describe(plan: Preview) {
+  logger.info([
+    `${plan.network} ${plan.action} · ${plan.name} · ${plan.status} (nothing signed or sent)`,
+    `  Genesis: ${plan.genesisHash}`,
+    `  Contract: ${plan.contractId}`,
+    `  Tool: ckb-cli ${plan.plugin.version} (${plan.plugin.binarySha256})`,
+    `  Code: ${plan.artifact.file} (${plan.artifact.size} bytes)`,
+    `  Data hash: ${plan.artifact.dataHash}`,
+    `  Owner and funding address: ${plan.fromAddress}`,
+    `  Type ID: ${plan.typeId ?? 'none'}`,
+    ...(plan.previous ? [`  Previous Cell: ${plan.previous.outPoint.tx_hash}:${plan.previous.outPoint.index}`] : []),
+  ]);
+  if (plan.status === 'prepared') {
+    const ckb = (value: string) => formatShannonsInCkb(BigInt(value));
+    logger.info([
+      `  Approval digest: ${plan.approvalDigest}`,
+      `  Unsigned transaction: ${plan.txHash}`,
+      ...plan.inputs.map((i) => `  Input: ${i.outPoint.tx_hash}:${i.outPoint.index} (${ckb(i.capacity)})`),
+      `  Standard single signature, dependency: ${JSON.stringify(plan.transaction.cell_deps)}`,
+      `  Required confirmations: ${CONFIRMATIONS[plan.network]}`,
+      `  Minimum / output capacity: ${ckb(plan.minimumCapacity)} / ${ckb(plan.outputCapacity)}`,
+      `  Change: ${ckb(plan.changeCapacity)}`,
+      `  Fee: ${ckb(plan.fee)} (${plan.fee} shannons)`,
+    ]);
+  }
+}
+
+export async function contractPrepare(
+  action: string,
+  artifact: string,
+  options: Options,
+  reserved: ReadonlySet<string>,
+) {
+  if (options.plan) checkFile(options.plan);
+  const plan = await preview(action, artifact, options, reserved);
+  if (options.plan) writeFile(options.plan, plan);
+  describe(plan);
+  if (options.plan) logger.info('Plan saved to ' + options.plan);
+  logger.result({ command: 'contract.prepare', plan });
+}
+
+export async function contractQuick(action: string, artifact: string, options: Options, reserved: ReadonlySet<string>) {
+  const network = networkOf(options.network);
+  if (network === Network.mainnet) throw new Error('Use contract prepare, review, sign and submit for Mainnet.');
+  const key = resolvePrivateKey(options, network === Network.devnet ? deployerAccount.privkey : undefined);
+  if (network === Network.testnet) {
+    if (isBuiltInDevKey(key)) throw new Error('Use a dedicated Testnet key for contract deployment.');
+    if (!options.yes) {
+      if (!process.stdin.isTTY || logger.isJsonMode() || process.env.CI)
+        throw new Error('Testnet requires explicit --yes in non-interactive mode.');
+      if (!(await confirm({ message: 'Confirm Testnet ' + action + ' of ' + artifact + '?', default: false }))) return;
+    }
+  }
+  const result = await runDeployments([artifact], action, options, key, reserved);
+  logger.result({ command: 'contract.' + action, ...result });
+}
+
+export async function contractPackage(action: string, options: Options, reserved: ReadonlySet<string>) {
+  const plan: Plan = loadJson(options.plan!);
+  const network = networkOf(options.network);
+  if (plan.network !== network) throw new Error('Plan does not match the selected network.');
+  if (action !== 'review') assertApproved(plan, options.approve);
+  if (action === 'submit') {
+    const signature = loadJson(options.signed!);
+    const release = await withOutputLock(options.output!, async (ws) =>
+      publish(ws, await deploymentChain(network), plan, signature, true),
+    );
+    if (release.status === 'pending') {
+      logger.info(
+        `Submitted ${release.txHash}. Run offckb contract status --network ${network} --output ${JSON.stringify(options.output)} to check for ${CONFIRMATIONS[network]} confirmations.`,
+      );
+    } else if (!release.usable) logger.warn(`Confirmed ${release.txHash}, code Cell unavailable (${release.reason}).`);
+    else logger.info('Confirmed ' + release.txHash);
+    logger.result({ command: 'contract.submit', network, release });
+    return;
+  }
+  const chain = await deploymentChain(network);
+  if (action === 'review') {
+    const verified = await validatePlan(chain, plan);
+    describe(verified);
+    logger.result({ command: 'contract.review', plan: verified });
+    return;
+  }
+  checkFile(options.signed!);
+  if (!fs.statSync(options.privkeyFile!).isFile()) throw new Error('Expected a signing key file');
+  const signature = await withDeployTool(
+    reserved,
+    (tool) => signPlan(tool, plan, { file: options.privkeyFile! }),
+    chain,
+  );
+  writeFile(options.signed!, signature);
+  logger.info('Detached signature saved to ' + options.signed! + '. Nothing sent.');
+  logger.result({
+    command: 'contract.sign',
+    network,
+    approvalDigest: signature.approvalDigest,
+    signed: options.signed,
+  });
+}
+
+export async function contractRecords(action: string, id: string | undefined, options: Options) {
+  const network = networkOf(options.network);
+  const output = options.output ?? 'deployment';
+  if (action === 'history' || action === 'list') {
+    const ws = new Workspace(path.resolve(output));
+    const records = ws
+      .entries(network)
+      .filter((c) => !id || c.id === id)
+      .map((c) => ({
+        ...ws.summary(c),
+        ...(action === 'history' ? { versions: c.versions, conflicts: c.conflicts ?? [] } : {}),
+      }));
+    if (id && !records.length) throw new Error('Unknown contract ID.');
+    logger.info(JSON.stringify(records, null, 2));
+    logger.result({ command: 'contract.' + action, network, records, splitExport: ws.splitExport });
+    return;
+  }
+  const result = await withOutputLock(output, async (ws) => {
+    const chain = await deploymentChain(network);
+    if (action === 'import') {
+      if (!!options.migration === !!options.outPoint)
+        throw new Error('Specify either --migration or --out-point <tx-hash:index>.');
+      const receipt = options.migration ? readReceipt(options.migration) : undefined;
+      const match = options.outPoint?.match(/^(0x[0-9a-f]{64}):(0x[0-9a-f]+|[0-9]+)$/);
+      if (!receipt && !match) throw new Error('Expected --out-point <tx-hash:index>.');
+      const txHash = receipt?.tx_hash ?? match![1];
+      const index = receipt?.index ?? Number(match![2]);
+      if (options.artifact && !fs.statSync(options.artifact).isFile()) throw new Error('Expected an artifact file.');
+      const file = options.artifact ? deploymentArtifactPath(options.artifact) : '';
+      const c = await importVersion(ws, chain, id!, receipt, { txHash, index }, file);
+      return [ws.summary(c)];
+    }
+    if (action === 'retry') return [await retryRelease(ws, chain, id!, options.approve!)];
+    if (action === 'recover')
+      return [await recoverConflict(ws, chain, id!, options.approve!, options.conflictingTx!, options.ancestorApprove)];
+    const entries = await reconcile(ws, chain);
+    // A retired first attempt is shown in the local summary for diagnostics only.
+    const filtered = id
+      ? entries.filter((c) => c.id === id || (c.txHash === id && (c.status === 'pending' || c.lastConfirmed)))
+      : entries;
+    const history = id && /^0x[0-9a-f]{64}$/.test(id) ? await historicalStatus(ws, chain, id) : [];
+    if (id && !filtered.length && !history.length) throw new Error('Unknown contract ID or transaction hash.');
+    return [...filtered, ...history];
+  });
+  logger.info(JSON.stringify(result, null, 2));
+  logger.result({ command: 'contract.' + action, network, records: result });
+}

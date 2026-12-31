@@ -6,6 +6,7 @@ import { clean } from './cmd/clean';
 import { setUTF8EncodingForWindows } from './util/encoding';
 import { DepositOptions, deposit } from './cmd/deposit';
 import { DeployOptions, deploy } from './cmd/deploy';
+import { contractPrepare, contractQuick, contractPackage, contractRecords } from './cmd/contract';
 import { TransferOptions, transfer } from './cmd/transfer';
 import { BalanceOption, balanceOf } from './cmd/balance';
 import { udtIssue, udtDestroy, UdtIssueOption, UdtDestroyOption } from './cmd/udt';
@@ -262,7 +263,7 @@ program
     return await createScriptProject(projectName, options);
   });
 
-mainnetForkOverrideOption(
+const deployCommand = mainnetForkOverrideOption(
   program
     .command('deploy')
     .description('Deploy contracts to different networks, only supports devnet and testnet')
@@ -283,7 +284,106 @@ mainnetForkOverrideOption(
       collectRepeatableOption,
     )
     .option('-y, --yes', 'Skip confirmation prompt and deploy immediately'),
-).action((options: DeployOptions) => deploy(resolveMainnetForkOverride(options)));
+).action((options: DeployOptions) => deploy({ ...resolveMainnetForkOverride(options), reserved: plugins.reserved() }));
+
+const contractCommand = program
+  .command('contract')
+  .description('Deploy, review and recover contracts with managed ckb-cli');
+function networkOptions(cmd: Command, quick = false) {
+  return cmd
+    .addOption(
+      new Option('--network <network>', 'Target network')
+        .choices(quick ? ['devnet', 'testnet'] : ['devnet', 'testnet', 'mainnet'])
+        .default('devnet'),
+    )
+    .allowExcessArguments(false);
+}
+function recordsOptions(cmd: Command, quick = false) {
+  return networkOptions(cmd, quick).option('-o, --output <directory>', 'Deployment records directory', './deployment');
+}
+function artifactOptions(cmd: Command) {
+  return cmd
+    .argument('<artifact>', 'ELF or .bc file, or registered contract ID')
+    .option('--id <contract-id>', 'Stable project identifier')
+    .option('--migration <file>', 'Select an existing Type ID receipt for upgrade');
+}
+artifactOptions(
+  recordsOptions(
+    contractCommand
+      .command('prepare')
+      .description('Generate a checked unsigned transaction without signing or broadcasting')
+      .addArgument(new Argument('<action>').choices(['deploy', 'upgrade'])),
+  ),
+)
+  .option('-t, --type-id', 'Create a new Type ID')
+  .option('--from <address>', 'Funding and control address (required for public first deployments)')
+  .option('--plan <file>', 'Write a new JSON plan')
+  .action((action, artifact, options) => contractPrepare(action, artifact, { ...options }, plugins.reserved()));
+for (const action of ['deploy', 'upgrade']) {
+  const cmd = artifactOptions(
+    recordsOptions(
+      contractCommand
+        .command(action)
+        .description(action === 'deploy' ? 'Deploy a contract in one step' : 'Upgrade a Type ID contract in one step'),
+      true,
+    ),
+  )
+    .option('--privkey-file <file>', 'Use a dedicated signing key')
+    .option('-y, --yes', 'Confirm Testnet submission');
+  if (action === 'deploy') cmd.option('-t, --type-id', 'Create an upgradable Type ID');
+  cmd.action((artifact, options) => contractQuick(action, artifact, { ...options }, plugins.reserved()));
+}
+for (const action of ['review', 'sign', 'submit']) {
+  const sub = contractCommand.command(action).description(
+    {
+      review: 'Verify and display a plan and its approval digest',
+      sign: 'Sign an approved plan without broadcasting',
+      submit: 'Verify and submit an approved signed plan',
+    }[action]!,
+  );
+  const cmd = (action === 'submit' ? recordsOptions(sub) : networkOptions(sub)).requiredOption(
+    '--plan <file>',
+    'Prepared plan',
+  );
+  if (action !== 'review')
+    cmd
+      .requiredOption('--approve <digest>', 'Exact reviewed approval digest')
+      .requiredOption('--signed <file>', 'Detached signature file');
+  if (action === 'sign') cmd.requiredOption('--privkey-file <file>', 'ckb-cli private key file on the signing host');
+  cmd.action((options) => contractPackage(action, { ...options }, plugins.reserved()));
+}
+recordsOptions(contractCommand.command('import <id>').description('Register a confirmed live deployment'))
+  .option('--migration <file>', 'Existing migration receipt')
+  .option('--out-point <hash:index>', 'Live code Cell')
+  .option('--artifact <path>', 'Bind a local build path')
+  .action((id, options) => contractRecords('import', id, { ...options }));
+for (const action of ['list', 'status', 'history', 'retry', 'recover']) {
+  const cmd = recordsOptions(
+    contractCommand.command(action).description(
+      {
+        list: 'List local records',
+        status: 'Reconcile confirmations and refresh script exports',
+        history: 'Show recorded releases',
+        retry: 'Recheck or retry an approved pending or rolled-back transaction',
+        recover: 'Release a blocked deployment with a confirmed conflicting spend',
+      }[action]!,
+    ),
+  );
+  if (action === 'list') cmd.action((options) => contractRecords(action, undefined, { ...options }));
+  else {
+    cmd.argument(action === 'status' ? '[id]' : '<id>');
+    if (action === 'retry' || action === 'recover')
+      cmd.requiredOption(
+        '--approve <digest>',
+        action === 'retry' ? 'Exact approval digest' : 'Approval digest or orphaned imported transaction hash',
+      );
+    if (action === 'recover')
+      cmd
+        .requiredOption('--conflicting-tx <hash>', 'Confirmed transaction spending an approved input')
+        .option('--ancestor-approve <digest>', 'Also approve the managed parent of a pending or detached release');
+    cmd.action((id, options) => contractRecords(action, id, { ...options }));
+  }
+}
 
 program
   .command('debug')
@@ -555,6 +655,10 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
     // runCli is reusable: an earlier invocation must not select a later one's network or balance query.
     accountsCommand.setOptionValueWithSource('network', 'devnet', 'default');
     accountsCommand.setOptionValueWithSource('withBalance', undefined, 'default');
+    for (const command of [deployCommand, ...contractCommand.commands])
+      for (const option of command.options) {
+        command.setOptionValueWithSource(option.attributeName(), option.defaultValue, 'default');
+      }
     await program.parseAsync(normalizedArgv);
     if (
       !invocation.delegated() &&

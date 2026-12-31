@@ -10,6 +10,9 @@ import path from 'path';
 import fs from 'fs';
 import { Network } from '../type/base';
 import { CKB } from '../sdk/ckb';
+import { readSettings } from '../cfg/setting';
+import { readForkState } from '../devnet/fork';
+import { runDeployments } from './commands';
 import { HexString } from '../type/base';
 import { ccc } from '@ckb-ccc/core';
 import { MyScriptsRecord } from '../scripts/type';
@@ -81,12 +84,24 @@ export async function deployBinaries(
   binPaths: string[],
   privateKey: HexString,
   enableTypeId: boolean,
-  ckb: CKB,
+  context: { network: Network; reserved: ReadonlySet<string>; privkeyFile?: string | null },
   rejectInputsAtOrBeforeBlock?: bigint,
 ) {
-  if (binPaths.length === 0) {
-    logger.info('No binary to deploy.');
-  }
+  const { network, reserved } = context;
+  const fork = network === Network.devnet && readForkState(readSettings().devnet.configPath);
+  if (!fork)
+    return runDeployments(
+      binPaths,
+      'deploy',
+      { network, output: outputFolder, typeId: enableTypeId, privkeyFile: context.privkeyFile },
+      privateKey,
+      reserved,
+      true,
+    );
+  // Forked chains need the SDK's copied-input and ancestry checks.
+  if (fs.existsSync(path.join(outputFolder, 'deployments.json')))
+    throw new Error('Use a separate --output directory for fork deployments.');
+  const ckb = new CKB({ network });
   const results: DeployedInterfaceType[] = [];
   for (const bin of binPaths) {
     const result = await deployBinary(outputFolder, bin, privateKey, enableTypeId, ckb, rejectInputsAtOrBeforeBlock);

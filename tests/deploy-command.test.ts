@@ -155,9 +155,9 @@ describe('deploy command Phase 0 guardrails and filtering', () => {
     );
   });
 
-  it('rejects mainnet deployments via existing network validation', async () => {
+  it('redirects mainnet deployments to the reviewed workflow before signing', async () => {
     await expect(deploy({ network: Network.mainnet, target: './', privkey: BUILTIN_KEY, yes: true })).rejects.toThrow(
-      /Mainnet not support yet/,
+      /Mainnet requires offckb contract prepare/,
     );
   });
 

@@ -1,11 +1,13 @@
 const mockDeploy = jest.fn();
 const mockDeposit = jest.fn();
+const mockContractPrepare = jest.fn();
 
 jest.mock('../src/cmd/node', () => ({ startNode: jest.fn(), stopNode: jest.fn() }));
 jest.mock('../src/cmd/accounts', () => ({ accounts: jest.fn() }));
 jest.mock('../src/cmd/clean', () => ({ clean: jest.fn() }));
 jest.mock('../src/cmd/deposit', () => ({ deposit: (...args: unknown[]) => mockDeposit(...args) }));
 jest.mock('../src/cmd/deploy', () => ({ deploy: (...args: unknown[]) => mockDeploy(...args) }));
+jest.mock('../src/cmd/contract', () => ({ contractPrepare: (...args: unknown[]) => mockContractPrepare(...args) }));
 jest.mock('../src/cmd/transfer', () => ({ transfer: jest.fn() }));
 jest.mock('../src/cmd/balance', () => ({ balanceOf: jest.fn() }));
 jest.mock('../src/cmd/udt', () => ({ udtIssue: jest.fn(), udtDestroy: jest.fn() }));
@@ -96,5 +98,45 @@ describe('deploy CLI --only / --exclude options', () => {
     const opt = mockDeploy.mock.calls[0][0] as Record<string, unknown>;
     expect(opt.only).toBeUndefined();
     expect(opt.exclude).toBeUndefined();
+  });
+
+  it('does not carry Testnet, a signing key or confirmation into the next deployment', async () => {
+    const runCli = loadCli();
+    await runCli([
+      'node',
+      'offckb',
+      'deploy',
+      '--network',
+      'testnet',
+      '--privkey-file',
+      'test.key',
+      '--yes',
+      '--only',
+      'one.bc',
+    ]);
+    await runCli(['node', 'offckb', 'deploy', '--target', 'dist']);
+    const options = mockDeploy.mock.calls[1][0];
+    expect(options.network).toBe('devnet');
+    expect(options.privkeyFile).toBeUndefined();
+    expect(options.yes).toBeUndefined();
+    expect(options.only).toBeUndefined();
+  });
+
+  it('keeps prepare options local to one invocation and never calls the signing path', async () => {
+    const runCli = loadCli();
+    const prefix = ['node', 'offckb', 'contract', 'prepare'];
+    await runCli([...prefix, 'upgrade', 'my counter.bc', '--migration', 'old.json', '--plan', 'new.json', '-o', 'out']);
+    await runCli([...prefix, 'deploy', 'new.bc', '--type-id']);
+    expect(mockContractPrepare).toHaveBeenCalledTimes(2);
+    expect(mockContractPrepare.mock.calls[0].slice(0, 3)).toEqual([
+      'upgrade',
+      'my counter.bc',
+      expect.objectContaining({ network: 'devnet', output: 'out', migration: 'old.json', plan: 'new.json' }),
+    ]);
+    const [action, artifact, options, reserved] = mockContractPrepare.mock.calls[1];
+    expect([action, artifact]).toEqual(['deploy', 'new.bc']);
+    expect(options).toEqual({ network: 'devnet', output: './deployment', typeId: true });
+    expect(reserved.has('contract')).toBe(true);
+    expect(mockDeploy).not.toHaveBeenCalled();
   });
 });

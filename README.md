@@ -80,6 +80,7 @@ Commands:
   fiber clean                                   Clean the fiber environment
   create [options] [project-name]               Create a new CKB Smart Contract project in JavaScript.
   deploy [options]                              Deploy contracts to different networks, only supports devnet and testnet
+  contract [command]                            Deploy, review and recover contracts with managed ckb-cli
   debug [options]                               Quickly debug transaction with tx-hash
   system-scripts [options]                      Print/Output system scripts of the CKB blockchain
   clean                                         Clean the devnet data, need to stop running the chain first
@@ -251,6 +252,31 @@ After completing these steps, `npm run test` should pass without mock test failu
 
 ### 3. Deploy Your Contract {#deploy-contract}
 
+Run commands from the project root. Plain Devnet, Testnet and Mainnet share the [managed ckb-cli 2.0.0 plugin](docs/binary-tools.md#ckb-cli) for transaction generation and signing. OffCKB verifies the transaction, submits it and maintains the deployment records. Interactive runs can offer installation. Install once before CI or JSON runs, and reinstall once if an older installation lacks an executable checksum.
+
+```sh
+offckb plugin install ckb-cli --allow devnet-read
+
+# With offckb node running, use the pre-funded Devnet account.
+offckb contract deploy dist/counter.bc --id counter --type-id
+# Rebuild the file, then upgrade the same Type ID.
+offckb contract upgrade counter
+offckb --json contract status counter
+```
+
+The default network is Devnet. The default record directory is `./deployment`. Use the same `--output` directory for subsequent commands. Supply one ELF or `.bc` file up to 500 KiB. Omit `--type-id` for a plain data-hash deployment. Upgrades retain the live code Cell's Type ID and control lock. An unchanged upgrade returns `unchanged` without signing or sending. Use `--id counter` with a new file path after a rename.
+
+For a Testnet shortcut, supply a funded dedicated key with `--privkey-file` or `OFFCKB_PRIVATE_KEY` and confirm the prompt. CI requires `--yes`. Both quick commands reject built-in public Testnet keys and Mainnet. To review the exact fee and inputs before signing, use the [reviewed workflow](#review-and-submit-a-deployment).
+
+```sh
+offckb contract deploy dist/counter.bc --network testnet --id counter --type-id --privkey-file "$TESTNET_KEY_FILE"
+offckb contract upgrade counter --network testnet --privkey-file "$TESTNET_KEY_FILE"
+```
+
+#### Existing projects and directory deployments
+
+The original command keeps its flags, including directory selection and the v4 template's one-step deployment. It uses the same plugin and records on plain Devnet and Testnet. Local forks retain the SDK path and existing input safety checks. Use a separate output directory for forks. The `contract` commands reject local forks.
+
 ```sh
 offckb deploy --network <devnet/testnet> --target <path-to-your-contract-binary-file-or-folder> --output <output-folder-path>
 ```
@@ -273,14 +299,14 @@ offckb deploy --network <devnet/testnet> --target <path-to-your-contract-binary-
 **Built-in dev key warning on Testnet**
 
 - OffCKB checks whether the **resolved private key itself** (from default, `--privkey`, `--privkey-file` or `OFFCKB_PRIVATE_KEY`) belongs to the built-in public development key set — not just how the flag was passed.
-- On `--network testnet`, deploying with a built-in public key prints a prominent security warning: anyone can spend cells or upgrade the Type ID contract controlled by that key. In a **non-interactive environment** (non-TTY, `--json`, or `CI` set), this requires passing `--yes` to explicitly confirm the risk; interactive runs prompt for confirmation unless `--yes` is given. Use a dedicated testnet key via `--privkey` or `--privkey-file` for testnet deployments you intend to keep. Mainnet deployment and existing Mainnet-fork signing rejections are unchanged.
+- On `--network testnet`, deploying with a built-in public key prints a prominent security warning: anyone can spend cells or upgrade the Type ID contract controlled by that key. In a **non-interactive environment** (non-TTY, `--json`, or `CI` set), this requires passing `--yes` to explicitly confirm the risk; interactive runs prompt for confirmation unless `--yes` is given. Use a dedicated testnet key via `--privkey` or `--privkey-file` for testnet deployments you intend to keep. The original command continues to reject Mainnet.
 
 **Migration capacity fields and `scripts.json`**
 
 - `migrations/*.json` `cell_recipes` keep the legacy `occupied_capacity` field (data bytes only, in shannons, **excluding** cell structure overhead). New deployments also record:
   - `min_cell_capacity`: minimum full Cell capacity in shannons as a decimal string, including the capacity field (8 bytes), lock script, optional type script and data (e.g. a secp256k1 lock needs 61 CKB overhead, and adding a Type ID script brings overhead to **126 CKB** before contract data bytes).
   - `cell_capacity`: actual capacity assigned to the deployed output Cell (shannons, decimal string).
-  - Pre-deployment preview shows the estimated minimum full Cell capacity per contract and in total (assuming standard secp256k1 lock + optional Type ID). Post-deployment logs show the exact minimum full Cell capacity, actual output Cell capacity and estimated transaction fee from the built transaction, so you can budget testnet faucet CKB accurately.
+  - Pre-deployment preview shows the estimated minimum full Cell capacity per contract and in total (assuming standard secp256k1 lock + optional Type ID). Use `contract prepare` for the exact minimum, output capacity, change and fee before signing.
 - `scripts.json` entries include `codeHash` and `hashType` as before, plus an optional `dataHash` (the underlying code Cell's data hash, useful when combining `--type-id` deployments with `data2` verification). Partial/selective deployments merge into the target network's existing entries in `scripts.json` instead of wiping other previously deployed contracts on that network.
 
 **Upgradable Scripts with `--type-id`**
@@ -290,9 +316,71 @@ Pass the `--type-id` option if you want your Scripts to be upgradable:
 offckb deploy --type-id --network <devnet/testnet>
 ```
 
-- **Important**: Upgrades are keyed by the contract‘s artifact name.
-  - If you plan to upgrade with `--type-id`, do not rename your contract artifact (e.g. keep `hello-world.bc`).
-  - Renaming it makes the offckb unable to find the previous Type ID info from the `output-folder-path` and will create a new Type ID.
+The original command matches upgrades by artifact basename, including the extension. Preserve that name and the deployment directory. A new basename in an unmanaged project can create a new Type ID. A conflicting name, ambiguous history or missing live Cell stops an upgrade. Directory deployment checks all names and rejects aliases of the same artifact before sending and saves each confirmed result independently. A runtime failure can leave part of a batch deployed.
+
+#### Import existing deployments
+
+```sh
+offckb contract import counter --network testnet --migration "$RECEIPT" --artifact dist/counter.bc
+offckb contract list --network testnet
+offckb contract history counter --network testnet
+```
+
+Use a single legacy `migrations/*.json` receipt or replace `--migration` with `--out-point <tx-hash>:<output-index>`. OffCKB checks the confirmed transaction and live Cell. For a spent plain code Cell, an explicit matching migration can also be imported as unavailable before preparing a reviewed replacement. This exception requires a confirmed canonical receipt and excludes Type ID deployments. A receipt keeps its original export key. A first outpoint import uses the supplied ID for the key. IDs and export keys must fit a single path component (up to 200 UTF-16 code units and 255 UTF-8 bytes). A receipt-only refresh preserves the current artifact binding and TOML. If you omitted `--artifact` on import, use `offckb contract upgrade dist/counter.bc --id counter --network testnet` with the artifact recorded in the legacy TOML. To change that path, reimport with `--artifact` before upgrading. This updates the binding without duplicating history. The directory command refuses to overwrite managed entries. If the old history mixes deployment modes or Type IDs, import the intended live receipt into a fresh output directory and use that directory consistently.
+
+#### Review and submit a deployment
+
+Mainnet requires explicit steps. Rehearse them on Testnet first by changing the network and using a Testnet address and key. Use a trusted, synchronized HTTPS RPC in the selected network's settings. Review and signing require live RPC access. Only a standard secp256k1 single signature with one account controlling both funding and code is supported. Mainnet refuses built-in public accounts.
+
+```sh
+# On the build or review host. Use a new plan file for each transaction.
+offckb contract prepare deploy dist/counter.bc --network mainnet --id counter --type-id \
+  --from "$OWNER_ADDRESS" --plan release.json
+offckb contract review --network mainnet --plan release.json
+
+# On a trusted signing host, review again. Set APPROVED_DIGEST to the checked digest.
+offckb contract review --network mainnet --plan release.json
+offckb contract sign --network mainnet --plan release.json --approve "$APPROVED_DIGEST" \
+  --privkey-file "$SIGNING_KEY_FILE" --signed signature.json
+
+# Only submit broadcasts. Use the project's deployment directory on this host.
+offckb contract submit --network mainnet --plan release.json --approve "$APPROVED_DIGEST" \
+  --signed signature.json
+offckb --json contract status counter --network mainnet
+```
+
+- For upgrades, first register the existing deployment on the submitting host. Use `offckb contract prepare upgrade counter --network mainnet --plan upgrade.json` after rebuilding. An explicit `--migration` can identify the previous Cell during preparation.
+- Check the network, genesis hash, previous Cell, code data hash against the intended build, Type ID, owner, inputs, change, capacity and fee. Obtain the digest from your reviewed output through a trusted channel. The digest covers the unsigned transaction including witnesses and plan metadata. It does not authenticate an approver. The signing and submission commands each verify the plan again. Neither accepts `--yes`.
+- Use a restricted ckb-cli key file containing 64 hex digits without a `0x` prefix. Keep it outside the project and on the signing host. The native tool runs with your OS user permissions. Pass only the plan and detached signature between hosts. Protect both files and pending deployment records from disclosure or modification.
+- `prepare` leaves deployment records and funds untouched. `--json` returns the plan under `plan`, and `--plan` writes it to a new file including the code bytes. Amounts outside the RPC transaction are decimal strings in shannons. A plan reserves no inputs and may become stale.
+
+#### Confirmations and recovery
+
+OffCKB records the signed intent in `deployments.json` and removes the previous export for that key before broadcasting. It exports the new `scripts.json` entry only after verifying the canonical transaction and live Cell. Confirmation counts include the containing block.
+
+| Network | Confirmations | What to do after submission |
+| --- | ---: | --- |
+| Devnet | 1 | The quick command waits for confirmation. |
+| Testnet | 2 | The command waits up to two minutes, then reports a pending transaction. |
+| Mainnet | 24 | A matching node response returns `pending` immediately. Run `contract status` until `usable` is true. |
+
+Run `offckb contract status [id-or-tx-hash] --network <network>` after an interruption, timeout or chain reorganization. It checks all records for the network and repairs exports. `list` and `history` read local state only. Check `deployments-status.json` for availability and the `scripts.json` checksum. A pending or spent Cell, a chain change or a split export must not be used as a dependency. If the export checksum or generation is inconsistent, OffCKB withholds unchecked dependencies until a full pass succeeds for that network. Run status for each network listed in `deployments-status.json` under `unverifiedNetworks`. OffCKB checks both the recorded migration and the file the legacy reader would select. A migration must include a nonnegative integer `occupied_capacity`. The additional minimum and actual capacity fields are optional. Ordinary status checks rebuild missing migrations and bound TOML files. If an existing file conflicts with the verified record, OffCKB leaves it in place for inspection and withholds the export (`export_conflict`). Status still checks other deployments and reports local file conflicts together. Back up the conflicting file, restore the expected version or move it outside the deployment directory, then run status again. The journal records the TOML digest or its absence before submission, so a file edited while a transaction is pending stays intact. Legacy code dependencies use the same confirmation thresholds. OffCKB keeps temporarily unavailable entries for future status checks and restores only matching live Cells with no competing owner.
+
+After resetting Devnet, use a fresh output directory.
+
+- In new v4 projects, set `OFFCKB_DEPLOYMENT_DIR=deployment-devnet-2` in the environment for both deployment and tests. The template's `--output` option overrides the directory for deployment only.
+- For older templates with a hardcoded output path, run `offckb deploy --target dist --network devnet --output deployment-devnet-2 --yes` directly. Add `--type-id` for upgradable scripts. Update the tests to load `../deployment-devnet-2/scripts.json` and exclude the new directory from version control.
+- Refresh `deployment/system-scripts.json` with `offckb system-scripts --output deployment/system-scripts.json` if the chain spec changed.
+
+**Recover a release**
+
+- If the transaction remains unknown or a reorganization removed it, run `offckb contract retry <id> --network <network> --approve <digest>`. This first checks the selected transaction. It can resubmit only the original approved transaction after rechecking inputs, signatures and chain identity. Back up `deployments.json` and its sibling `.offckb-recovery/` together. They contain signed transactions for recovery. Restrict access to both and keep them out of version control. The journal checks the content hash of a stored package before loading it.
+- If status reports `journal_behind`, the status file has newer evidence than the journal. `journal_diverged` indicates different journal contents at the same generation. OffCKB preserves that evidence and withholds dependencies. Restore the matching journal and its private recovery files, then rerun `status`. Use `journalSha256` in the preserved status file to identify the journal. Deleting the newer status file can lose evidence of an outstanding transaction.
+- If a pending release depends on a missing predecessor, or both previously confirmed versions were detached together, run `retry` with the predecessor's ID and approval digest first. OffCKB reserves the inputs of the dependent release and its directly referenced managed parent, including across IDs. A historical parent can be replayed without replacing a newer, independently funded release. Any dependency pointing at the replayed transaction stays withdrawn until status verifies its confirmation and liveness, even when a different ID owns the export. `outstandingReplays` lists unresolved historical transactions, even after the dependent release is retired. Use each replay's own approval digest to retry or recover it. Query `contract status <tx-hash>` to see historical inclusion separately from the current deployment, including a retired first attempt. A hash can return multiple records when the transaction created several code outputs. Retired versions remain in history and cannot become active automatically after a later rollback. Resolving a historical conflict preserves an independent pending submission. History marks the old block inclusion as `superseded` until rechecked. Run `status`, then retry the successor with its own digest if needed.
+- If another transaction spent one of the approved inputs, use `offckb contract recover <id> --network <network> --approve <digest> --conflicting-tx <hash>`. OffCKB requires a distinct canonical transaction with enough confirmations and a matching input. It records the conflict in history, releases the blocked attempt and rechecks any previous version. A timeout or missing transaction alone cannot release the attempt.
+- If a pending or detached release spends an output of a managed parent transaction and another transaction invalidated that parent, add `--ancestor-approve <parent-digest>` to the child's `recover` command. Use the child's digest for `--approve` and the transaction spending the parent's input for `--conflicting-tx`. Both transactions must be absent or rejected. This retires the child only. Recheck the parent with `status` and recover it separately with its own approval if necessary. If the parent is recorded under another ID, recovery works in either order, including a parent that never reached local confirmation. This option covers one direct dependency.
+- For a rolled-back external Type ID upgrade imported into an existing history, use `recover` with the orphaned transaction hash as `--approve` and an independently confirmed conflicting spend. OffCKB checks the imported transaction, the conflict and the predecessor's Type ID and lock. If a competing upgrade spent the predecessor, supply that upgrade as the conflict. After OffCKB verifies its matching live Type ID and lock, the spent predecessor stays unavailable. Use `contract import` with the new outpoint to adopt the replacement explicitly. Orphaned metadata moves out of the active migrations into `orphaned/<tx-hash>/`. A second rollback of the same transaction uses `orphaned/<tx-hash>-2/` to preserve the original archive. A predecessor already owned by another ID stays unavailable. For an `artifact_conflict`, reimport the same receipt under its original ID with a free `--artifact` path. A path conflict does not transfer the on-chain Cell to another ID. You can still retry an approved detached release or predecessor. The conflicting artifact stays unavailable until its binding is valid again.
+- If the transaction was confirmed and the code Cell was subsequently spent, history retains the confirmation and the dependency stays unavailable. Plain code can be deployed again under the same ID. For an external Type ID upgrade, import the live successor under the same ID. OffCKB checks that the old Cell was spent and the Type ID and owner are unchanged.
 
 ### 4. Debug Your Contract {#debug-contract}
 

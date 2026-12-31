@@ -281,6 +281,8 @@ export async function installNativeTool(
     immutableSource &&
     pinnedVersion &&
     existing.version === pinnedVersion &&
+    existing.source.kind === options.sourceKind &&
+    !(tool.command === 'ckb-cli' && options.sourceKind === 'catalog' && !existing.binarySha256) &&
     existing.source.id === sourceId
   ) {
     // Only catalog commands are stable reinstall specs; other sources get
@@ -462,6 +464,9 @@ export async function installNativeTool(
     const record: NativeBinaryRecord = {
       binName,
       version: planned.version,
+      ...(options.sourceKind === 'catalog' && !planned.binaryIsFile
+        ? { binarySha256: crypto.createHash('sha256').update(planned.binary).digest('hex') }
+        : {}),
       path: path.join(nativeDir, binName),
       source: {
         kind: options.sourceKind,

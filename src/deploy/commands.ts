@@ -1,0 +1,208 @@
+import path from 'node:path';
+import { ccc } from '@ckb-ccc/core';
+import { JsonRpcTransformers as rpc } from '@ckb-ccc/core/advanced';
+import { Network } from '../type/base';
+import { logger } from '../util/logger';
+import { normalizePrivKey } from '../util/validator';
+import { deploymentChain, networkOf } from './chain';
+import { withDeployTool } from './ckb-cli';
+import { addressForKey, safeName } from './identity';
+import { findReceipt, prepareContract, PrepareOptions, readReceipt, selectContract, Selection } from './prepare';
+import { assertCurrent, stageImport, publish, refreshEntry } from './release';
+import { deploymentArtifactPath } from './toml';
+import { signPlan } from './sign';
+import { artifactKeys, latest, Workspace, withOutputLock } from './workspace';
+
+function selection(ws: Workspace, action: string, target: string, opt: PrepareOptions, legacy = false): Selection {
+  const network = networkOf(opt.network);
+  const entries = ws.entries(network);
+  const byId = entries.find((e) => e.id === target && !opt.id);
+  const artifact = byId ? byId.file : target;
+  if (!artifact) throw new Error('Specify a built artifact path and --id for this imported contract.');
+  const base = safeName(path.basename(artifact));
+  const file = deploymentArtifactPath(artifact);
+  const explicit = opt.migration ? readReceipt(opt.migration) : undefined;
+  const id = safeName(opt.id ?? byId?.id ?? explicit?.name ?? base);
+  const entry = entries.find((c) => c.id === id);
+  const name = entry?.exportKey ?? explicit?.name ?? base;
+  ws.lookup(network, id, name);
+  ws.assertArtifact(network, id, file);
+  if (!(entry && (opt.id || byId)) && entries.some((c) => c !== entry && (c.exportKey === base || c.id === base)))
+    throw new Error('This artifact belongs to another deployment. Specify its --id.');
+  if (legacy && entry?.managed)
+    throw new Error('Use contract upgrade or contract deploy for managed contract ' + entry.id);
+  if (entry?.pending) throw new Error('Deployment is pending. Run contract status.');
+  if (explicit && action !== 'upgrade') throw new Error('--migration requires prepare upgrade');
+  const known = entry && latest(entry)?.receipt;
+  if (entry && known && !entry.file) {
+    try {
+      ws.snapshotBinding(entry, file);
+    } catch (error) {
+      throw new Error(
+        (error as Error).message + '. Check the legacy record or reimport it with --artifact before upgrading.',
+      );
+    }
+  }
+  if (
+    known &&
+    explicit &&
+    (explicit.name !== name ||
+      explicit.tx_hash !== known.tx_hash ||
+      explicit.index !== known.index ||
+      explicit.type_id !== known.type_id ||
+      explicit.data_hash !== known.data_hash)
+  )
+    throw new Error('Selected migration conflicts with the current version.');
+  // A conflict can orphan a formerly confirmed first release. Its legacy
+  // migration remains historical and cannot select the next deployment.
+  const prior = known ?? explicit ?? (entry ? undefined : findReceipt('inspect', name, { network, output: ws.root }));
+  if (!prior && ws.scripts[network][name])
+    throw new Error('Export key already exists without a matching receipt. Import it first.');
+  if (legacy && opt.typeId && prior?.type_id) action = 'upgrade';
+  if (legacy && opt.typeId && !prior && entries.some((c) => c.managed))
+    throw new Error(
+      'Unrecognized Type ID target in a managed project. Use contract deploy --type-id for a new contract.',
+    );
+  if (action === 'deploy' && prior?.type_id)
+    throw new Error('This name belongs to a Type ID. Use contract upgrade or choose a new name.');
+  if (action === 'deploy' && prior && opt.typeId)
+    throw new Error('A plain deployment already uses this name. Choose a new artifact name for a new Type ID.');
+  if (action === 'upgrade' && !prior?.type_id) throw new Error('Upgrade requires an existing Type ID migration.');
+  return selectContract(
+    action,
+    artifact,
+    { ...opt, id },
+    { name, receipt: action === 'upgrade' ? prior : undefined, legacy },
+  );
+}
+
+export async function preview(action: string, artifact: string, opt: PrepareOptions, reserved: ReadonlySet<string>) {
+  const ws = new Workspace(path.resolve(opt.output ?? 'deployment'));
+  const selected = selection(ws, action, artifact, opt);
+  return withDeployTool(
+    reserved,
+    async (tool) => {
+      assertCurrent(ws.lookup(tool.network, selected.id, selected.name), tool, !selected.typeId);
+      return prepareContract(tool, selected);
+    },
+    networkOf(opt.network),
+  );
+}
+
+export async function runDeployments(
+  targets: string[],
+  action: string,
+  options: PrepareOptions & { privkeyFile?: string | null },
+  key: string,
+  reserved: ReadonlySet<string>,
+  legacy = false,
+) {
+  const network = networkOf(options.network);
+  if (network === Network.mainnet) throw new Error('Mainnet requires prepare, review, sign and submit.');
+  const raw = normalizePrivKey(key);
+  const from = await addressForKey(network, raw);
+  const signingKey =
+    options.privkeyFile && /^[0-9a-fA-F]{64}$/.test(key) ? { file: path.resolve(options.privkeyFile) } : { raw };
+  return withOutputLock(options.output ?? 'deployment', async (ws) => {
+    // Resolve the entire batch and its ownership before the first broadcast.
+    const selected = targets.map((t) => selection(ws, action, t, { ...options, from }, legacy));
+    const names = new Set<string>();
+    const artifacts = new Set<string>();
+    for (const item of selected) {
+      const id = ws.nameKey(item.id);
+      const key = ws.nameKey(item.name);
+      if (names.has(id) || names.has(key)) throw new Error('Duplicate deployment target');
+      names.add(id);
+      names.add(key);
+      for (const key of artifactKeys(item.file)) {
+        if (artifacts.has(key)) throw new Error('Duplicate deployment artifact: ' + item.file);
+        artifacts.add(key);
+      }
+    }
+    const chain = await deploymentChain(network);
+    const imports = new Map<Selection, Awaited<ReturnType<typeof stageImport>>>();
+    for (const item of selected) {
+      const entry = ws.lookup(network, item.id, item.name);
+      let owner;
+      if (entry) {
+        await refreshEntry(ws, chain, entry);
+        ws.save();
+        assertCurrent(entry, chain, !item.typeId);
+        owner = latest(entry)?.lock;
+      } else {
+        const prior = item.receipt ?? findReceipt('inspect', item.name, { network, output: ws.root });
+        if (prior) {
+          const staged = await stageImport(
+            ws,
+            chain,
+            item.id,
+            prior,
+            { txHash: prior.tx_hash, index: prior.index },
+            item.file,
+            item.name,
+            !legacy,
+            !item.typeId,
+          );
+          owner = staged.version.lock;
+          const receipt = staged.version.receipt;
+          if (
+            [...imports.values()].some(
+              ({ version: { receipt: r } }) =>
+                (r.tx_hash === receipt.tx_hash && r.index === receipt.index) ||
+                (r.type_id && r.type_id === receipt.type_id),
+            )
+          )
+            throw new Error('Duplicate deployment Cell or Type ID in batch.');
+          imports.set(item, staged);
+        }
+      }
+      if (item.receipt && !owner)
+        throw new Error(
+          'No active deployment for ' + item.id + '. Run offckb contract import with the matching receipt first.',
+        );
+      if (item.receipt && owner && new ccc.Address(rpc.scriptTo(owner), 'ckt').toString() !== from)
+        throw new Error('The selected account does not control ' + item.name);
+    }
+    for (const item of selected) ws.preflightExport(network, item.name);
+    const releases = [];
+    for (const item of selected) {
+      const result = await withDeployTool(
+        reserved,
+        async (tool) => {
+          const plan = await prepareContract(tool, item);
+          if (plan.status === 'unchanged') {
+            return { id: item.id, status: plan.status, txHash: plan.previous?.outPoint.tx_hash };
+          }
+          logger.info(
+            'Prepared ' +
+              plan.name +
+              ' on ' +
+              network +
+              ' · ' +
+              plan.outputCapacity +
+              ' shannons · fee ' +
+              plan.fee +
+              ' shannons',
+          );
+          const signature = await signPlan(tool, plan, signingKey);
+          return { plan, signature };
+        },
+        chain,
+      );
+      // Adopt only the item that finished preparation and any required signing.
+      // Failed and unattempted siblings keep their original legacy records.
+      const adopted = imports.get(item)?.commit();
+      if (!result.plan) {
+        const entry = adopted ?? ws.lookup(network, item.id, item.name)!;
+        if (entry.file !== item.file || (!legacy && !entry.managed)) {
+          if (!legacy) entry.managed = true;
+          ws.rebind(entry, item.file);
+        }
+      }
+      const release = result.plan ? await publish(ws, chain, result.plan, result.signature, !legacy) : result;
+      releases.push(release);
+      logger.info(item.name + ' ' + release.status + ' ' + release.txHash);
+    }
+    return { network, releases };
+  });
+}

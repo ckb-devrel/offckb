@@ -7,28 +7,29 @@
  *
  * Fixed parameters:
  * - target: dist/ (where all built contracts are located)
- * - output: deployment/ (where deployment artifacts are saved)
+ * - output defaults to deployment/ and follows OFFCKB_DEPLOYMENT_DIR or --output
  *
  * Command line arguments accepted:
- * - --network: Network to deploy to (devnet, testnet, mainnet) - defaults to devnet
- * - --privkey: Private key for deployment - defaults to offckb's deployer account
+ * - --network: Network to deploy to (devnet, testnet) - defaults to devnet
+ * - --privkey-file: Path to a dedicated test key
  * - --type-id: Whether to use upgradable type id - defaults to false
  * - --yes, -y: Skip confirmation prompt and deploy immediately - defaults to false
  *
  * Usage:
  *   pnpm run deploy
  *   pnpm run deploy --network testnet
- *   pnpm run deploy --network testnet --privkey 0x...
+ *   pnpm run deploy --network testnet --privkey-file /path/to/test.key
  *   pnpm run deploy --network testnet --type-id
  *   pnpm run deploy --yes
  */
 
 import { spawn } from 'child_process';
+import { parseArgs } from 'node:util';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
 import path from 'path';
 
-function parseArgs() {
+function parseDeployArgs() {
   let args = process.argv.slice(2);
 
   // Skip the first argument if it's "--" (npm/pnpm script separator)
@@ -36,42 +37,36 @@ function parseArgs() {
     args = args.slice(1);
   }
 
-  const parsed = {
-    network: 'devnet',
-    privkey: null,
-    typeId: false,
-    yes: false,
-  };
-
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i];
-
-    if (arg === '--network' && i + 1 < args.length) {
-      parsed.network = args[i + 1];
-      i++; // Skip next argument since we consumed it
-    } else if (arg === '--privkey' && i + 1 < args.length) {
-      parsed.privkey = args[i + 1];
-      i++; // Skip next argument since we consumed it
-    } else if (arg === '--type-id' || arg === '-t') {
-      parsed.typeId = true;
-    } else if (arg === '--yes' || arg === '-y') {
-      parsed.yes = true;
-    }
-  }
-
-  return parsed;
+  const { values } = parseArgs({
+    args,
+    options: {
+      network: { type: 'string', default: 'devnet' },
+      output: { type: 'string', short: 'o' },
+      privkey: { type: 'string' },
+      'privkey-file': { type: 'string' },
+      'type-id': { type: 'boolean', short: 't' },
+      yes: { type: 'boolean', short: 'y' },
+    },
+  });
+  if (!['devnet', 'testnet'].includes(values.network)) throw new Error('Use offckb contract prepare for Mainnet.');
+  if (values.privkey && values['privkey-file']) throw new Error('Specify only one key source.');
+  return values;
 }
 
 function main() {
   // Fixed parameters for the template project
   const TARGET = 'dist';
-  const OUTPUT = 'deployment';
 
   // Parse command line arguments
-  const options = parseArgs();
+  const options = parseDeployArgs();
   const NETWORK = options.network;
+  const OUTPUT = options.output ?? (process.env.OFFCKB_DEPLOYMENT_DIR || 'deployment');
+  if (!OUTPUT.trim() || OUTPUT.startsWith('-')) throw new Error('Expected a deployment directory.');
+  // cmd.exe handles Windows npm shims. Keep shell syntax out of its arguments.
+  if (process.platform === 'win32' && !/^[a-zA-Z0-9._/\\:-]+$/.test(OUTPUT))
+    throw new Error('Use a simple output path on Windows, for example deployment-devnet-2.');
   const PRIVKEY = options.privkey;
-  const TYPE_ID = options.typeId;
+  const TYPE_ID = options['type-id'];
   const YES = options.yes;
 
   // Validate that dist directory exists
@@ -110,8 +105,17 @@ function main() {
     args.push('--type-id');
   }
 
-  if (PRIVKEY) {
-    args.push('--privkey', PRIVKEY);
+  const env = { ...process.env };
+  if (PRIVKEY) env.OFFCKB_PRIVATE_KEY = PRIVKEY;
+  if (options['privkey-file']) {
+    // Windows npm shims require cmd.exe. Only validated arguments reach the shell.
+    if (process.platform === 'win32') {
+      const key = fs.readFileSync(options['privkey-file'], 'utf8').trim();
+      if (!key) throw new Error('Empty private key file.');
+      env.OFFCKB_PRIVATE_KEY = key;
+    } else {
+      args.push('--privkey-file', options['privkey-file']);
+    }
   }
 
   if (YES) {
@@ -122,14 +126,15 @@ function main() {
   const offckbCmd = 'offckb';
 
   console.log(`🚀 Deploying contracts...`);
-  console.log(`💻 Running: ${offckbCmd} ${args.join(' ')}`);
+
   console.log(`🖥️  Platform: ${process.platform}`);
   console.log('');
 
   // Execute the deploy command
   const deployProcess = spawn(offckbCmd, args, {
     stdio: 'inherit',
-    shell: true,
+    shell: process.platform === 'win32',
+    env,
   });
 
   deployProcess.on('close', (code) => {
@@ -141,20 +146,20 @@ function main() {
       console.log(`📁 Deployment artifacts saved to: ${OUTPUT}/`);
       console.log('');
       console.log('💡 Next steps:');
-      console.log('   - Check the deployment artifacts in the deployment/ folder');
+      console.log(`   - Check the deployment artifacts in ${OUTPUT}/`);
       console.log('   - Run your tests to use the deployed contract scripts');
       process.exit(0);
     } else {
       console.error('');
       console.error('❌ Deployment failed.');
       console.error(`   Exit code: ${code}`);
-      process.exit(code);
+      process.exit(code ?? 1);
     }
   });
 
   deployProcess.on('error', (error) => {
     console.error('❌ Error running deploy command:', error.message);
-    console.error(`💻 Command: ${offckbCmd} ${args.join(' ')}`);
+
     console.error('');
     console.error('💡 Troubleshooting:');
     console.error('   1. Make sure offckb is installed:');

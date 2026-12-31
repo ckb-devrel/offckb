@@ -113,22 +113,31 @@ export function getMigrationFolderPath(baseFolder: string, scriptName: string, n
   return path.resolve(baseFolder, `${network}/${scriptName}/migrations`);
 }
 
-export function getNewestMigrationFile(folderPath: string): string | null {
-  if (!fs.existsSync(folderPath) || !fs.lstatSync(folderPath).isDirectory()) {
-    return null;
-  }
-  const files = fs
-    .readdirSync(folderPath)
-    .filter((file) => file.endsWith('.json')) // Ensure only JSON files are considered
-    .sort((a, b) => {
-      // Extract the timestamp part of the filename and compare them
-      const timestampA = a.split('.json')[0];
-      const timestampB = b.split('.json')[0];
-      return timestampA.localeCompare(timestampB);
-    });
+export function compareMigrationFiles(a: string, b: string) {
+  return path.basename(a).split('.json')[0].localeCompare(path.basename(b).split('.json')[0]);
+}
 
-  // Return the full path of the newest file (last in sorted array) or undefined if no files
-  return files.length > 0 ? path.join(folderPath, files[files.length - 1]) : null;
+// Legacy filenames are local wall-clock labels. Parse in UTC solely for
+// ordering and arithmetic, and reject dates that JavaScript would normalize.
+export function migrationTimestamp(name: string) {
+  const parts = /^(\d{4}-\d{2}-\d{2})-(\d\d)(\d\d)(\d\d)\.json$/.exec(name);
+  if (!parts) return undefined;
+  const iso = parts[1] + 'T' + parts[2] + ':' + parts[3] + ':' + parts[4] + '.000Z';
+  const time = Date.parse(iso);
+  return Number.isFinite(time) && new Date(time).toISOString() === iso ? time : undefined;
+}
+
+export function migrationFiles(folderPath: string) {
+  if (!fs.existsSync(folderPath) || !fs.lstatSync(folderPath).isDirectory()) return [];
+  return fs
+    .readdirSync(folderPath)
+    .filter((file) => file.endsWith('.json'))
+    .sort(compareMigrationFiles);
+}
+
+export function getNewestMigrationFile(folderPath: string): string | null {
+  const newest = migrationFiles(folderPath).at(-1);
+  return newest ? path.join(folderPath, newest) : null;
 }
 
 export function deploymentRecipeToJson(recipe: DeploymentRecipe): MigrationJson {

@@ -89,6 +89,7 @@ echo "Installing local package globally: $PACKAGE_FILE"
 npm install -g "$PACKAGE_FILE"
 
 echo "✓ Local offckb CLI installed globally"
+offckb plugin install ckb-cli --allow devnet-read
 
 # Create test project with non-interactive mode
 echo ""
