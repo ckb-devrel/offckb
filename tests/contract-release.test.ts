@@ -370,6 +370,38 @@ it('identifies the selected network and directory for an empty local list', asyn
   );
 });
 
+it.each(['split_export', 'journal_behind', 'journal_diverged'])(
+  'shows %s guidance for an empty local inventory without modifying the workspace',
+  async (reason) => {
+    const ws = new Workspace(root);
+    if (reason === 'split_export') {
+      ws.journal.unverified = { testnet: {} };
+      fs.writeFileSync(ws.file('deployments.json'), JSON.stringify(ws.journal));
+    } else {
+      fs.writeFileSync(
+        ws.file('deployments-status.json'),
+        JSON.stringify({
+          generation: reason === 'journal_behind' ? 1 : 0,
+          journalSha256: 'ab'.repeat(32),
+        }),
+      );
+    }
+    const before = fs.readdirSync(root);
+    await contractRecords('list', undefined, { network: 'testnet', output: root });
+    const lines = jest.mocked(logger.info).mock.calls.at(-1)![0];
+    expect(lines).toEqual(expect.arrayContaining([expect.stringContaining(reason)]));
+    expect(lines).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining(
+          reason === 'split_export' ? 'contract status --network testnet' : 'restore the matching deployments.json',
+        ),
+      ]),
+    );
+    expect(lines).not.toEqual(expect.arrayContaining([expect.stringContaining('import')]));
+    expect(fs.readdirSync(root)).toEqual(before);
+  },
+);
+
 it('guides directory users to the matching managed command before any RPC or broadcast', async () => {
   const { chain, plan, state, signature } = await fixture();
   await publish(new Workspace(root), chain, plan, signature, true);
@@ -389,9 +421,10 @@ it('reports the receipt at warning level only after the transaction confirms', a
   expect(logger.warn).toHaveBeenLastCalledWith(expect.stringContaining(`counter pending ${plan.txHash}.`));
   state.committed = state.spent = true;
   const [spent] = await reconcile(ws, chain);
-  reportDeployment(spent, root);
+  const output = path.join(root, 'release $USER $(date)');
+  reportDeployment(spent, output);
   expect(logger.warn).toHaveBeenLastCalledWith(
-    `Confirmed counter ${plan.txHash}. Dependency unavailable (cell_spent). Run offckb contract status --network testnet --output ${JSON.stringify(root)}.`,
+    `Confirmed counter ${plan.txHash}. Dependency unavailable (cell_spent). Run offckb contract status --network testnet --output <directory>.\nOutput directory: ${output}`,
   );
 });
 

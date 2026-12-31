@@ -18,6 +18,11 @@ describe('resolvePrivateKey', () => {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
+  it.each(['', '   '])('never falls back when --privkey-file is blank (%j)', (privkeyFile) => {
+    process.env.OFFCKB_PRIVATE_KEY = '0xconfigured';
+    expect(() => resolvePrivateKey({ privkeyFile }, '0xdefault')).toThrow('non-empty --privkey-file');
+  });
+
   it('supports OFFCKB_PRIVATE_KEY and rejects ambiguous sources', () => {
     process.env.OFFCKB_PRIVATE_KEY = '0xabcd';
     expect(resolvePrivateKey({})).toBe('0xabcd');

@@ -269,8 +269,8 @@ The default network is Devnet. The default record directory is `./deployment`. U
 For a Testnet shortcut, supply a funded dedicated key with `--privkey-file` or `OFFCKB_PRIVATE_KEY` and confirm the prompt. CI requires `--yes`. Both quick commands reject built-in public Testnet keys and Mainnet. To review the exact fee and inputs before signing, use the [reviewed workflow](#review-and-submit-a-deployment).
 
 ```sh
-offckb contract deploy dist/counter.bc --network testnet --id counter --type-id --privkey-file "$TESTNET_KEY_FILE"
-offckb contract upgrade counter --network testnet --privkey-file "$TESTNET_KEY_FILE"
+offckb contract deploy dist/counter.bc --network testnet --id counter --type-id --privkey-file "${TESTNET_KEY_FILE:?Set TESTNET_KEY_FILE to a dedicated Testnet key file}"
+offckb contract upgrade counter --network testnet --privkey-file "${TESTNET_KEY_FILE:?Set TESTNET_KEY_FILE to a dedicated Testnet key file}"
 ```
 
 #### Switching a project from Devnet to Testnet
@@ -279,13 +279,13 @@ Run `offckb balance "$TESTNET_ADDRESS" --network testnet --no-udt` for the addre
 
 Keep the same output directory and deploy once on Testnet before upgrading there. Each network has its own history and Type IDs. Use `offckb deploy` for a directory or the v4 deploy script. Use `contract deploy` for a single file with a stable ID. Update managed entries individually and exclude them from directory runs.
 
-The first directory deployment below requires **no managed Testnet entries** in the selected output directory. If you already ran the single-file example above, even `--only` cannot create a new Type ID there. Use `offckb contract deploy build/release/beta --network testnet --type-id --privkey-file "$TESTNET_KEY_FILE"` for each new contract and `contract upgrade` for subsequent versions. The directory command can still upgrade its own existing Type IDs until you adopt them with `contract`.
+The first directory deployment below requires **no managed Testnet entries** in the selected output directory. If you already ran the single-file example above, even `--only` cannot create a new Type ID there. Use `offckb contract deploy build/release/beta --network testnet --type-id --privkey-file "${TESTNET_KEY_FILE:?Set TESTNET_KEY_FILE to a dedicated Testnet key file}"` for each new contract and `contract upgrade` for subsequent versions. The directory command can still upgrade its own existing Type IDs until you adopt them with `contract`.
 
 ```sh
 # Rust ELF files in an existing project. Use --type-id from the first deployment.
-offckb deploy --target build/release --network testnet --type-id --privkey-file "$TESTNET_KEY_FILE"
+offckb deploy --target build/release --network testnet --type-id --privkey-file "${TESTNET_KEY_FILE:?Set TESTNET_KEY_FILE to a dedicated Testnet key file}"
 # After rebuilding only beta
-offckb deploy --target build/release --only beta --network testnet --type-id --privkey-file "$TESTNET_KEY_FILE"
+offckb deploy --target build/release --only beta --network testnet --type-id --privkey-file "${TESTNET_KEY_FILE:?Set TESTNET_KEY_FILE to a dedicated Testnet key file}"
 offckb contract list --network testnet
 offckb contract status --network testnet
 offckb contract status beta --network testnet

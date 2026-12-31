@@ -383,23 +383,20 @@ try {
     for (const [name, data] of Object.entries(files)) fs.writeFileSync(path.join(app, 'dist', name), data);
     const key = path.join(project, 'test.key');
     const runTemplate = (...extra) =>
-      promisify(execFile)(
-        process.execPath,
-        ['deploy.mjs', '--', '--network', 'devnet', '--yes', '--privkey-file', key, ...extra],
-        {
-          cwd: app,
-          env: {
-            ...env,
-            PATH: app + path.delimiter + env.PATH,
-            LOCAL_NODE: process.execPath,
-            LOCAL_CLI: cli,
-            OFFCKB_DEPLOYMENT_DIR: '',
-          },
-          timeout: 120000,
+      promisify(execFile)(process.execPath, ['deploy.mjs', '--', '--network', 'devnet', '--yes', ...extra], {
+        cwd: app,
+        env: {
+          ...env,
+          PATH: app + path.delimiter + env.PATH,
+          LOCAL_NODE: process.execPath,
+          LOCAL_CLI: cli,
+          OFFCKB_DEPLOYMENT_DIR: '',
         },
-      );
+        timeout: 120000,
+      });
+    await assert.rejects(runTemplate('--privkey-file', ''), /non-empty --privkey-file/);
     await assert.rejects(runTemplate('--output', ''), /Expected a deployment directory/);
-    const { stdout, stderr } = await runTemplate('--output', 'deployment-devnet-2');
+    const { stdout, stderr } = await runTemplate('--privkey-file', key, '--output', 'deployment-devnet-2');
     assert(!(stdout + stderr).includes(read(key).trim()));
     assert(!fs.existsSync(path.join(app, 'deployment')));
     const scripts = json(path.join(app, 'deployment-devnet-2', 'scripts.json')).devnet;
@@ -410,7 +407,7 @@ try {
       assert(stdout.includes(`scripts.devnet[${JSON.stringify(name)}]`));
     }
     fs.rmSync(path.join(app, 'dist', 'second.bc'));
-    await runTemplate();
+    await runTemplate('--privkey-file', key);
     assert.equal(
       json(path.join(app, 'deployment', 'scripts.json')).devnet['first.bc'].dataHash,
       ccc.hashCkb(files['first.bc']),

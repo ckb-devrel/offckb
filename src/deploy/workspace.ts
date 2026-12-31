@@ -305,18 +305,23 @@ export class Workspace {
     }
     this.needsQuarantine = mismatch && this.splitExport;
   }
+  private get restoreHint() {
+    if (!this.conflictingStatus) return undefined;
+    const { reason, generation } = this.conflictingStatus;
+    return `${reason}: restore the matching deployments.json generation ${generation} and its recovery files before running contract status.`;
+  }
+  recoveryHint(network: Network) {
+    if (this.restoreHint) return this.restoreHint;
+    if (this.repairing(network))
+      return `split_export: run offckb contract status --network ${network} with the same --output to reconcile exports.`;
+  }
   quarantine() {
     if (this.conflictingStatus) {
-      const { generation, backup, reason } = this.conflictingStatus;
+      const { backup } = this.conflictingStatus;
       const dir = folder(this.root, '.offckb-recovery');
       atomic(path.join(dir, backup), JSON.stringify(this.journal.unverified));
       atomic(this.file('scripts.json'), JSON.stringify(this.scripts, null, 2));
-      throw new Error(
-        reason +
-          ': restore the matching deployments.json generation ' +
-          generation +
-          ' and its recovery files before running contract status. The original status file was preserved.',
-      );
+      throw new Error(this.restoreHint + ' The original status file was preserved.');
     }
     if (this.needsQuarantine) this.save();
   }

@@ -9,7 +9,7 @@ import { deploymentChain, networkOf } from './chain';
 import { withDeployTool } from './ckb-cli';
 import { addressForKey, safeName } from './identity';
 import { findReceipt, prepareContract, PrepareOptions, readReceipt, selectContract, Selection } from './prepare';
-import { assertCurrent, stageImport, publish, refreshEntry } from './release';
+import { assertCurrent, stageImport, publish, refreshEntry, statusHint } from './release';
 import { deploymentArtifactPath } from './toml';
 import { signPlan } from './sign';
 import { artifactKeys, latest, Workspace, withOutputLock } from './workspace';
@@ -220,7 +220,7 @@ export function reportDeployment(release: ReturnType<Workspace['summary']>, outp
         ? `Confirmed ${id} ${txHash}`
         : `${id} ${status} ${txHash}`;
     logger.warn(
-      `${receipt}. Dependency unavailable (${release.reason ?? release.status}). Run offckb contract status --network ${network} --output ${JSON.stringify(output)}.`,
+      `${receipt}. Dependency unavailable (${release.reason ?? release.status}). ${statusHint(network, output)}`,
     );
     return;
   }

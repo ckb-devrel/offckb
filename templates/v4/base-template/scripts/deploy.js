@@ -48,6 +48,8 @@ function parseDeployArgs() {
     },
   });
   if (!['devnet', 'testnet'].includes(values.network)) throw new Error('Use offckb contract prepare for Mainnet.');
+  if (values['privkey-file'] !== undefined && !values['privkey-file'].trim())
+    throw new Error('Expected a non-empty --privkey-file path.');
   if (values.privkey && values['privkey-file']) throw new Error('Specify only one key source.');
   return values;
 }

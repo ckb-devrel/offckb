@@ -21,6 +21,7 @@ import {
   retryRelease,
   recoverConflict,
   historicalStatus,
+  statusHint,
 } from '../deploy/release';
 import { withOutputLock, Workspace } from '../deploy/workspace';
 
@@ -119,7 +120,7 @@ export async function contractPackage(action: string, options: Options, reserved
     );
     if (release.status === 'pending') {
       logger.info(
-        `Submitted ${release.txHash}. Run offckb contract status --network ${network} --output ${JSON.stringify(options.output)} to check for ${CONFIRMATIONS[network]} confirmations.`,
+        `Submitted ${release.txHash}. Check for ${CONFIRMATIONS[network]} confirmations. ${statusHint(network, options.output!)}`,
       );
     } else reportDeployment(release, options.output!);
     logger.result({ command: 'contract.submit', network, release });
@@ -154,6 +155,7 @@ function showOverview(
   network: Network,
   output: string,
   records: ReturnType<Workspace['summary']>[],
+  recovery?: string,
 ) {
   // A local journal can come from another machine. Keep control characters out of the terminal.
   const text = (value: string) => JSON.stringify(String(value)).slice(1, -1);
@@ -161,7 +163,7 @@ function showOverview(
   const lines = [
     `${network} · ${source} · ${records.length} contract${records.length === 1 ? '' : 's'} · ${path.resolve(output)}`,
   ];
-  if (!records.length)
+  if (!records.length && !recovery)
     lines.push('No registered contracts. Check --network and --output, or import an existing deployment.');
   for (const r of records) {
     const key = r.exportKey === r.id ? '' : ` → ${JSON.stringify(r.exportKey)}`;
@@ -177,7 +179,8 @@ function showOverview(
     if (action === 'status' && r.usable && r.lastConfirmed?.type_id)
       lines.push(`  Type ID: ${text(r.lastConfirmed.type_id)}`);
   }
-  if (records.length) {
+  if (recovery) lines.push(recovery);
+  else if (records.length) {
     lines.push(
       action === 'list'
         ? 'Run contract status with the same network and output directory to verify dependencies.'
@@ -201,7 +204,7 @@ export async function contractRecords(action: string, id: string | undefined, op
       }));
     if (id && !records.length) throw new Error('Unknown contract ID.');
     if (!logger.isJsonMode()) {
-      if (action === 'list') showOverview(action, network, output, records);
+      if (action === 'list') showOverview(action, network, output, records, ws.recoveryHint(network));
       else logger.info(JSON.stringify(records, null, 2));
     }
     logger.result({ command: 'contract.' + action, network, records, splitExport: ws.splitExport });

@@ -956,6 +956,11 @@ export async function historicalStatus(ws: Workspace, chain: DeployChain, hash: 
   return records;
 }
 
+export function statusHint(network: Network, output: string) {
+  // A path displayed for reference is not a quoted shell argument.
+  return `Run offckb contract status --network ${network} --output <directory>.\nOutput directory: ${output}`;
+}
+
 export async function publish(
   ws: Workspace,
   chain: DeployChain,
@@ -1046,13 +1051,5 @@ export async function publish(
   } catch (e) {
     logger.warn('Confirmation was interrupted: ' + (e as Error).message);
   }
-  throw new Error(
-    'Deployment pending ' +
-      plan.txHash +
-      '. Run offckb contract status --network ' +
-      chain.network +
-      ' --output ' +
-      ws.root +
-      ' before retrying.',
-  );
+  throw new Error(`Deployment pending ${plan.txHash}. Check before retrying. ${statusHint(chain.network, ws.root)}`);
 }

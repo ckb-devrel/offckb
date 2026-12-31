@@ -19,8 +19,8 @@ offckb plugin install ckb-cli --allow devnet-read
 {{PACKAGE_MANAGER}} run deploy
 
 # Use a funded dedicated Testnet account. Keep the key outside the project.
-DEPLOY_DIR="${OFFCKB_DEPLOYMENT_DIR:-deployment}"
-{{PACKAGE_MANAGER}} run deploy -- --network testnet --privkey-file "$TESTNET_KEY_FILE" --output "$DEPLOY_DIR"
+DEPLOY_DIR="${DEPLOY_DIR:-${OFFCKB_DEPLOYMENT_DIR:-deployment}}"
+{{PACKAGE_MANAGER}} run deploy -- --network testnet --privkey-file "${TESTNET_KEY_FILE:?Set TESTNET_KEY_FILE to a dedicated Testnet key file}" --output "$DEPLOY_DIR"
 offckb contract list --network testnet --output "$DEPLOY_DIR"
 offckb contract status --network testnet --output "$DEPLOY_DIR"
 ```
