@@ -77,6 +77,13 @@ const worker = `
      return req;
    };
  }
+ if(process.env.FAIL_LOCK_RELEASE){
+   const fs=require('node:fs'),unlink=fs.unlinkSync;
+   fs.unlinkSync=function(file){
+     if(String(file).endsWith('.offckb-deploy.lock')) throw Error('simulated lock failure');
+     return unlink(file);
+   };
+ }
  const bundle = require(${JSON.stringify(cli)});
  bundle.Request.transport = async url => {
   if (url !== ${JSON.stringify(asset.url)}) throw Error('Unexpected download');
@@ -337,6 +344,19 @@ try {
   );
   assert.equal(next.counts.deployed, 1);
   assert.equal(next.releases[0].id, 'widget');
+  env.FAIL_LOCK_RELEASE = 'yes';
+  await assert.rejects(
+    invoke('--json', 'deploy', '--target', 'template.bc', '--type-id', '--yes', ...options),
+    (error) => {
+      const result = JSON.parse(error.stderr.trim().split('\n').at(-1));
+      assert.equal(result.ok, false);
+      assert.equal(result.details.counts.unchanged, 1);
+      assert.equal(result.details.releases[0].txHash, next.releases[0].txHash);
+      assert.match(result.details.cleanupErrors[0], /simulated lock failure/);
+      return error.code === 1;
+    },
+  );
+  delete env.FAIL_LOCK_RELEASE;
   const checked = await contract('status', 'widget', ...options);
   assert.equal(checked.records[0].script.codeHash, simple.releases[0].lastConfirmed.type_id);
   assert.equal((await contract('upgrade', 'widget', ...options)).releases[0].status, 'unchanged');

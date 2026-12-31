@@ -198,6 +198,25 @@ describe('deploy command Phase 0 guardrails and filtering', () => {
     expect(logger.result).not.toHaveBeenCalled();
   });
 
+  it('explains a missing managed binding before continuing in plain mode', async () => {
+    setTty(true);
+    const output = path.join(tmpDir, 'records');
+    fs.mkdirSync(output);
+    fs.writeFileSync(
+      path.join(output, 'deployments.json'),
+      JSON.stringify({
+        schema: 1,
+        generation: 0,
+        contracts: [{ id: 'old', network: 'devnet', managed: true, exportKey: 'old.bc', file: '', versions: [] }],
+      }),
+    );
+    fs.writeFileSync(path.join(tmpDir, 'new.bc'), 'new');
+    await deploy({ network: Network.devnet, target: tmpDir, output });
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('missing or unbound'));
+    expect(mockConfirm).toHaveBeenCalledTimes(1);
+    expect(mockDeployBinaries.mock.calls[0][3]).toBe(false);
+  });
+
   it('offers upgrades with an empty migration directory', async () => {
     setTty(true);
     const output = path.join(tmpDir, 'records');

@@ -37,7 +37,13 @@ function managedDirectoryError(ws: Workspace, owner: RecordEntry, typeId = false
   );
 }
 
-function selection(ws: Workspace, action: string, target: string, opt: PrepareOptions, legacy = false): Selection {
+function selection(
+  ws: Workspace,
+  action: string,
+  target: string,
+  opt: PrepareOptions & { firstOnly?: boolean },
+  legacy = false,
+): Selection {
   const network = networkOf(opt.network);
   const entries = ws.entries(network);
   const byId = !legacy ? entries.find((e) => e.id === target && !opt.id) : undefined;
@@ -104,7 +110,7 @@ function selection(ws: Workspace, action: string, target: string, opt: PrepareOp
   if (!prior && ws.scripts[network][name])
     throw new Error('Export key already exists without a matching receipt. Import it first.');
   if (legacy && prior) {
-    checkDirectoryMode(name, !!prior.type_id, !!opt.typeId);
+    checkDirectoryMode(name, !!prior.type_id, !!opt.typeId, opt.firstOnly);
     if (prior.type_id) action = 'upgrade';
   }
   if (legacy && opt.typeId && !prior && missingManagedBuild(entries))
@@ -152,7 +158,14 @@ export async function runDeployments(
   const from = await addressForKey(network, raw);
   const signingKey =
     options.privkeyFile && /^[0-9a-fA-F]{64}$/.test(key) ? { file: path.resolve(options.privkeyFile) } : { raw };
-  return withOutputLock(options.output ?? 'deployment', async (ws) => {
+  const releases: BatchRelease[] = [];
+  const cleanupFailure = (cleanupErrors: string[]) =>
+    new BatchFailure(new Error('Deployment finished but output lock cleanup failed. ' + cleanupErrors.join(' ')), {
+      network,
+      cleanupErrors,
+      ...batchResult(releases, options.skipped ?? 0),
+    });
+  const execute = async (ws: Workspace) => {
     // Resolve the entire batch and its ownership before the first broadcast.
     const selected = targets.map((t) => selection(ws, action, t, { ...options, from }, legacy));
     if (
@@ -229,7 +242,7 @@ export async function runDeployments(
         throw new Error('The selected account does not control ' + item.name);
     }
     for (const item of selected) ws.preflightExport(network, item.name);
-    const releases: BatchRelease[] = [];
+
     for (const item of selected) {
       const progress: SubmissionProgress = {};
       try {
@@ -278,7 +291,8 @@ export async function runDeployments(
       }
     }
     return { network, releases };
-  });
+  };
+  return withOutputLock(options.output ?? 'deployment', execute, cleanupFailure);
 }
 
 export function reportDeployment(release: ReturnType<Workspace['summary']>, output: string, status = release.status) {

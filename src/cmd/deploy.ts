@@ -208,7 +208,9 @@ export async function deploy(
       logger.warn(
         (error.details.stoppedAt
           ? 'Batch stopped at ' + error.details.stoppedAt + '. '
-          : 'Batch completed with unavailable results. ') +
+          : error.details.cleanupErrors
+            ? 'Batch completed with lock cleanup errors. '
+            : 'Batch completed with unavailable results. ') +
           'Recorded transactions: ' +
           error.details.releases.map((r) => r.id + ' ' + r.status + ' ' + r.txHash).join(', '),
       );

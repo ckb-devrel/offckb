@@ -28,6 +28,7 @@ import {
 import { Migration } from '../src/deploy/migration';
 import { nextMigration, withOutputLock, Workspace } from '../src/deploy/workspace';
 import { selectDeployArtifacts } from '../src/deploy/artifacts';
+import { missingManagedBuild } from '../src/deploy/mode';
 import { preview, reportDeployment, runDeployments } from '../src/deploy/commands';
 import { contractRecords } from '../src/cmd/contract';
 import { logger } from '../src/util/logger';
@@ -3002,6 +3003,81 @@ describe('directory deployment review regressions', () => {
       );
     return { ...f, ws, run, tool, file };
   }
+
+  it('requires the pending rename build but ignores a replay of the current transaction', async () => {
+    const { ws, chain, plan, signature, run } = await managed(true);
+    const entry = ws.entries(chain.network)[0];
+    const pending = { ...plan, artifact: { ...plan.artifact, file: 'dist/missing-rename.bc' } };
+    entry.pending = { plan: pending, signature, attempts: 1 };
+    expect(missingManagedBuild([entry])).toBe(false);
+    pending.txHash = hash('37');
+    ws.save();
+    const fresh = path.join(root, 'new.bc');
+    fs.writeFileSync(fresh, 'new');
+    await expect(run(hash('17'), false, fresh)).rejects.toThrow('missing or unbound');
+  });
+
+  it('diagnoses a plain deployment that appeared during the Type ID prompt', async () => {
+    const { chain, file } = await managed();
+    await expect(
+      runDeployments(
+        [file],
+        'deploy',
+        { network: chain.network, output: root, typeId: true, firstOnly: true },
+        hash('17'),
+        new Set(),
+        true,
+      ),
+    ).rejects.toThrow('history changed');
+  });
+
+  it.each([true, false])('keeps directory status guidance for Type ID %s', async (typeId) => {
+    const { ws, chain } = await managed(typeId);
+    ws.entries(chain.network)[0].managed = false;
+    ws.save();
+    await contractRecords('status', 'counter', { network: chain.network, output: root });
+    expect(logger.info).toHaveBeenLastCalledWith(
+      expect.arrayContaining([
+        expect.stringContaining('offckb deploy --target <artifact>' + (typeId ? ' --type-id' : '') + ' with'),
+        expect.stringContaining('dedicated Testnet key'),
+      ]),
+    );
+  });
+
+  it.each([true, false])('retains completed releases on cleanup failure (primary failure %s)', async (fail) => {
+    const { chain, plan, tool, file } = await managed(true);
+    tool.mockImplementationOnce(async (_, cb) =>
+      cb({ ...chain, identity: plan.plugin } as unknown as toolModule.DeployTool),
+    );
+    const second = path.join(root, 'new.bc');
+    fs.writeFileSync(second, 'new');
+    const unlink = fs.unlinkSync;
+    const remove = fs.rmSync;
+    jest.spyOn(fs, 'unlinkSync').mockImplementation((p) => {
+      if (String(p).endsWith('.offckb-deploy.lock')) throw Error('release denied');
+      unlink(p);
+    });
+    jest.spyOn(fs, 'rmSync').mockImplementation((p, opts) => {
+      if (String(p).includes('.offckb-deploy.lock.')) throw Error('cleanup denied');
+      return remove(p, opts);
+    });
+    const attempt = runDeployments(
+      fail ? [file, second] : [file],
+      'deploy',
+      { network: chain.network, output: root, typeId: true },
+      hash('17'),
+      new Set(),
+      true,
+    );
+    await expect(attempt).rejects.toMatchObject({
+      message: expect.stringContaining(fail ? 'reached generator' : 'output lock cleanup failed'),
+      details: {
+        counts: { unchanged: 1, failed: fail ? 1 : 0 },
+        releases: [{ id: 'counter', txHash: plan.txHash }],
+        cleanupErrors: ['Output lock: release denied', 'Temporary lock: cleanup denied'],
+      },
+    });
+  });
 
   it('checks the plain control lock and newly spent Cells before signing', async () => {
     const { run, tool, state } = await managed();

@@ -281,12 +281,22 @@ export async function contractRecords(action: string, id: string | undefined, op
             : '  Data hash: ' + text(r.lastConfirmed.data_hash),
           '  CCC: scripts.' + network + '[' + JSON.stringify(r.exportKey) + ']',
         );
-        if (network !== Network.mainnet && r.artifact)
-          lines.push(
-            '  After rebuilding, use contract ' +
-              (r.lastConfirmed.type_id ? 'upgrade' : 'deploy') +
-              ' with this ID, network and output directory.',
-          );
+        if (network !== Network.mainnet && r.artifact) {
+          if (r.managed)
+            lines.push(
+              '  After rebuilding, use contract ' +
+                (r.lastConfirmed.type_id ? 'upgrade' : 'deploy') +
+                ' with this ID, network and output directory.',
+            );
+          else
+            lines.push(
+              '  After rebuilding, use offckb deploy --target <artifact>' +
+                (r.lastConfirmed.type_id ? ' --type-id' : '') +
+                ' with the same network and output directory.',
+            );
+          if (network === Network.testnet)
+            lines.push('  Use a dedicated Testnet key. Public development keys allow anyone to spend the Cell.');
+        }
       } else if (r.status === 'pending') lines.push('  Check contract status again before retrying.');
       for (const replay of r.outstandingReplays) lines.push('  Outstanding replay: ' + JSON.stringify(replay));
       logger.info(lines);

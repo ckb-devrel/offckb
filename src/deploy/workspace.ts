@@ -6,6 +6,8 @@ import { isDeepStrictEqual } from 'node:util';
 import toml from '@iarna/toml';
 import { ccc } from '@ckb-ccc/core';
 import { JsonRpcTransformers as rpc } from '@ckb-ccc/core/advanced';
+import { BatchFailure } from './results';
+import { logger } from '../util/logger';
 import { Network } from '../type/base';
 import { NetworkMyScripts } from '../scripts/type';
 import { getScriptInfoFrom } from '../scripts/util';
@@ -118,6 +120,12 @@ export function latest(entry: RecordEntry, before?: Version) {
   for (let i = (before ? entry.versions.indexOf(before) : entry.versions.length) - 1; i >= 0; i--) {
     if (entry.versions[i].inclusion !== 'conflicted') return entry.versions[i];
   }
+}
+
+// Replaying the current transaction must not reclaim an old artifact path.
+export function pendingBinding(entry: RecordEntry) {
+  const plan = entry.pending?.plan;
+  return plan && plan.txHash !== latest(entry)?.receipt.tx_hash ? plan.artifact.file : undefined;
 }
 
 export function scriptFor(receipt: Receipt) {
@@ -363,9 +371,7 @@ export class Workspace {
     const keys = new Set(artifactKeys(file));
     for (const c of this.entries(network)) {
       if (c.id === id) continue;
-      const pendingFile =
-        c.pending?.plan.txHash === latest(c)?.receipt.tx_hash ? undefined : c.pending?.plan.artifact.file;
-      for (const other of [c.artifactWithdrawn ? undefined : c.file, pendingFile]) {
+      for (const other of [c.artifactWithdrawn ? undefined : c.file, pendingBinding(c)]) {
         if (other && artifactKeys(other).some((k) => keys.has(k)))
           throw new OwnershipConflict('This artifact belongs to another deployment (' + c.id + '). Specify its --id.');
       }
@@ -778,24 +784,48 @@ function claim(file: string, temp: string, token: string, depth = 0): void {
 
 // A single cross-network output lock also serializes per-contract reservations
 // and legacy writers. Publish a complete PID record with an exclusive hard link.
-export async function withOutputLock<T>(output: string, use: (workspace: Workspace) => Promise<T>) {
+export async function withOutputLock<T>(
+  output: string,
+  use: (workspace: Workspace) => Promise<T>,
+  cleanupFailure?: (errors: string[]) => Error,
+) {
   fs.mkdirSync(output, { recursive: true });
   const root = fs.realpathSync(output);
   const lock = path.join(root, '.offckb-deploy.lock');
   const temp = lock + '.' + randomUUID();
   const token = randomUUID();
   fs.writeFileSync(temp, JSON.stringify({ pid: process.pid, host: os.hostname(), token }), { flag: 'wx', mode: 0o600 });
+  let claimed = false;
+  let result: T;
+  const errors: string[] = [];
+  let primary: unknown;
   try {
     claim(lock, temp, token);
-    try {
-      const ws = new Workspace(root);
-      // Persist withdrawals under the same lock before even opening the RPC.
-      ws.quarantine();
-      return await use(ws);
-    } finally {
-      releaseLock(lock, token);
-    }
+    claimed = true;
+    const ws = new Workspace(root);
+    // Persist withdrawals under the same lock before even opening the RPC.
+    ws.quarantine();
+    result = await use(ws);
+  } catch (error) {
+    primary = error;
+    throw error;
   } finally {
-    fs.rmSync(temp, { force: true });
+    // Always attempt both removals. Neither may replace a deployment failure.
+    try {
+      if (claimed) releaseLock(lock, token);
+    } catch (error) {
+      errors.push('Output lock: ' + (error as Error).message);
+    }
+    try {
+      fs.rmSync(temp, { force: true });
+    } catch (error) {
+      errors.push('Temporary lock: ' + (error as Error).message);
+    }
+    if (errors.length && primary) {
+      if (primary instanceof BatchFailure) primary.details.cleanupErrors = errors;
+      logger.warn('Output lock cleanup failed. ' + errors.join(' '));
+    }
   }
+  if (errors.length) throw cleanupFailure?.(errors) ?? new Error('Output lock cleanup failed. ' + errors.join(' '));
+  return result;
 }

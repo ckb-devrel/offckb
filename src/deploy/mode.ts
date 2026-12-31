@@ -5,7 +5,7 @@ import { logger } from '../util/logger';
 import { Network } from '../type/base';
 import { deploymentArtifactPath } from './toml';
 import { getMigrationFolderPath, migrationFiles } from './migration';
-import { Workspace, RecordEntry } from './workspace';
+import { Workspace, RecordEntry, pendingBinding } from './workspace';
 
 export function checkDirectoryMode(
   name: string,
@@ -30,9 +30,12 @@ export function activeBinding(entry: RecordEntry) {
 }
 
 export function missingManagedBuild(entries: RecordEntry[]) {
-  return entries.some(
-    (c) => c.managed && (!activeBinding(c) || !fs.statSync(c.file, { throwIfNoEntry: false })?.isFile()),
-  );
+  const missing = (file: string) => !fs.statSync(file, { throwIfNoEntry: false })?.isFile();
+  return entries.some((c) => {
+    if (!c.managed) return false;
+    const pending = pendingBinding(c);
+    return !activeBinding(c) || missing(c.file) || (pending !== undefined && pending !== c.file && missing(pending));
+  });
 }
 
 export async function firstDeploymentMode(
@@ -53,17 +56,39 @@ export async function firstDeploymentMode(
   const ws = new Workspace(path.resolve(output));
   const entries = ws.entries(network);
 
-  if (ws.recoveryHint(network) || (options.directoryRun && missingManagedBuild(entries))) return false;
+  const recovery = ws.recoveryHint(network);
+  if (recovery) throw new Error(recovery);
+  if (options.directoryRun && missingManagedBuild(entries)) {
+    logger.warn(
+      'New directory Type IDs are unavailable because a managed build is missing or unbound. Check contract status and restore the build, or use contract deploy --type-id for a new contract.',
+    );
+    return false;
+  }
   if (
     targets.some((file) => {
       const name = path.basename(file);
       const binding = deploymentArtifactPath(file);
       const folder = getMigrationFolderPath(output, name, network);
+      const names = new Set([ws.nameKey(name), ws.nameKey(options.id ?? name)]);
+      if (
+        entries.some(
+          (c) =>
+            names.has(ws.nameKey(c.id)) ||
+            names.has(ws.nameKey(c.exportKey)) ||
+            c.file === binding ||
+            pendingBinding(c) === binding,
+        )
+      )
+        return true;
+      ws.lookup(network, options.id ?? name, name);
+      ws.assertArtifact(network, options.id ?? name, binding);
+      const dir = fs.lstatSync(folder, { throwIfNoEntry: false });
+      if (dir && !dir.isDirectory()) {
+        logger.warn('Cannot offer a new Type ID with an invalid migrations directory. Check the history in ' + folder);
+        return true;
+      }
       return (
-        entries.some((c) => c.id === options.id || c.id === name || c.exportKey === name || c.file === binding) ||
-        ws.scripts[network][name] ||
-        fs.lstatSync(folder, { throwIfNoEntry: false })?.isSymbolicLink() ||
-        migrationFiles(folder).length > 0
+        Object.keys(ws.scripts[network]).some((key) => names.has(ws.nameKey(key))) || migrationFiles(folder).length > 0
       );
     })
   )

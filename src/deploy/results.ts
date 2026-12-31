@@ -17,7 +17,11 @@ export function batchResult(releases: BatchRelease[], skipped: number, failed = 
 export class BatchFailure extends Error {
   constructor(
     cause: unknown,
-    readonly details: ReturnType<typeof batchResult> & { network: string; stoppedAt?: string },
+    readonly details: ReturnType<typeof batchResult> & {
+      network: string;
+      stoppedAt?: string;
+      cleanupErrors?: string[];
+    },
   ) {
     super(cause instanceof Error ? cause.message : String(cause));
   }
