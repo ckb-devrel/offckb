@@ -5,6 +5,7 @@ import { accounts, AccountsOptions } from './cmd/accounts';
 import { clean } from './cmd/clean';
 import { setUTF8EncodingForWindows } from './util/encoding';
 import { DepositOptions, deposit } from './cmd/deposit';
+import { BatchFailure } from './deploy/results';
 import { DeployOptions, deploy } from './cmd/deploy';
 import { contractPrepare, contractQuick, contractPackage, contractRecords } from './cmd/contract';
 import { TransferOptions, transfer } from './cmd/transfer';
@@ -269,8 +270,13 @@ const deployCommand = mainnetForkOverrideOption(
     .description('Deploy a file or directory on Devnet or Testnet')
     .option('--network <network>', 'Specify the network to deploy to', 'devnet')
     .option('--target <target>', 'Specify the script binaries file/folder path to deploy', './')
-    .option('-o, --output <output>', 'Specify the output folder path for the deployment record files', './deployment')
+    .option(
+      '-o, --output <output>',
+      'Deployment records directory (defaults to OFFCKB_DEPLOYMENT_DIR if set)',
+      './deployment',
+    )
     .option('-t, --type-id', 'Create or upgrade Type IDs by artifact name')
+    .option('--fail-on-empty', 'Fail if no deployable artifacts match')
     .option('--privkey <privkey>', 'Specify the private key to deploy scripts (visible in shell history)')
     .option('--privkey-file <path>', 'Read the private key from a local file')
     .option(
@@ -299,13 +305,16 @@ function networkOptions(cmd: Command, quick = false) {
     .allowExcessArguments(false);
 }
 function recordsOptions(cmd: Command, quick = false) {
-  return networkOptions(cmd, quick).option('-o, --output <directory>', 'Deployment records directory', './deployment');
+  return networkOptions(cmd, quick).option(
+    '-o, --output <directory>',
+    'Deployment records directory (defaults to OFFCKB_DEPLOYMENT_DIR if set)',
+    './deployment',
+  );
 }
 function artifactOptions(cmd: Command) {
   return cmd
     .argument('<artifact>', 'ELF or .bc file, or registered contract ID')
-    .option('--id <contract-id>', 'Stable project identifier')
-    .option('--migration <file>', 'Select an existing Type ID receipt for upgrade');
+    .option('--id <contract-id>', 'Stable project identifier');
 }
 artifactOptions(
   recordsOptions(
@@ -315,6 +324,7 @@ artifactOptions(
       .addArgument(new Argument('<action>').choices(['deploy', 'upgrade'])),
   ),
 )
+  .option('--migration <file>', 'Select an existing Type ID receipt for upgrade')
   .option('-t, --type-id', 'Create a new Type ID')
   .option('--from <address>', 'Funding and control address (required for public first deployments)')
   .option('--plan <file>', 'Write a new JSON plan')
@@ -335,6 +345,7 @@ for (const action of ['deploy', 'upgrade']) {
     .option('--privkey-file <file>', 'Use a dedicated signing key')
     .option('-y, --yes', 'Confirm Testnet submission');
   if (action === 'deploy') cmd.option('-t, --type-id', 'Create an upgradable Type ID');
+  else cmd.option('--migration <file>', 'Select an existing Type ID receipt for upgrade');
   cmd.action((artifact, options) => contractQuick(action, artifact, { ...options }, plugins.reserved()));
 }
 for (const action of ['review', 'sign', 'submit']) {
@@ -661,7 +672,11 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
     accountsCommand.setOptionValueWithSource('withBalance', undefined, 'default');
     for (const command of [deployCommand, ...contractCommand.commands])
       for (const option of command.options) {
-        command.setOptionValueWithSource(option.attributeName(), option.defaultValue, 'default');
+        const value =
+          option.attributeName() === 'output'
+            ? process.env.OFFCKB_DEPLOYMENT_DIR || option.defaultValue
+            : option.defaultValue;
+        command.setOptionValueWithSource(option.attributeName(), value, 'default');
       }
     await program.parseAsync(normalizedArgv);
     if (
@@ -681,7 +696,8 @@ export async function runCli(argv: string[] = process.argv): Promise<void> {
     // the line. In JSON mode writeErr is suppressed, so logger.failure emits
     // the single structured record instead.
     if (!(error instanceof CommanderError) || logger.isJsonMode()) {
-      logger.failure(code, message);
+      if (error instanceof BatchFailure) logger.failure(code, message, error.details);
+      else logger.failure(code, message);
     }
     process.exitCode = error instanceof CommanderError ? error.exitCode : 1;
   }

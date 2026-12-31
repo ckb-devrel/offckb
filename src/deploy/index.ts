@@ -84,7 +84,7 @@ export async function deployBinaries(
   binPaths: string[],
   privateKey: HexString,
   enableTypeId: boolean,
-  context: { network: Network; reserved: ReadonlySet<string>; privkeyFile?: string | null },
+  context: { network: Network; reserved: ReadonlySet<string>; privkeyFile?: string | null; skipped?: number },
   rejectInputsAtOrBeforeBlock?: bigint,
 ) {
   const { network, reserved } = context;
@@ -93,7 +93,13 @@ export async function deployBinaries(
     return runDeployments(
       binPaths,
       'deploy',
-      { network, output: outputFolder, typeId: enableTypeId, privkeyFile: context.privkeyFile },
+      {
+        network,
+        output: outputFolder,
+        typeId: enableTypeId,
+        privkeyFile: context.privkeyFile,
+        skipped: context.skipped,
+      },
       privateKey,
       reserved,
       true,

@@ -328,11 +328,18 @@ try {
   assert.equal((await contract('history', 'counter', ...options)).records[0].versions.length, 2);
   await assert.rejects(contract('submit', ...signedArgs, ...options), /current deployment/);
   console.log('PASS import, review, detached signing, pre-invalidation and recovery after process death');
-  const simple = await contract('deploy', 'template.bc', '--type-id', ...options);
+  const simple = await contract('deploy', 'template.bc', '--id', 'widget', '--type-id', ...options);
   assert.equal(simple.releases[0].status, 'confirmed');
   fs.writeFileSync(path.join(project, 'template.bc'), 'template v2');
   await assert.rejects(invoke('deploy', '--target', 'template.bc', '--yes', ...options), /managed contract/);
-  const next = await contract('upgrade', 'template.bc', ...options);
+  const next = JSON.parse(
+    await invoke('--json', 'deploy', '--target', 'template.bc', '--type-id', '--yes', ...options),
+  );
+  assert.equal(next.counts.deployed, 1);
+  assert.equal(next.releases[0].id, 'widget');
+  const checked = await contract('status', 'widget', ...options);
+  assert.equal(checked.records[0].script.codeHash, simple.releases[0].lastConfirmed.type_id);
+  assert.equal((await contract('upgrade', 'widget', ...options)).releases[0].status, 'unchanged');
   assert.equal(next.releases[0].status, 'confirmed');
   assert.equal(next.releases[0].lastConfirmed.type_id, simple.releases[0].lastConfirmed.type_id);
   assert.equal(json(managedScripts).devnet.counter.codeHash, changed.typeId);
@@ -406,6 +413,9 @@ try {
       assert(stdout.includes('Data hash: ' + scripts[name].codeHash));
       assert(stdout.includes(`scripts.devnet[${JSON.stringify(name)}]`));
     }
+    await assert.rejects(runTemplate('--only', '*.bc', '--exclude', '*.bc', '--fail-on-empty'), /No deployable/);
+    await runTemplate('--only', 'first.bc', '--fail-on-empty', '--privkey-file', key);
+    assert.deepEqual(Object.keys(json(path.join(app, 'deployment', 'scripts.json')).devnet), ['first.bc']);
     fs.rmSync(path.join(app, 'dist', 'second.bc'));
     await runTemplate('--privkey-file', key);
     assert.equal(

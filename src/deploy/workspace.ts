@@ -423,6 +423,7 @@ export class Workspace {
       network: entry.network,
       id: entry.id,
       exportKey: entry.exportKey,
+      managed: entry.managed,
       artifact: entry.file,
       status: entry.pending
         ? 'pending'

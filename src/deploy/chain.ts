@@ -116,7 +116,7 @@ export async function deploymentChain(network: Network): Promise<DeployChain> {
   const local = hashes && resolveDevnetSystemScriptsFromListHashes(hashes);
   const forkFile = path.join(settings.devnet.configPath, 'fork.json');
   if (!local || local.forkedFrom || fs.existsSync(forkFile))
-    throw new Error('A running, non-fork OffCKB Devnet is required.');
+    throw new Error('A running, non-fork OffCKB Devnet is required. Start it with offckb node.');
   const { genesisHash, scripts } = local;
   const check = async () => {
     if (fs.existsSync(forkFile)) throw new Error('Devnet changed to a fork.');

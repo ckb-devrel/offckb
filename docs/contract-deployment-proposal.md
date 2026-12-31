@@ -52,7 +52,7 @@ offckb contract status counter --network testnet
 
 - `prepare` 不签名、不广播、不占用输入、不更新部署记录。全局 `--json` 的 `plan` 与 `--plan` 新建的文件一致。产物与旧代码相同的升级返回 `unchanged`。已准备的计划包含代码、旧 Cell、交易及输入、实际容量、找零和费用。除 RPC 交易外，金额以十进制 shannon 字符串表示。
 - 单次选择一个 ELF 或 `.bc` 文件，最大 500 KiB。旧命令支持[目录过滤](../src/deploy/artifacts.ts)、`--only` 和 `--exclude`。产物路径以运行命令时的项目根目录为基准，保留符合物理文件身份的[相对路径与符号链接](../src/deploy/toml.ts)。改名后传新文件路径和原有 `--id`。
-- 旧命令在 Testnet 上按实际密钥[识别内置公开账户](../src/util/fork-safety.ts)并告警，非交互时需 `--yes`。任何人都能花费此类账户的 Cell。新 Testnet 快捷命令拒绝内置密钥。主网按控制锁拒绝内置公开账户。分步发布不能用 `--yes` 跳过摘要核验。
+- 旧命令在 Testnet 上按实际密钥[识别内置公开账户](../src/util/fork-safety.ts)并告警，非交互时需 `--yes`。任何人都能花费此类账户的 Cell。Testnet 快捷命令和包含纳管合约的目录部署都拒绝内置密钥。主网按控制锁拒绝内置公开账户。分步发布不能用 `--yes` 跳过摘要核验。
 - [系统脚本命令](../src/cmd/system-scripts.ts) 的 `ccc` 和 `lumos` 两种样式默认输出纯 JSON。全局 `--json` 把数据放入 `scripts`。裸 `-o` 维持多网结构，显式网络或 `system` 样式写单网记录，`ccc` 和 `lumos` 写对应格式。
 
 ### 迁入旧项目
@@ -65,7 +65,7 @@ offckb contract history counter --network testnet
 
 也可以用 `--out-point <tx-hash>:<index>` 代替 migration。导入会核验交易、确认数、区块、代码数据、锁、Type ID 和存活状态。旧记录的 `type_id` 是完整 type script 哈希，链上脚本的 `args` 另行核对。仅凭 TOML 或 Type ID 哈希无法定位本命令所需的输出。
 
-[PR #596 的混合部署评审](https://github.com/ckb-devrel/offckb/pull/596#discussion_r4996824323) 指出普通部署可能遮蔽同名 Type ID。新流程预检整个目录批次的名称和归属，逐项完成准备和必要的签名后才接管相应旧记录。旧命令不能覆盖已纳管合约，同一名称不能切换部署模式。已有托管记录时，旧命令只能升级有明确记录的 Type ID。新建 Type ID 请用 `contract deploy --type-id`。新建导出键默认保留 basename 及 `.bc` 后缀。迁入旧记录沿用原键，按 outpoint 迁入则用指定 ID。只刷新回执时保留已有 TOML。迁入时没有绑定产物的项目可在升级时同时指定路径和 `--id`，签名前核对旧版 TOML 中的路径、名称、Type ID 模式和锁。需要改绑时显式传入 `contract import` 的 `--artifact`。历史混用时，先在新输出目录显式迁入选定的 live receipt，后续沿用该目录。
+[PR #596 的混合部署评审](https://github.com/ckb-devrel/offckb/pull/596#discussion_r4996824323) 指出普通部署可能遮蔽同名 Type ID。新流程预检整个目录批次的名称和归属，逐项完成准备和必要的签名后才接管相应旧记录。目录部署按已绑定的项目路径更新可用的纳管合约，保留合约 ID 和导出键。升级需显式传入 `--type-id`，同一名称不能切换部署模式。若有纳管产物未绑定或丢失，目录部署会阻止新建 Type ID，避免误把改名当作首发。此时可用 `contract deploy --type-id` 明确新建。新建导出键默认保留 basename 及 `.bc` 后缀。迁入旧记录沿用原键，按 outpoint 迁入则用指定 ID。只刷新回执时保留已有 TOML。迁入时没有绑定产物的项目可在升级时同时指定路径和 `--id`，签名前核对旧版 TOML 中的路径、名称、Type ID 模式和锁。需要改绑时显式传入 `contract import` 的 `--artifact`。历史混用时，先在新输出目录显式迁入选定的 live receipt，后续沿用该目录。
 
 ## 3. 插件调用与核验
 

@@ -145,7 +145,7 @@ Note that you can change the `run deploy` to `run deploy:debug` to deploy the de
 
 ### Upgradable contracts
 
-Choose `--type-id` on the first deployment if you plan to upgrade. Rebuild and run the same command with the same key to upgrade. A plain deployment cannot be converted in place. To try both modes, use separate output directories and set `OFFCKB_DEPLOYMENT_DIR` for tests.
+The first interactive deployment offers Type ID upgrades. Use `--type-id` explicitly for upgrades and automation. Use `--only` and `--exclude` to select builds, and `--fail-on-empty` to catch empty selections in CI. The same script can update contracts created with `offckb contract deploy` at their recorded paths. Rebuild and run the same command with the same key to upgrade. A plain deployment cannot be converted in place. To try both modes, use separate output directories and set `OFFCKB_DEPLOYMENT_DIR` for tests.
 
 ```bash
 # Deploy with upgradable type ID

@@ -349,6 +349,19 @@ it('distinguishes the local list from live status and keeps the detailed JSON re
       '  Type ID: ' + plan.typeId,
     ]),
   );
+  await contractRecords('status', 'counter', options);
+  expect(logger.info).toHaveBeenLastCalledWith(expect.arrayContaining(['  CCC: scripts.testnet["counter.bc"]']));
+  expect(logger.result).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      records: [
+        expect.objectContaining({
+          id: 'counter',
+          managed: true,
+          script: expect.objectContaining({ codeHash: plan.typeId }),
+        }),
+      ],
+    }),
+  );
   jest.mocked(logger.info).mockClear();
   jest.mocked(logger.isJsonMode).mockReturnValueOnce(true);
   await contractRecords('list', undefined, options);
@@ -419,7 +432,8 @@ it.each([true, false])(
     const hint = 'managed contract counter from directory runs. Use offckb contract ' + (typeId ? 'upgrade' : 'deploy');
     // The export key matches, but this build is outside the recorded dist directory.
     await expect(run(selected[0])).rejects.toThrow(hint + ' <artifact> --id <id>');
-    await expect(run(plan.artifact.file)).rejects.toThrow(hint + ' <artifact> --id <id> with');
+    // The recorded path is eligible, but the artifact is missing from this fixture.
+    await expect(run(plan.artifact.file)).rejects.toThrow(typeId ? /unreadable entry/ : /plain deployment/);
     await expect(run('counter')).rejects.toThrow(hint);
     await expect(run('new.bc')).rejects.toThrow('offckb contract deploy <artifact> --type-id');
     await expect(run('new.bc')).rejects.toThrow('contract upgrade <artifact> --id <id>');
@@ -1243,6 +1257,34 @@ it('persists refreshed availability and an unchanged explicit rename without sig
   ]);
   const disk = new Workspace(root);
   expect(disk.scripts.testnet['counter.bc']?.codeHash).toBe(plan.typeId);
+  const batch = (files: string[]) =>
+    runDeployments(
+      files,
+      'deploy',
+      { network: chain.network, output: root, typeId: true, skipped: 2 },
+      hash('17'),
+      new Set(),
+      true,
+    );
+  expect((await batch([file])).releases[0]).toMatchObject({ id: 'counter', status: 'unchanged' });
+  const added = path.join(root, 'added.bc');
+  const later = path.join(root, 'later.bc');
+  fs.writeFileSync(added, 'new');
+  fs.writeFileSync(later, 'later');
+  jest
+    .mocked(toolModule.withDeployTool)
+    .mockImplementationOnce(async (_, cb) =>
+      cb({ ...chain, sign, identity: plan.plugin } as unknown as toolModule.DeployTool),
+    )
+    .mockRejectedValueOnce(new Error('tool unavailable'));
+  await expect(batch([file, added, later])).rejects.toMatchObject({
+    details: {
+      stoppedAt: 'added.bc',
+      counts: { unchanged: 1, failed: 1, skipped: 2, unattempted: 1 },
+      releases: [{ id: 'counter', txHash: plan.txHash, status: 'unchanged' }],
+    },
+  });
+  expect(new Workspace(root).entries(chain.network)[0].managed).toBe(true);
   expect(disk.entries(chain.network)[0].file).toMatch(/same\.bc$/);
   expect(disk.entries(chain.network)[0].versions).toHaveLength(1);
   expect(fs.readFileSync(path.join(root, chain.network, 'counter.bc', 'deployment.toml'), 'utf8')).toContain('same.bc');

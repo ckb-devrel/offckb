@@ -22,7 +22,14 @@ jest.mock('../src/deploy', () => ({
   deployBinaries: (...args: unknown[]) => mockDeployBinaries(...args),
 }));
 jest.mock('../src/util/logger', () => ({
-  logger: { info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn(), isJsonMode: jest.fn(() => false) },
+  logger: {
+    result: jest.fn(),
+    info: jest.fn(),
+    warn: jest.fn(),
+    error: jest.fn(),
+    debug: jest.fn(),
+    isJsonMode: jest.fn(() => false),
+  },
 }));
 
 import { deploy, resolveDeployTargetPath } from '../src/cmd/deploy';
@@ -120,14 +127,14 @@ describe('deploy command Phase 0 guardrails and filtering', () => {
     fs.writeFileSync(path.join(tmpDir, 'contract.bc'), Buffer.from([1, 2, 3]));
     setTty(true);
 
-    mockConfirm.mockResolvedValueOnce(false);
+    mockConfirm.mockResolvedValueOnce(false).mockResolvedValueOnce(false);
     await deploy({ network: Network.testnet, target: tmpDir, privkey: BUILTIN_KEY });
     expect(mockConfirm).toHaveBeenCalledWith({
       message: expect.stringContaining('public built-in key'),
     });
     expect(mockDeployBinaries).not.toHaveBeenCalled();
 
-    mockConfirm.mockResolvedValueOnce(true);
+    mockConfirm.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
     await deploy({ network: Network.testnet, target: tmpDir, privkey: BUILTIN_KEY });
     expect(mockDeployBinaries).toHaveBeenCalledTimes(1);
 
@@ -153,6 +160,27 @@ describe('deploy command Phase 0 guardrails and filtering', () => {
       expect.anything(),
       undefined,
     );
+  });
+
+  it('reports empty selections and optionally fails CI', async () => {
+    const opts = { network: Network.devnet, target: tmpDir, yes: true };
+    fs.writeFileSync(path.join(tmpDir, 'counter.bc'), 'code');
+    await deploy({ ...opts, only: ['missing'] });
+    expect(logger.result).toHaveBeenCalledWith(
+      expect.objectContaining({ outcome: 'empty', counts: expect.objectContaining({ skipped: 1, deployed: 0 }) }),
+    );
+    await expect(deploy({ ...opts, only: ['missing'], failOnEmpty: true })).rejects.toMatchObject({
+      details: { counts: { skipped: 1 } },
+    });
+    expect(mockDeployBinaries).not.toHaveBeenCalled();
+  });
+
+  it('offers upgrades on first interactive deployment and respects the chosen mode', async () => {
+    setTty(true);
+    fs.writeFileSync(path.join(tmpDir, 'counter.bc'), 'code');
+    await deploy({ network: Network.devnet, target: tmpDir, output: path.join(tmpDir, 'out') });
+    expect(mockConfirm.mock.calls[0][0].message).toContain('Type ID');
+    expect(mockDeployBinaries.mock.calls[0][3]).toBe(true);
   });
 
   it('redirects mainnet deployments to the reviewed workflow before signing', async () => {

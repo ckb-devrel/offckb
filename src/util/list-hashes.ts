@@ -39,7 +39,7 @@ export function getDevnetListHashes(version?: string, binaryPath?: string, timeo
       ...(timeout ? { timeout } : {}),
     });
   } catch (error) {
-    logger.error('Error running dependency binary:', error as Error);
+    logger.error('Could not run ckb list-hashes: ' + (error as Error).message);
     return null;
   }
 }

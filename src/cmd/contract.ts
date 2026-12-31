@@ -1,3 +1,4 @@
+import { firstDeploymentMode } from '../deploy/mode';
 import fs from 'node:fs';
 import path from 'node:path';
 import { confirm } from '@inquirer/prompts';
@@ -95,13 +96,27 @@ export async function contractPrepare(
 export async function contractQuick(action: string, artifact: string, options: Options, reserved: ReadonlySet<string>) {
   const network = networkOf(options.network);
   if (network === Network.mainnet) throw new Error('Use contract prepare, review, sign and submit for Mainnet.');
+  if (network === Network.testnet && options.privkeyFile == null && !process.env.OFFCKB_PRIVATE_KEY)
+    throw new Error('Supply a dedicated Testnet key via --privkey-file or OFFCKB_PRIVATE_KEY.');
   const key = resolvePrivateKey(options, network === Network.devnet ? deployerAccount.privkey : undefined);
+  if (network === Network.testnet && isBuiltInDevKey(key))
+    throw new Error('Use a dedicated Testnet key for contract deployment.');
+  if (action === 'deploy')
+    options = {
+      ...options,
+      typeId: await firstDeploymentMode(network, options.output ?? 'deployment', [artifact], options),
+    };
   if (network === Network.testnet) {
-    if (isBuiltInDevKey(key)) throw new Error('Use a dedicated Testnet key for contract deployment.');
     if (!options.yes) {
       if (!process.stdin.isTTY || logger.isJsonMode() || process.env.CI)
         throw new Error('Testnet requires explicit --yes in non-interactive mode.');
-      if (!(await confirm({ message: 'Confirm Testnet ' + action + ' of ' + artifact + '?', default: false }))) return;
+      if (
+        !(await confirm({
+          message: 'Confirm Testnet ' + action + ' of ' + artifact + (options.typeId ? ' with Type ID?' : '?'),
+          default: false,
+        }))
+      )
+        return;
     }
   }
   const result = await runDeployments([artifact], action, options, key, reserved);
@@ -175,6 +190,7 @@ function showOverview(
     }
     if (r.outstandingReplays.length) fields.push(`outstanding replays: ${r.outstandingReplays.length}`);
     lines.push(fields.join(' · '));
+    lines.push('  Management: ' + (r.managed ? 'managed' : 'directory'));
     if (r.txHash) lines.push(`  Tx: ${text(r.txHash)}`);
     if (action === 'status' && r.usable && r.lastConfirmed?.type_id)
       lines.push(`  Type ID: ${text(r.lastConfirmed.type_id)}`);
@@ -235,12 +251,43 @@ export async function contractRecords(action: string, id: string | undefined, op
       : entries;
     const history = id && /^0x[0-9a-f]{64}$/.test(id) ? await historicalStatus(ws, chain, id) : [];
     if (id && !filtered.length && !history.length) throw new Error('Unknown contract ID or transaction hash.');
-    return [...filtered, ...history];
+    return [
+      ...filtered.map((r) => ({ ...r, script: r.usable ? ws.scripts[network][r.exportKey] : undefined })),
+      ...history,
+    ];
   });
   if (!logger.isJsonMode()) {
     if (action === 'status' && !id && result.every((r) => 'exportKey' in r))
       showOverview(action, network, output, result);
-    else logger.info(JSON.stringify(result, null, 2));
+    else if (action === 'status' && id && result.length === 1 && 'exportKey' in result[0]) {
+      const r = result[0];
+      const lines = [
+        JSON.stringify(r.id) + ' · ' + network + ' · ' + r.status + ' · ' + (r.usable ? 'usable' : 'not usable'),
+        '  Artifact: ' + JSON.stringify(r.artifact || '(unbound)'),
+        '  Management: ' + (r.managed ? 'managed' : 'directory'),
+        '  Records: ' + JSON.stringify(path.resolve(output)),
+      ];
+      if (r.reason) lines.push('  Reason: ' + JSON.stringify(r.reason));
+      const text = (value: string) => JSON.stringify(String(value)).slice(1, -1);
+      if (r.txHash) lines.push('  Tx: ' + text(r.txHash));
+      if (r.approvalDigest) lines.push('  Approval digest: ' + text(r.approvalDigest));
+      if (r.usable && r.lastConfirmed) {
+        lines.push(
+          r.lastConfirmed.type_id
+            ? '  Type ID: ' + text(r.lastConfirmed.type_id)
+            : '  Data hash: ' + text(r.lastConfirmed.data_hash),
+          '  CCC: scripts.' + network + '[' + JSON.stringify(r.exportKey) + ']',
+        );
+        if (network !== Network.mainnet && r.artifact)
+          lines.push(
+            '  After rebuilding, use contract ' +
+              (r.lastConfirmed.type_id ? 'upgrade' : 'deploy') +
+              ' with this ID, network and output directory.',
+          );
+      } else if (r.status === 'pending') lines.push('  Check contract status again before retrying.');
+      for (const replay of r.outstandingReplays) lines.push('  Outstanding replay: ' + JSON.stringify(replay));
+      logger.info(lines);
+    } else logger.info(JSON.stringify(result, null, 2));
   }
   logger.result({ command: 'contract.' + action, network, records: result });
 }

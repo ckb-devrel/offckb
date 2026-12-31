@@ -1,0 +1,21 @@
+export type BatchRelease = { id: string; status: string; txHash?: string };
+
+export function batchResult(releases: BatchRelease[], skipped: number, failed = 0, unattempted = 0) {
+  const counts = { deployed: 0, unchanged: 0, pending: 0, failed, skipped, unattempted };
+  for (const release of releases) {
+    if (release.status === 'confirmed') counts.deployed++;
+    else if (release.status === 'unchanged') counts.unchanged++;
+    else if (release.status === 'pending') counts.pending++;
+    else counts.failed++;
+  }
+  return { releases, counts };
+}
+
+export class BatchFailure extends Error {
+  constructor(
+    cause: unknown,
+    readonly details: ReturnType<typeof batchResult> & { network: string; stoppedAt?: string },
+  ) {
+    super(cause instanceof Error ? cause.message : String(cause));
+  }
+}
