@@ -27,7 +27,8 @@ import {
 } from '../src/deploy/release';
 import { Migration } from '../src/deploy/migration';
 import { nextMigration, withOutputLock, Workspace } from '../src/deploy/workspace';
-import { preview, runDeployments } from '../src/deploy/commands';
+import { selectDeployArtifacts } from '../src/deploy/artifacts';
+import { preview, reportDeployment, runDeployments } from '../src/deploy/commands';
 import { contractRecords } from '../src/cmd/contract';
 import { logger } from '../src/util/logger';
 
@@ -35,7 +36,7 @@ jest.mock('@inquirer/prompts', () => ({ confirm: jest.fn() }));
 
 jest.mock('../src/util/json-rpc', () => ({ callJsonRpc: jest.fn() }));
 jest.mock('../src/util/logger', () => ({
-  logger: { info: jest.fn(), warn: jest.fn(), debug: jest.fn(), result: jest.fn() },
+  logger: { isJsonMode: jest.fn(() => false), info: jest.fn(), warn: jest.fn(), debug: jest.fn(), result: jest.fn() },
 }));
 const request = jest.mocked(callJsonRpc);
 const hash = (byte: string): ccc.Hex => `0x${byte.repeat(32)}`;
@@ -78,6 +79,41 @@ describe('public deployment controls', () => {
       await expect(verifyPublic(network, 'http://127.0.0.1')).rejects.toThrow('HTTPS');
     },
   );
+  it.each([Network.testnet, Network.mainnet] as const)(
+    'scopes empty account guidance to Testnet on %s',
+    async (network) => {
+      const from = await addressForKey(network, hash('17'));
+      const generate = jest.fn().mockRejectedValue(new Error('No live cell found from address: ' + from));
+      const genesisHash = network === Network.testnet ? TESTNET_GENESIS_HASH : MAINNET_GENESIS_HASH;
+      const attempt = prepareContract(
+        {
+          network,
+          generate,
+          directory: root,
+          rpcUrl: 'https://rpc.invalid',
+          scripts: publicScripts[network],
+          identity: { version: '2.0.0', binarySha256: 'ab'.repeat(32) },
+          genesisHash,
+          instanceHash: genesisHash,
+        },
+        {
+          action: 'deploy',
+          name: 'a.bc',
+          id: 'a',
+          from,
+          bytes: Buffer.from('code'),
+          file: 'a.bc',
+          typeId: false,
+          receipt: undefined,
+        },
+      );
+      if (network === Network.testnet) {
+        await expect(attempt).rejects.toThrow(`offckb balance ${from} --network testnet --no-udt`);
+        await expect(attempt).rejects.toThrow('Pudge faucet');
+      } else await expect(attempt).rejects.toThrow(new Error('No live cell found from address: ' + from));
+    },
+  );
+
   it('blocks public development accounts on Mainnet even when re-encoded with a production prefix', async () => {
     const mainAddress = await addressForKey(Network.mainnet, deployerAccount.privkey);
     await expect(ownerAddress(Network.mainnet, mainAddress)).rejects.toThrow('public accounts');
@@ -289,6 +325,203 @@ it('returns the accepted Mainnet hash immediately and waits for 24 confirmations
   expect((await reconcile(ws, chain))[0]).toMatchObject({ status: 'confirmed', usable: true });
   expect(ws.scripts.mainnet['counter.bc']?.codeHash).toBe(plan.typeId);
   expect(state.attempts).toBe(1);
+});
+
+it('distinguishes the local list from live status and keeps the detailed JSON result', async () => {
+  const { chain, plan, state } = await pendingFixture();
+  const options = { network: chain.network, output: root };
+  const connect = jest.spyOn(chainModule, 'deploymentChain').mockResolvedValue(chain);
+  state.committed = true;
+  await contractRecords('list', undefined, options);
+  expect(connect).not.toHaveBeenCalled();
+  expect(logger.info).toHaveBeenLastCalledWith(
+    expect.arrayContaining([
+      expect.stringContaining('testnet · local records'),
+      '"counter" → "counter.bc" · pending (deployment_pending) · not usable',
+      '  Tx: ' + plan.txHash,
+    ]),
+  );
+  await contractRecords('status', undefined, options);
+  expect(logger.info).toHaveBeenLastCalledWith(
+    expect.arrayContaining([
+      expect.stringContaining('testnet · chain status'),
+      '"counter" → "counter.bc" · confirmed · usable',
+      '  Type ID: ' + plan.typeId,
+    ]),
+  );
+  jest.mocked(logger.info).mockClear();
+  jest.mocked(logger.isJsonMode).mockReturnValueOnce(true);
+  await contractRecords('list', undefined, options);
+  expect(logger.info).not.toHaveBeenCalled();
+  expect(logger.result).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      command: 'contract.list',
+      records: [expect.objectContaining({ usable: true, approvalDigest: plan.approvalDigest, txHash: plan.txHash })],
+    }),
+  );
+});
+
+it('identifies the selected network and directory for an empty local list', async () => {
+  await contractRecords('list', undefined, { network: 'testnet', output: root });
+  expect(logger.info).toHaveBeenLastCalledWith(
+    expect.arrayContaining([
+      expect.stringContaining('testnet · local records (not rechecked) · 0 contracts · ' + root),
+      expect.stringContaining('Check --network and --output'),
+    ]),
+  );
+});
+
+it.each(['split_export', 'journal_behind', 'journal_diverged'])(
+  'shows %s guidance for an empty local inventory without modifying the workspace',
+  async (reason) => {
+    const ws = new Workspace(root);
+    if (reason === 'split_export') {
+      ws.journal.unverified = { testnet: {} };
+      fs.writeFileSync(ws.file('deployments.json'), JSON.stringify(ws.journal));
+    } else {
+      fs.writeFileSync(
+        ws.file('deployments-status.json'),
+        JSON.stringify({
+          generation: reason === 'journal_behind' ? 1 : 0,
+          journalSha256: 'ab'.repeat(32),
+        }),
+      );
+    }
+    const before = fs.readdirSync(root);
+    await contractRecords('list', undefined, { network: 'testnet', output: root });
+    const lines = jest.mocked(logger.info).mock.calls.at(-1)![0];
+    expect(lines).toEqual(expect.arrayContaining([expect.stringContaining(reason)]));
+    expect(lines).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining(
+          reason === 'split_export' ? 'contract status --network testnet' : 'restore the matching deployments.json',
+        ),
+      ]),
+    );
+    expect(lines).not.toEqual(expect.arrayContaining([expect.stringContaining('import')]));
+    expect(fs.readdirSync(root)).toEqual(before);
+  },
+);
+
+it.each([true, false])(
+  'guides directory users to the matching managed command before RPC (Type ID %s)',
+  async (typeId) => {
+    const { chain, plan, state, signature } = await fixture(Network.testnet, typeId);
+    await publish(new Workspace(root), chain, plan, signature, true);
+    const options = { network: chain.network, output: root, typeId: true };
+    request.mockClear();
+    const run = (name: string) => runDeployments([name], 'deploy', options, hash('17'), new Set(), true);
+    const dir = path.join(root, 'dist');
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, 'counter.bc'), 'test artifact');
+    const { selected } = selectDeployArtifacts(dir);
+    expect(selected).toEqual([path.join(dir, 'counter.bc')]);
+    const hint = 'managed contract counter from directory runs. Use offckb contract ' + (typeId ? 'upgrade' : 'deploy');
+    // The export key matches, but this build is outside the recorded dist directory.
+    await expect(run(selected[0])).rejects.toThrow(hint + ' <artifact> --id <id>');
+    await expect(run(plan.artifact.file)).rejects.toThrow(hint + ' <artifact> --id <id> with');
+    await expect(run('counter')).rejects.toThrow(hint);
+    await expect(run('new.bc')).rejects.toThrow('offckb contract deploy <artifact> --type-id');
+    await expect(run('new.bc')).rejects.toThrow('contract upgrade <artifact> --id <id>');
+    expect(request).not.toHaveBeenCalled();
+    expect(state.attempts).toBe(1);
+  },
+);
+
+it.each(['dist/renamed.bc', undefined])('avoids an ID shortcut when the stored binding is %s', async (binding) => {
+  const { chain, ws, state } = await pendingFixture();
+  state.committed = true;
+  await reconcile(ws, chain);
+  ws.entries(chain.network)[0].file = binding;
+  ws.save();
+  request.mockClear();
+  await expect(
+    runDeployments(
+      ['dist/counter.bc'],
+      'deploy',
+      { network: chain.network, output: root },
+      hash('17'),
+      new Set(),
+      true,
+    ),
+  ).rejects.toThrow('contract upgrade <artifact> --id <id>');
+  await expect(
+    runDeployments(
+      ['dist/new.bc'],
+      'deploy',
+      { network: chain.network, output: root, typeId: true },
+      hash('17'),
+      new Set(),
+      true,
+    ),
+  ).rejects.toThrow('contract upgrade <artifact> --id <id>');
+  expect(request).not.toHaveBeenCalled();
+});
+
+it('keeps the selected .bc path explicit for a hard link to extensionless bytecode', async () => {
+  const { chain, ws, state } = await pendingFixture();
+  state.committed = true;
+  await reconcile(ws, chain);
+  const stored = path.join(root, 'bytecode');
+  const file = path.join(root, 'counter.bc');
+  fs.writeFileSync(stored, 'bytecode');
+  fs.linkSync(stored, file);
+  ws.entries(chain.network)[0].file = path.relative(process.cwd(), stored).split(path.sep).join('/');
+  ws.save();
+  request.mockClear();
+  await expect(
+    runDeployments([file], 'deploy', { network: chain.network, output: root }, hash('17'), new Set(), true),
+  ).rejects.toThrow('contract upgrade <artifact> --id <id>');
+  expect(request).not.toHaveBeenCalled();
+});
+
+it('rejects a scanned file bound to another managed ID after a rename before RPC', async () => {
+  const { chain, ws, state } = await pendingFixture();
+  state.committed = true;
+  await reconcile(ws, chain);
+  const file = path.join(root, 'counter.bc');
+  fs.writeFileSync(file, 'renamed artifact');
+  const other = structuredClone(ws.entries(chain.network)[0]);
+  other.id = 'other';
+  other.exportKey = 'other.bc';
+  other.file = path.relative(process.cwd(), file).split(path.sep).join('/');
+  ws.journal.contracts.push(other);
+  ws.save();
+  request.mockClear();
+  await expect(
+    runDeployments([file], 'deploy', { network: chain.network, output: root }, hash('17'), new Set(), true),
+  ).rejects.toThrow('This artifact belongs to another deployment (other)');
+  expect(request).not.toHaveBeenCalled();
+});
+
+it.each([true, false])('guides directory users with pending and spent records (Type ID %s)', async (typeId) => {
+  const { chain, ws, state } = await pendingFixture(typeId);
+  const file = path.join(root, 'counter.bc');
+  fs.writeFileSync(file, 'test artifact');
+  const run = () =>
+    runDeployments([file], 'deploy', { network: chain.network, output: root }, hash('17'), new Set(), true);
+  request.mockClear();
+  await expect(run()).rejects.toThrow('offckb contract status');
+  expect(request).not.toHaveBeenCalled();
+  state.spent = state.committed = true;
+  expect((await reconcile(ws, chain))[0].reason).toBe('cell_spent');
+  request.mockClear();
+  await expect(run()).rejects.toThrow(typeId ? 'offckb contract status' : 'offckb contract deploy');
+  expect(request).not.toHaveBeenCalled();
+});
+
+it('reports the receipt at warning level only after the transaction confirms', async () => {
+  const { chain, plan, ws, state } = await pendingFixture();
+  const [pending] = await reconcile(ws, chain);
+  reportDeployment(pending, root);
+  expect(logger.warn).toHaveBeenLastCalledWith(expect.stringContaining(`counter pending ${plan.txHash}.`));
+  state.committed = state.spent = true;
+  const [spent] = await reconcile(ws, chain);
+  const output = path.join(root, 'release $USER $(date)');
+  reportDeployment(spent, output);
+  expect(logger.warn).toHaveBeenLastCalledWith(
+    `Confirmed counter ${plan.txHash}. Dependency unavailable (cell_spent). Run offckb contract status --network testnet --output <directory>.\nOutput directory: ${output}`,
+  );
 });
 
 it('keeps confirmed history but withdraws a reorganized or spent dependency', async () => {
@@ -566,6 +799,15 @@ it('requires a sufficiently confirmed conflicting spend before releasing a block
   expect(() => assertCurrent(entry, chain)).not.toThrow();
   expect(disk.scripts.testnet).toEqual({});
   expect(state.attempts).toBe(1);
+
+  request.mockClear();
+  for (const typeId of [true, false]) {
+    const options = { network: chain.network, output: root, typeId };
+    await expect(runDeployments([plan.artifact.file], 'deploy', options, hash('17'), new Set(), true)).rejects.toThrow(
+      'offckb contract deploy <artifact> --id <id>' + (typeId ? ' --type-id' : '') + ' with',
+    );
+  }
+  expect(request).not.toHaveBeenCalled();
 
   // Historical inclusion can change after a conflict, even with no replacement.
   jest.spyOn(chainModule, 'deploymentChain').mockResolvedValue(chain);
@@ -995,6 +1237,10 @@ it('persists refreshed availability and an unchanged explicit rename without sig
     new Set(),
   );
   expect(result.releases[0].status).toBe('unchanged');
+  expect(logger.info).toHaveBeenCalledWith([
+    '  Type ID: ' + plan.typeId,
+    `  CCC: ${path.join(root, 'scripts.json')} → scripts.testnet["counter.bc"]`,
+  ]);
   const disk = new Workspace(root);
   expect(disk.scripts.testnet['counter.bc']?.codeHash).toBe(plan.typeId);
   expect(disk.entries(chain.network)[0].file).toMatch(/same\.bc$/);

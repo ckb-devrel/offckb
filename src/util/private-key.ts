@@ -7,6 +7,9 @@ export interface PrivateKeyInput {
 }
 
 export function resolvePrivateKey(input: PrivateKeyInput, defaultKey?: string): string {
+  if (input.privkeyFile != null && !input.privkeyFile.trim()) {
+    throw new Error('Expected a non-empty --privkey-file path.');
+  }
   if (input.privkey && input.privkeyFile) {
     throw new Error('Use only one of --privkey or --privkey-file.');
   }

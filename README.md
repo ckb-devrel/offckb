@@ -79,7 +79,7 @@ Commands:
   fiber logs --node <id>                        Show the log of a fiber node
   fiber clean                                   Clean the fiber environment
   create [options] [project-name]               Create a new CKB Smart Contract project in JavaScript.
-  deploy [options]                              Deploy contracts to different networks, only supports devnet and testnet
+  deploy [options]                              Deploy a file or directory on Devnet or Testnet
   contract [command]                            Deploy, review and recover contracts with managed ckb-cli
   debug [options]                               Quickly debug transaction with tx-hash
   system-scripts [options]                      Print/Output system scripts of the CKB blockchain
@@ -269,8 +269,41 @@ The default network is Devnet. The default record directory is `./deployment`. U
 For a Testnet shortcut, supply a funded dedicated key with `--privkey-file` or `OFFCKB_PRIVATE_KEY` and confirm the prompt. CI requires `--yes`. Both quick commands reject built-in public Testnet keys and Mainnet. To review the exact fee and inputs before signing, use the [reviewed workflow](#review-and-submit-a-deployment).
 
 ```sh
-offckb contract deploy dist/counter.bc --network testnet --id counter --type-id --privkey-file "$TESTNET_KEY_FILE"
-offckb contract upgrade counter --network testnet --privkey-file "$TESTNET_KEY_FILE"
+offckb contract deploy dist/counter.bc --network testnet --id counter --type-id --privkey-file "${TESTNET_KEY_FILE:?Set TESTNET_KEY_FILE to a dedicated Testnet key file}"
+offckb contract upgrade counter --network testnet --privkey-file "${TESTNET_KEY_FILE:?Set TESTNET_KEY_FILE to a dedicated Testnet key file}"
+```
+
+#### Switching a project from Devnet to Testnet
+
+Run `offckb balance "$TESTNET_ADDRESS" --network testnet --no-udt` for the address corresponding to your dedicated key. If needed, [request test CKB](#testnet-faucet-deposit---network-testnet) before deploying. Choose a tier that covers the code size, Cell overhead and fees. A 10 KiB binary alone occupies 10,240 CKB.
+
+Keep the same output directory and deploy once on Testnet before upgrading there. Each network has its own history and Type IDs. Use `contract deploy` for a single file with a stable ID. The v4 deploy script scans `dist` and does not forward `--only` or `--exclude`. If the selection includes a managed contract, the entire run stops. Update managed contracts individually. For the remaining files, run `offckb deploy --target dist` directly with `--only` or `--exclude` and the same network and output directory.
+
+The first directory deployment below requires **no managed Testnet entries** in the selected output directory. If you already ran the single-file example above, even `--only` cannot create a new Type ID there. Use `offckb contract deploy build/release/beta --network testnet --type-id --privkey-file "${TESTNET_KEY_FILE:?Set TESTNET_KEY_FILE to a dedicated Testnet key file}"` for each new contract and `contract upgrade` for subsequent versions. The directory command can still upgrade its own existing Type IDs until you adopt them with `contract`.
+
+```sh
+# Rust ELF files in an existing project. Use --type-id from the first deployment.
+offckb deploy --target build/release --network testnet --type-id --privkey-file "${TESTNET_KEY_FILE:?Set TESTNET_KEY_FILE to a dedicated Testnet key file}"
+# After rebuilding only beta
+offckb deploy --target build/release --only beta --network testnet --type-id --privkey-file "${TESTNET_KEY_FILE:?Set TESTNET_KEY_FILE to a dedicated Testnet key file}"
+offckb contract list --network testnet
+offckb contract status --network testnet
+offckb contract status beta --network testnet
+offckb contract history beta --network testnet
+```
+
+`list` shows the last local snapshot. `status` checks the network and refreshes the exports. Both overviews show the ID, export key when different, availability and transaction hash. Pass an ID or transaction hash to `status` for details. For scripts, use `offckb --json contract status --network testnet` and read `records`.
+
+After status reports `usable`, use the **export key** printed by the CLI. It can differ from the contract ID. For example, `--id counter` on `dist/counter.bc` normally exports `counter.bc`. CKB identifies the script by code hash, hash type and application-specific args.
+
+```js
+import { readFileSync } from 'node:fs';
+import { ccc } from '@ckb-ccc/core';
+
+const scripts = JSON.parse(readFileSync('deployment/scripts.json', 'utf8'));
+const beta = scripts.testnet['beta'];
+if (!beta) throw new Error('Check offckb contract status beta --network testnet');
+const deps = beta.cellDeps.map(({ cellDep }) => ccc.CellDep.from(cellDep));
 ```
 
 #### Existing projects and directory deployments
@@ -358,11 +391,11 @@ offckb --json contract status counter --network mainnet
 
 OffCKB records the signed intent in `deployments.json` and removes the previous export for that key before broadcasting. It exports the new `scripts.json` entry only after verifying the canonical transaction and live Cell. Confirmation counts include the containing block.
 
-| Network | Confirmations | What to do after submission |
-| --- | ---: | --- |
-| Devnet | 1 | The quick command waits for confirmation. |
-| Testnet | 2 | The command waits up to two minutes, then reports a pending transaction. |
-| Mainnet | 24 | A matching node response returns `pending` immediately. Run `contract status` until `usable` is true. |
+| Network | Confirmations | What to do after submission                                                                           |
+| ------- | ------------: | ----------------------------------------------------------------------------------------------------- |
+| Devnet  |             1 | The quick command waits for confirmation.                                                             |
+| Testnet |             2 | The command waits up to two minutes, then reports a pending transaction.                              |
+| Mainnet |            24 | A matching node response returns `pending` immediately. Run `contract status` until `usable` is true. |
 
 Run `offckb contract status [id-or-tx-hash] --network <network>` after an interruption, timeout or chain reorganization. It checks all records for the network and repairs exports. `list` and `history` read local state only. Check `deployments-status.json` for availability and the `scripts.json` checksum. A pending or spent Cell, a chain change or a split export must not be used as a dependency. If the export checksum or generation is inconsistent, OffCKB withholds unchecked dependencies until a full pass succeeds for that network. Run status for each network listed in `deployments-status.json` under `unverifiedNetworks`. OffCKB checks both the recorded migration and the file the legacy reader would select. A migration must include a nonnegative integer `occupied_capacity`. The additional minimum and actual capacity fields are optional. Ordinary status checks rebuild missing migrations and bound TOML files. If an existing file conflicts with the verified record, OffCKB leaves it in place for inspection and withholds the export (`export_conflict`). Status still checks other deployments and reports local file conflicts together. Back up the conflicting file, restore the expected version or move it outside the deployment directory, then run status again. The journal records the TOML digest or its absence before submission, so a file edited while a transaction is pending stays intact. Legacy code dependencies use the same confirmation thresholds. OffCKB keeps temporarily unavailable entries for future status checks and restores only matching live Cells with no competing owner.
 

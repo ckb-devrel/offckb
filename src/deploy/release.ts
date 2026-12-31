@@ -535,12 +535,16 @@ export async function importVersion(
   return (await stageImport(ws, chain, id, receipt, point, file, key, managed, !!receipt && !receipt.type_id)).commit();
 }
 
+export function isSpentPlain(entry: RecordEntry) {
+  const current = latest(entry);
+  return entry.unavailable === 'cell_spent' && !!current && !current.receipt.type_id;
+}
+
 export function assertCurrent(entry: RecordEntry | undefined, chain: DeployChain, plainDeploy = false) {
   if (!entry) return;
   if (entry.archivePending) throw new Error('Run contract status to finish rollback recovery.');
   if (entry.pending) throw new Error('Deployment pending. Check contract status before deploying again.');
-  const current = latest(entry);
-  const replaceable = plainDeploy && entry.unavailable === 'cell_spent' && current && !current.receipt.type_id;
+  const replaceable = plainDeploy && isSpentPlain(entry);
   if ((entry.unavailable && !replaceable) || !sameChain(entry, chain))
     throw new Error('Deployment unavailable on this chain. Run contract status and check the output directory.');
 }
@@ -956,6 +960,11 @@ export async function historicalStatus(ws: Workspace, chain: DeployChain, hash: 
   return records;
 }
 
+export function statusHint(network: Network, output: string) {
+  // A path displayed for reference is not a quoted shell argument.
+  return `Run offckb contract status --network ${network} --output <directory>.\nOutput directory: ${output}`;
+}
+
 export async function publish(
   ws: Workspace,
   chain: DeployChain,
@@ -1046,13 +1055,5 @@ export async function publish(
   } catch (e) {
     logger.warn('Confirmation was interrupted: ' + (e as Error).message);
   }
-  throw new Error(
-    'Deployment pending ' +
-      plan.txHash +
-      '. Run offckb contract status --network ' +
-      chain.network +
-      ' --output ' +
-      ws.root +
-      ' before retrying.',
-  );
+  throw new Error(`Deployment pending ${plan.txHash}. Check before retrying. ${statusHint(chain.network, ws.root)}`);
 }

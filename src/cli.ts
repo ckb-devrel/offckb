@@ -266,11 +266,11 @@ program
 const deployCommand = mainnetForkOverrideOption(
   program
     .command('deploy')
-    .description('Deploy contracts to different networks, only supports devnet and testnet')
+    .description('Deploy a file or directory on Devnet or Testnet')
     .option('--network <network>', 'Specify the network to deploy to', 'devnet')
     .option('--target <target>', 'Specify the script binaries file/folder path to deploy', './')
     .option('-o, --output <output>', 'Specify the output folder path for the deployment record files', './deployment')
-    .option('-t, --type-id', 'Specify if use upgradable type id to deploy the script')
+    .option('-t, --type-id', 'Create or upgrade Type IDs by artifact name')
     .option('--privkey <privkey>', 'Specify the private key to deploy scripts (visible in shell history)')
     .option('--privkey-file <path>', 'Read the private key from a local file')
     .option(
@@ -324,7 +324,11 @@ for (const action of ['deploy', 'upgrade']) {
     recordsOptions(
       contractCommand
         .command(action)
-        .description(action === 'deploy' ? 'Deploy a contract in one step' : 'Upgrade a Type ID contract in one step'),
+        .description(
+          action === 'deploy'
+            ? 'Deploy one artifact with an optional stable --id'
+            : 'Upgrade a Type ID contract in one step',
+        ),
       true,
     ),
   )
@@ -361,8 +365,8 @@ for (const action of ['list', 'status', 'history', 'retry', 'recover']) {
   const cmd = recordsOptions(
     contractCommand.command(action).description(
       {
-        list: 'List local records',
-        status: 'Reconcile confirmations and refresh script exports',
+        list: 'List local deployment records without contacting the network',
+        status: 'Check the network and refresh exports. Pass an ID or transaction hash for details',
         history: 'Show recorded releases',
         retry: 'Recheck or retry an approved pending or rolled-back transaction',
         recover: 'Release a blocked deployment with a confirmed conflicting spend',

@@ -238,9 +238,11 @@ try {
   await assert.rejects(prepare('deploy', file, '--plan', 'first.json'), /overwrite/);
   await signAndCheck(first);
   console.log('PASS plain and Type ID preparation, no submission or deployment records');
-  await invoke('deploy', '--network', 'devnet', '--type-id', '--target', file, '--yes');
+  const deployed = await invoke('deploy', '--network', 'devnet', '--type-id', '--target', file, '--yes');
   const recordPath = path.join(project, 'deployment', 'scripts.json');
   const old = json(recordPath).devnet[file];
+  assert(deployed.includes('Type ID: ' + old.codeHash));
+  assert(deployed.includes(`scripts.devnet[${JSON.stringify(file)}]`));
   const same = await prepare('upgrade', file);
   assert.equal(same.status, 'unchanged');
   assert.equal(same.transaction, null);
@@ -381,36 +383,51 @@ try {
     for (const [name, data] of Object.entries(files)) fs.writeFileSync(path.join(app, 'dist', name), data);
     const key = path.join(project, 'test.key');
     const runTemplate = (...extra) =>
-      promisify(execFile)(
-        process.execPath,
-        ['deploy.mjs', '--', '--network', 'devnet', '--yes', '--privkey-file', key, ...extra],
-        {
-          cwd: app,
-          env: {
-            ...env,
-            PATH: app + path.delimiter + env.PATH,
-            LOCAL_NODE: process.execPath,
-            LOCAL_CLI: cli,
-            OFFCKB_DEPLOYMENT_DIR: '',
-          },
-          timeout: 120000,
+      promisify(execFile)(process.execPath, ['deploy.mjs', '--', '--network', 'devnet', '--yes', ...extra], {
+        cwd: app,
+        env: {
+          ...env,
+          PATH: app + path.delimiter + env.PATH,
+          LOCAL_NODE: process.execPath,
+          LOCAL_CLI: cli,
+          OFFCKB_DEPLOYMENT_DIR: '',
         },
-      );
+        timeout: 120000,
+      });
+    await assert.rejects(runTemplate('--privkey-file', ''), /non-empty --privkey-file/);
     await assert.rejects(runTemplate('--output', ''), /Expected a deployment directory/);
-    const { stdout, stderr } = await runTemplate('--output', 'deployment-devnet-2');
+    const { stdout, stderr } = await runTemplate('--privkey-file', key, '--output', 'deployment-devnet-2');
     assert(!(stdout + stderr).includes(read(key).trim()));
     assert(!fs.existsSync(path.join(app, 'deployment')));
     const scripts = json(path.join(app, 'deployment-devnet-2', 'scripts.json')).devnet;
     for (const [name, data] of Object.entries(files)) {
       assert.equal(scripts[name].dataHash, ccc.hashCkb(data));
       assert.equal(scripts[name].hashType, 'data2');
+      assert(stdout.includes('Data hash: ' + scripts[name].codeHash));
+      assert(stdout.includes(`scripts.devnet[${JSON.stringify(name)}]`));
     }
     fs.rmSync(path.join(app, 'dist', 'second.bc'));
-    await runTemplate();
+    await runTemplate('--privkey-file', key);
     assert.equal(
       json(path.join(app, 'deployment', 'scripts.json')).devnet['first.bc'].dataHash,
       ccc.hashCkb(files['first.bc']),
     );
+    // Follow the generated deployment guide with both record directories.
+    for (const [dir, names] of [
+      ['deployment', ['first.bc']],
+      ['deployment-devnet-2', Object.keys(files)],
+    ]) {
+      for (const action of ['list', 'status']) {
+        const { records } = await contract(action, '--network', 'devnet', '--output', path.join(app, dir));
+        assert.deepEqual(records.map((r) => r.id).sort(), names);
+        assert(records.every((r) => r.usable));
+      }
+    }
+    // Declining a deployment is a successful CLI exit without any broadcast.
+    fs.writeFileSync(path.join(app, 'offckb'), '#!/bin/sh\necho "Deployment cancelled."\n');
+    const cancelled = await runTemplate();
+    assert.match(cancelled.stdout, /Deployment cancelled/);
+    assert.doesNotMatch(cancelled.stdout, /successfully deployed|deployment completed/i);
     console.log(
       'PASS v4 template with empty environment fallback, explicit output, private key file and two .bc contracts including 450 KiB',
     );

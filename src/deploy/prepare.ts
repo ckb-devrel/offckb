@@ -234,7 +234,20 @@ export async function prepareContract(
       };
       write('migrations/2000-01-01-000000.json', JSON.stringify({ cell_recipes: [cell], dep_group_recipes: [] }));
     }
-    return tool.generate(address, FEE_RATE);
+    try {
+      return await tool.generate(address, FEE_RATE);
+    } catch (error) {
+      if (
+        tool.network !== Network.testnet ||
+        !(error instanceof Error) ||
+        !error.message.includes('No live cell found from address')
+      )
+        throw error;
+      throw new Error(
+        `${error.message}\nCheck spendable CKB with offckb balance ${address} --network testnet --no-udt. ` +
+          'To fund a dedicated account from the Pudge faucet, see offckb deposit --help.',
+      );
+    }
   }
   const info = supplied ?? (await generate());
   const verified = await verifyPrepared(info, {

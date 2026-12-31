@@ -4,14 +4,35 @@ import { JsonRpcTransformers as rpc } from '@ckb-ccc/core/advanced';
 import { Network } from '../type/base';
 import { logger } from '../util/logger';
 import { normalizePrivKey } from '../util/validator';
+import { formatShannonsInCkb } from './capacity';
 import { deploymentChain, networkOf } from './chain';
 import { withDeployTool } from './ckb-cli';
 import { addressForKey, safeName } from './identity';
 import { findReceipt, prepareContract, PrepareOptions, readReceipt, selectContract, Selection } from './prepare';
-import { assertCurrent, stageImport, publish, refreshEntry } from './release';
+import { assertCurrent, isSpentPlain, stageImport, publish, refreshEntry, statusHint } from './release';
 import { deploymentArtifactPath } from './toml';
 import { signPlan } from './sign';
-import { artifactKeys, latest, Workspace, withOutputLock } from './workspace';
+import { artifactKeys, latest, RecordEntry, Workspace, withOutputLock } from './workspace';
+
+function managedDirectoryError(ws: Workspace, owner: RecordEntry, typeId = false) {
+  const { usable, lastConfirmed, reason } = ws.summary(owner);
+  const recovered =
+    reason === 'input_conflict' && !owner.unavailable && !owner.ownershipWithdrawn && !owner.artifactWithdrawn;
+  const prefix = `Exclude managed contract ${owner.id} from directory runs. Use offckb contract`;
+  const options = 'with the same --network and --output.';
+  if (owner.pending || owner.archivePending || !(usable || isSpentPlain(owner) || recovered))
+    return new Error(`${prefix} status for this ID ${options}`);
+
+  const command = lastConfirmed?.type_id ? 'upgrade' : 'deploy';
+  const mode = !lastConfirmed && typeId ? ' --type-id' : '';
+  return new Error(
+    `${prefix} ${command} <artifact> --id <id>${mode} ${options} ` +
+      'Verify the artifact and ID before proceeding. For a new contract, choose a different filename and ID.' +
+      (typeId && lastConfirmed && !lastConfirmed.type_id
+        ? ' The existing plain deployment cannot become a Type ID.'
+        : ''),
+  );
+}
 
 function selection(ws: Workspace, action: string, target: string, opt: PrepareOptions, legacy = false): Selection {
   const network = networkOf(opt.network);
@@ -25,15 +46,27 @@ function selection(ws: Workspace, action: string, target: string, opt: PrepareOp
   const id = safeName(opt.id ?? byId?.id ?? explicit?.name ?? base);
   const entry = entries.find((c) => c.id === id);
   const name = entry?.exportKey ?? explicit?.name ?? base;
+  // Scans use basenames, while a managed ID may differ from its export key.
+  // Verify that owner solely for the diagnostic. Never adopt it for a batch.
+  if (legacy && !entry && id === name) {
+    const owner = entries.find((c) => c.managed && c.exportKey === name);
+    if (owner) {
+      ws.lookup(network, owner.id, name);
+      ws.assertArtifact(network, owner.id, file);
+      throw managedDirectoryError(ws, owner, opt.typeId);
+    }
+  }
   ws.lookup(network, id, name);
   ws.assertArtifact(network, id, file);
   if (!(entry && (opt.id || byId)) && entries.some((c) => c !== entry && (c.exportKey === base || c.id === base)))
     throw new Error('This artifact belongs to another deployment. Specify its --id.');
-  if (legacy && entry?.managed)
-    throw new Error('Use contract upgrade or contract deploy for managed contract ' + entry.id);
-  if (entry?.pending) throw new Error('Deployment is pending. Run contract status.');
-  if (explicit && action !== 'upgrade') throw new Error('--migration requires prepare upgrade');
+  if (entry?.pending)
+    throw new Error(
+      `Deployment is pending for ${id}. Run offckb contract status --network ${network} with the same --output before deploying again.`,
+    );
+  if (legacy && entry?.managed) throw managedDirectoryError(ws, entry, opt.typeId);
   const known = entry && latest(entry)?.receipt;
+  if (explicit && action !== 'upgrade') throw new Error('--migration requires prepare upgrade');
   if (entry && known && !entry.file) {
     try {
       ws.snapshotBinding(entry, file);
@@ -61,7 +94,8 @@ function selection(ws: Workspace, action: string, target: string, opt: PrepareOp
   if (legacy && opt.typeId && prior?.type_id) action = 'upgrade';
   if (legacy && opt.typeId && !prior && entries.some((c) => c.managed))
     throw new Error(
-      'Unrecognized Type ID target in a managed project. Use contract deploy --type-id for a new contract.',
+      `Cannot create a new Type ID for ${name} in a directory run because this ${network} project has managed contracts. ` +
+        'For a new contract use offckb contract deploy <artifact> --type-id with the same --network and --output. For an existing Type ID verify the artifact and ID, then use offckb contract upgrade <artifact> --id <id>.',
     );
   if (action === 'deploy' && prior?.type_id)
     throw new Error('This name belongs to a Type ID. Use contract upgrade or choose a new name.');
@@ -174,15 +208,7 @@ export async function runDeployments(
             return { id: item.id, status: plan.status, txHash: plan.previous?.outPoint.tx_hash };
           }
           logger.info(
-            'Prepared ' +
-              plan.name +
-              ' on ' +
-              network +
-              ' · ' +
-              plan.outputCapacity +
-              ' shannons · fee ' +
-              plan.fee +
-              ' shannons',
+            `Prepared ${plan.name} on ${network} · ${formatShannonsInCkb(BigInt(plan.outputCapacity))} · fee ${plan.fee} shannons`,
           );
           const signature = await signPlan(tool, plan, signingKey);
           return { plan, signature };
@@ -198,11 +224,34 @@ export async function runDeployments(
           if (!legacy) entry.managed = true;
           ws.rebind(entry, item.file);
         }
+        releases.push(result);
+        reportDeployment(ws.summary(entry), ws.root, result.status);
+        continue;
       }
-      const release = result.plan ? await publish(ws, chain, result.plan, result.signature, !legacy) : result;
+      const release = await publish(ws, chain, result.plan, result.signature, !legacy);
       releases.push(release);
-      logger.info(item.name + ' ' + release.status + ' ' + release.txHash);
+      reportDeployment(release, ws.root);
     }
     return { network, releases };
   });
+}
+
+export function reportDeployment(release: ReturnType<Workspace['summary']>, output: string, status = release.status) {
+  const { id, network, exportKey, txHash, lastConfirmed } = release;
+  if (!release.usable || !lastConfirmed) {
+    const confirmed = release.status === 'confirmed' || release.reason === 'cell_spent';
+    const receipt =
+      confirmed && lastConfirmed && lastConfirmed.tx_hash === txHash
+        ? `Confirmed ${id} ${txHash}`
+        : `${id} ${status} ${txHash}`;
+    logger.warn(
+      `${receipt}. Dependency unavailable (${release.reason ?? release.status}). ${statusHint(network, output)}`,
+    );
+    return;
+  }
+  logger.info(`${id} ${status} ${txHash}`);
+  logger.info([
+    lastConfirmed.type_id ? `  Type ID: ${lastConfirmed.type_id}` : `  Data hash: ${lastConfirmed.data_hash}`,
+    `  CCC: ${path.join(output, 'scripts.json')} → scripts.${network}[${JSON.stringify(exportKey)}]`,
+  ]);
 }
