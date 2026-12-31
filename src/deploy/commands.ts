@@ -1,6 +1,6 @@
-import { BatchFailure, batchResult, BatchRelease } from './results';
+import { BatchFailure, batchResult, BatchRelease, SubmissionProgress } from './results';
 import { isBuiltInDevKey } from '../util/fork-safety';
-import fs from 'node:fs';
+import { activeBinding, missingManagedBuild } from './mode';
 import path from 'node:path';
 import { ccc } from '@ckb-ccc/core';
 import { JsonRpcTransformers as rpc } from '@ckb-ccc/core/advanced';
@@ -48,15 +48,27 @@ function selection(ws: Workspace, action: string, target: string, opt: PrepareOp
   const explicit = opt.migration ? readReceipt(opt.migration) : undefined;
   // A scan selects a file, never an ID shortcut. Reuse a managed binding
   // only when the recorded project path agrees with the selected build.
-  const owner = legacy
-    ? entries.find((c) => c.managed && (c.exportKey === base || c.id === base || c.file === file))
+  const bound = legacy ? entries.filter((c) => activeBinding(c) && c.file === file) : [];
+  if (bound.length > 1) throw new Error('Ambiguous artifact ownership. Specify the contract ID explicitly.');
+  const named = legacy
+    ? entries.find((c) => [c.exportKey, c.id].some((n) => ws.nameKey(n) === ws.nameKey(base)))
     : undefined;
+  const binding = bound[0];
+  if (binding && named && binding !== named)
+    throw new Error('This artifact belongs to another deployment (' + binding.id + '). Specify its --id.');
+  const owner = binding?.managed ? binding : named?.managed ? named : undefined;
+  if (
+    owner &&
+    owner.exportKey !== base &&
+    (ws.scripts[network][base] || findReceipt('inspect', base, { network, output: ws.root }))
+  )
+    throw new Error('Artifact basename conflicts with a legacy deployment. Specify its --id.');
   const id = safeName(opt.id ?? byId?.id ?? owner?.id ?? explicit?.name ?? base);
   const entry = entries.find((c) => c.id === id);
   const name = entry?.exportKey ?? explicit?.name ?? base;
   ws.lookup(network, id, name);
   ws.assertArtifact(network, id, file);
-  if (owner && (owner.file !== file || !ws.summary(owner).usable || owner.archivePending))
+  if (owner && (!activeBinding(owner) || owner.file !== file || !ws.summary(owner).usable || owner.archivePending))
     throw managedDirectoryError(ws, owner, opt.typeId);
   if (!(entry && (opt.id || byId)) && entries.some((c) => c !== entry && (c.exportKey === base || c.id === base)))
     throw new Error('This artifact belongs to another deployment. Specify its --id.');
@@ -92,7 +104,7 @@ function selection(ws: Workspace, action: string, target: string, opt: PrepareOp
   if (!prior && ws.scripts[network][name])
     throw new Error('Export key already exists without a matching receipt. Import it first.');
   if (legacy && opt.typeId && prior?.type_id) action = 'upgrade';
-  if (legacy && opt.typeId && !prior && entries.some((c) => c.managed && (!c.file || !fs.existsSync(c.file))))
+  if (legacy && opt.typeId && !prior && missingManagedBuild(entries))
     throw new Error(
       `Cannot create a new Type ID for ${name} in a directory run because a managed contract has a missing or unbound artifact on ${network}. ` +
         'For a new contract use offckb contract deploy <artifact> --type-id with the same --network and --output. For an existing Type ID verify the artifact and ID, then use offckb contract upgrade <artifact> --id <id>.',
@@ -128,7 +140,7 @@ export async function preview(action: string, artifact: string, opt: PrepareOpti
 export async function runDeployments(
   targets: string[],
   action: string,
-  options: PrepareOptions & { privkeyFile?: string | null; skipped?: number },
+  options: PrepareOptions & { privkeyFile?: string | null; skipped?: number; firstOnly?: boolean },
   key: string,
   reserved: ReadonlySet<string>,
   legacy = false,
@@ -142,6 +154,13 @@ export async function runDeployments(
   return withOutputLock(options.output ?? 'deployment', async (ws) => {
     // Resolve the entire batch and its ownership before the first broadcast.
     const selected = targets.map((t) => selection(ws, action, t, { ...options, from }, legacy));
+    if (
+      options.firstOnly &&
+      selected.some((item) => item.action === 'upgrade' || ws.lookup(network, item.id, item.name))
+    )
+      throw new Error(
+        'Deployment history changed after the prompt. Review it and use --type-id explicitly to upgrade.',
+      );
     const names = new Set<string>();
     const artifacts = new Set<string>();
     for (const item of selected) {
@@ -169,6 +188,8 @@ export async function runDeployments(
       if (entry) {
         await refreshEntry(ws, chain, entry);
         ws.save();
+        if (legacy && entry.managed && !ws.summary(entry).usable)
+          throw managedDirectoryError(ws, entry, options.typeId);
         assertCurrent(entry, chain, !item.typeId);
         owner = latest(entry)?.lock;
       } else {
@@ -198,16 +219,18 @@ export async function runDeployments(
           imports.set(item, staged);
         }
       }
-      if (item.receipt && !owner)
+      const requireOwner = item.receipt || (legacy && entry?.managed);
+      if (requireOwner && !owner)
         throw new Error(
           'No active deployment for ' + item.id + '. Run offckb contract import with the matching receipt first.',
         );
-      if (item.receipt && owner && new ccc.Address(rpc.scriptTo(owner), 'ckt').toString() !== from)
+      if (requireOwner && owner && new ccc.Address(rpc.scriptTo(owner), 'ckt').toString() !== from)
         throw new Error('The selected account does not control ' + item.name);
     }
     for (const item of selected) ws.preflightExport(network, item.name);
     const releases: BatchRelease[] = [];
     for (const item of selected) {
+      const progress: SubmissionProgress = {};
       try {
         const result = await withDeployTool(
           reserved,
@@ -238,18 +261,18 @@ export async function runDeployments(
           continue;
         }
         const managed = !legacy || !!ws.lookup(network, item.id, item.name)?.managed;
-        const release = await publish(ws, chain, result.plan, result.signature, managed);
+        const release = await publish(ws, chain, result.plan, result.signature, managed, false, progress);
         releases.push(release);
         reportDeployment(release, ws.root);
       } catch (error) {
         if (!legacy) throw error;
-        const pending = ws.entries(network).find((c) => c.id === item.id)?.pending;
         const remaining = selected.length - releases.length - 1;
-        if (pending) releases.push({ id: item.id, status: 'pending', txHash: pending.plan.txHash });
+        if (progress.status)
+          releases.push({ id: item.id, status: progress.status, txHash: progress.txHash, usable: false });
         throw new BatchFailure(error, {
           network,
           stoppedAt: item.id,
-          ...batchResult(releases, options.skipped ?? 0, pending ? 0 : 1, remaining),
+          ...batchResult(releases, options.skipped ?? 0, progress.status ? 0 : 1, remaining),
         });
       }
     }

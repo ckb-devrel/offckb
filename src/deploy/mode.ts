@@ -4,13 +4,24 @@ import path from 'node:path';
 import { logger } from '../util/logger';
 import { Network } from '../type/base';
 import { deploymentArtifactPath } from './toml';
-import { Workspace } from './workspace';
+import { findReceipt } from './prepare';
+import { Workspace, RecordEntry } from './workspace';
+
+export function activeBinding(entry: RecordEntry) {
+  return !!entry.file && !entry.artifactWithdrawn && !entry.ownershipWithdrawn;
+}
+
+export function missingManagedBuild(entries: RecordEntry[]) {
+  return entries.some(
+    (c) => c.managed && (!activeBinding(c) || !fs.statSync(c.file, { throwIfNoEntry: false })?.isFile()),
+  );
+}
 
 export async function firstDeploymentMode(
   network: Network,
   output: string,
   targets: string[],
-  options: { typeId?: boolean; yes?: boolean; id?: string },
+  options: { typeId?: boolean; yes?: boolean; id?: string; directoryRun?: boolean },
 ) {
   if (
     options.typeId ||
@@ -24,6 +35,7 @@ export async function firstDeploymentMode(
   const ws = new Workspace(path.resolve(output));
   const entries = ws.entries(network);
 
+  if (ws.recoveryHint(network) || (options.directoryRun && missingManagedBuild(entries))) return false;
   if (
     targets.some((file) => {
       const name = path.basename(file);
@@ -31,7 +43,7 @@ export async function firstDeploymentMode(
       return (
         entries.some((c) => c.id === options.id || c.id === name || c.exportKey === name || c.file === binding) ||
         ws.scripts[network][name] ||
-        fs.existsSync(path.join(output, network, name, 'migrations'))
+        findReceipt('inspect', name, { network, output })
       );
     })
   )

@@ -1,3 +1,4 @@
+import type { SubmissionProgress } from './results';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ccc } from '@ckb-ccc/core';
 import { JsonRpcTransformers as rpc } from '@ckb-ccc/core/advanced';
@@ -261,7 +262,12 @@ async function refreshInclusion(chain: DeployChain, v: Version) {
   }
 }
 
-export async function refreshEntry(ws: Workspace, chain: DeployChain, entry: RecordEntry) {
+export async function refreshEntry(
+  ws: Workspace,
+  chain: DeployChain,
+  entry: RecordEntry,
+  progress?: SubmissionProgress,
+) {
   if (!sameChain(entry, chain)) {
     entry.unavailable = 'chain_changed';
     return;
@@ -298,6 +304,7 @@ export async function refreshEntry(ws: Workspace, chain: DeployChain, entry: Rec
     )
       throw new Error('Confirmed deployment differs from the intended code, Type ID, capacity or lock.');
     v.approvalDigest = plan.approvalDigest;
+    if (progress) progress.status = 'confirmed';
     promote(ws, entry, v, spent);
   } else if (active) {
     if (!sameReceipt(active.receipt, v.receipt) || !rpc.scriptTo(active.lock).eq(rpc.scriptTo(v.lock)))
@@ -972,6 +979,7 @@ export async function publish(
   signature: Signature,
   managed: boolean,
   retry = false,
+  progress: SubmissionProgress = {},
 ) {
   let entry = ws.lookup(chain.network, plan.contractId, plan.name);
   let attempts = 0;
@@ -1041,18 +1049,31 @@ export async function publish(
   ws.save();
   logger.info('Submitting ' + plan.name + ' ' + plan.txHash);
   try {
+    // Only a persisted intent can reach the RPC. A lost response leaves submission uncertain.
+    progress.txHash = plan.txHash;
+    progress.status = 'uncertain';
     const returned = await callJsonRpc(chain.rpcUrl, 'send_transaction', [tx]);
     if (returned !== plan.txHash) throw new Error('Unexpected transaction hash returned by node.');
+    progress.status = 'pending';
     // Mainnet finality typically outlasts an interactive command. The durable
     // intent is enough for status to resume without another signature or send.
     if (chain.network === Network.mainnet) return ws.summary(entry);
     const deadline = Date.now() + (chain.network === Network.devnet ? 60000 : 120000);
     do {
-      await refreshEntry(ws, chain, entry);
+      await refreshEntry(ws, chain, entry, progress);
       if (!entry.pending) return ws.summary(entry);
       await delay(chain.network === Network.devnet ? 500 : 4000);
     } while (Date.now() < deadline);
   } catch (e) {
+    if ((progress as SubmissionProgress).status === 'confirmed')
+      throw new Error(
+        'Confirmed ' +
+          plan.txHash +
+          ' but failed to save deployment records. ' +
+          statusHint(chain.network, ws.root) +
+          ' ' +
+          (e as Error).message,
+      );
     logger.warn('Confirmation was interrupted: ' + (e as Error).message);
   }
   throw new Error(`Deployment pending ${plan.txHash}. Check before retrying. ${statusHint(chain.network, ws.root)}`);

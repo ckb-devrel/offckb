@@ -183,6 +183,29 @@ describe('deploy command Phase 0 guardrails and filtering', () => {
     expect(mockDeployBinaries.mock.calls[0][3]).toBe(true);
   });
 
+  it('fails a batch with unavailable results while retaining all transaction references', async () => {
+    fs.writeFileSync(path.join(tmpDir, 'sample.bc'), 'code');
+    const releases = [
+      { id: 'one', status: 'confirmed', txHash: 'a' },
+      { id: 'two', status: 'unavailable', txHash: 'b' },
+      { id: 'three', status: 'pending', txHash: 'c' },
+    ];
+    mockDeployBinaries.mockResolvedValueOnce({ releases });
+    await expect(deploy({ network: Network.devnet, target: tmpDir, yes: true })).rejects.toMatchObject({
+      details: { releases, counts: { deployed: 1, failed: 1, pending: 1 } },
+    });
+    expect(logger.result).not.toHaveBeenCalled();
+  });
+
+  it('offers upgrades with an empty migration directory', async () => {
+    setTty(true);
+    const output = path.join(tmpDir, 'records');
+    fs.mkdirSync(path.join(output, 'devnet', 'counter.bc', 'migrations'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'counter.bc'), 'code');
+    await deploy({ network: Network.devnet, target: tmpDir, output });
+    expect(mockDeployBinaries.mock.calls[0][4].firstOnly).toBe(true);
+  });
+
   it('redirects mainnet deployments to the reviewed workflow before signing', async () => {
     await expect(deploy({ network: Network.mainnet, target: './', privkey: BUILTIN_KEY, yes: true })).rejects.toThrow(
       /Mainnet requires offckb contract prepare/,

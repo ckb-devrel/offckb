@@ -276,6 +276,7 @@ const deployCommand = mainnetForkOverrideOption(
       './deployment',
     )
     .option('-t, --type-id', 'Create or upgrade Type IDs by artifact name')
+    .option('--bytecode-only', 'Restrict selection to .bc files even with --only')
     .option('--fail-on-empty', 'Fail if no deployable artifacts match')
     .option('--privkey <privkey>', 'Specify the private key to deploy scripts (visible in shell history)')
     .option('--privkey-file <path>', 'Read the private key from a local file')
@@ -295,6 +296,12 @@ const deployCommand = mainnetForkOverrideOption(
 const contractCommand = program
   .command('contract')
   .description('Deploy, review and recover contracts with managed ckb-cli');
+function validateDeploymentDirectory(cmd: Command) {
+  const output = cmd.opts().output;
+  if (typeof output === 'string' && (!output.trim() || output.startsWith('-')))
+    throw new Error('Expected a deployment directory.');
+}
+deployCommand.hook('preAction', validateDeploymentDirectory);
 function networkOptions(cmd: Command, quick = false) {
   return cmd
     .addOption(
@@ -305,11 +312,13 @@ function networkOptions(cmd: Command, quick = false) {
     .allowExcessArguments(false);
 }
 function recordsOptions(cmd: Command, quick = false) {
-  return networkOptions(cmd, quick).option(
-    '-o, --output <directory>',
-    'Deployment records directory (defaults to OFFCKB_DEPLOYMENT_DIR if set)',
-    './deployment',
-  );
+  return networkOptions(cmd, quick)
+    .hook('preAction', validateDeploymentDirectory)
+    .option(
+      '-o, --output <directory>',
+      'Deployment records directory (defaults to OFFCKB_DEPLOYMENT_DIR if set)',
+      './deployment',
+    );
 }
 function artifactOptions(cmd: Command) {
   return cmd

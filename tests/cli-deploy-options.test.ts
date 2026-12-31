@@ -48,12 +48,16 @@ function loadCli() {
 }
 
 describe('deploy CLI --only / --exclude options', () => {
+  const originalDirectory = process.env.OFFCKB_DEPLOYMENT_DIR;
   beforeEach(() => {
+    delete process.env.OFFCKB_DEPLOYMENT_DIR;
     jest.clearAllMocks();
     process.exitCode = undefined;
   });
 
   afterEach(() => {
+    if (originalDirectory === undefined) delete process.env.OFFCKB_DEPLOYMENT_DIR;
+    else process.env.OFFCKB_DEPLOYMENT_DIR = originalDirectory;
     process.exitCode = undefined;
   });
 
@@ -105,6 +109,18 @@ describe('deploy CLI --only / --exclude options', () => {
       if (previous === undefined) delete process.env.OFFCKB_DEPLOYMENT_DIR;
       else process.env.OFFCKB_DEPLOYMENT_DIR = previous;
     }
+  });
+
+  it('validates the effective deployment directory without trimming valid paths', async () => {
+    const runCli = loadCli();
+    process.env.OFFCKB_DEPLOYMENT_DIR = '  ';
+    await runCli(['node', 'offckb', 'deploy']);
+    expect(process.exitCode).toBe(1);
+    expect(mockDeploy).not.toHaveBeenCalled();
+    await runCli(['node', 'offckb', 'contract', 'prepare', 'deploy', 'demo.bc']);
+    expect(mockContractPrepare).not.toHaveBeenCalled();
+    await runCli(['node', 'offckb', 'deploy', '--output', ' out ']);
+    expect(mockDeploy.mock.calls[0][0].output).toBe(' out ');
   });
 
   it('leaves only/exclude undefined when flags are omitted', async () => {

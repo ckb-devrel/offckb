@@ -279,6 +279,8 @@ Run `offckb balance "$TESTNET_ADDRESS" --network testnet --no-udt` for the addre
 
 Keep the same output directory and deploy once on Testnet before upgrading there. Each network has its own history and Type IDs. The CLI, v4 deploy script and template tests read `OFFCKB_DEPLOYMENT_DIR`. An explicit `--output` overrides it for one command.
 
+The v4 template uses `--bytecode-only` to keep even broad `--only` patterns restricted to `.bc` files.
+
 The first interactive deployment of an entirely new selection offers Type ID upgrades. A Type ID occupies an additional 65 CKB and keeps the same identity when code changes. Plain deployments use the code data hash. Pass `--type-id` for directory upgrades and automated Type ID deployments. With `--yes`, CI, JSON or a noninteractive terminal, the mode prompt is skipped.
 
 Directory deployments can update managed contracts at their exact recorded project paths, including contracts with custom IDs. Use a dedicated Testnet key. Select plain and Type ID builds separately with `--only` or `--exclude` (also supported by the v4 script). Missing or unbound managed builds block new directory Type IDs to avoid accidental replacements. Use `contract deploy` for a new ID or `contract upgrade <file> --id <id>` for a renamed build. Check pending or unavailable records with `contract status` first.
@@ -296,7 +298,7 @@ offckb contract history beta --network testnet
 
 `list` shows the last local snapshot. `status` checks the network and refreshes the exports. Both overviews show the ID, export key when different, availability and transaction hash. Pass an ID or transaction hash to `status` for details. For scripts, use `offckb --json contract status --network testnet` and read `records`.
 
-For a stable CCC lookup by ID, run `offckb --json contract status counter --network testnet` and read `records[0].script` when `usable` is true. The existing export keys in `scripts.json` stay compatible.
+For a stable CCC lookup by ID, run `offckb --json contract status counter --network testnet` and select `records.find(r => r.id === 'counter' && r.usable && r.script)?.script`. A hash-shaped ID can also match transaction history. The existing export keys in `scripts.json` stay compatible.
 
 After status reports `usable`, use the **export key** printed by the CLI. It can differ from the contract ID. For example, `--id counter` on `dist/counter.bc` normally exports `counter.bc`. CKB identifies the script by code hash, hash type and application-specific args.
 
@@ -321,7 +323,7 @@ offckb deploy --network <devnet/testnet> --target <path-to-your-contract-binary-
 - Deployment info is written to the `output-folder-path` you specify.
 - `deployment.toml` stores each artifact `location.file` as a path **relative to the project root directory** (the current working directory where `offckb deploy` runs), using forward slashes, so records can be shared across team machines and CI. Project-internal symlink aliases (e.g. `build/current` pointing to a build/cache target) are preserved as relative aliases when they resolve to the selected file. When reading an existing `deployment.toml`, relative paths are resolved against that project root, while legacy absolute `file` paths are preserved with their exact stored spelling so their filesystem identity is unchanged (including foreign Windows drive/UNC absolute paths).
 
-For CI, use `offckb --json deploy --target dist --yes --fail-on-empty`. An empty selection otherwise succeeds with `outcome: "empty"`. The result includes `releases` and `counts` for deployed, unchanged, pending, failed, skipped and unattempted items. If a batch stops during execution on plain Devnet or Testnet, read `details` on stderr for completed releases, the stopped ID and counts. Preflight errors happen before sending. Local forks use the separate SDK path without per-item recovery.
+For CI, use `offckb --json deploy --target dist --yes --fail-on-empty`. An empty selection otherwise succeeds with `outcome: "empty"`. The result includes `releases` and `counts` for deployed, unchanged, pending, uncertain, failed, skipped and unattempted items. An uncertain result means the node did not acknowledge the expected transaction hash. Run `contract status` before retrying. A confirmed transaction with an unavailable export counts as a failure and exits nonzero. If a batch stops during execution on plain Devnet or Testnet, read `details` on stderr for completed releases, the stopped ID and counts. Preflight errors happen before sending. Local forks use the separate SDK path without per-item recovery.
 
 **Artifact selection and `--only` / `--exclude` options**
 

@@ -413,8 +413,10 @@ try {
       assert(stdout.includes('Data hash: ' + scripts[name].codeHash));
       assert(stdout.includes(`scripts.devnet[${JSON.stringify(name)}]`));
     }
+    fs.writeFileSync(path.join(app, 'dist', 'first.js'), 'bundle');
+    fs.writeFileSync(path.join(app, 'dist', 'first.js.map'), 'map');
     await assert.rejects(runTemplate('--only', '*.bc', '--exclude', '*.bc', '--fail-on-empty'), /No deployable/);
-    await runTemplate('--only', 'first.bc', '--fail-on-empty', '--privkey-file', key);
+    await runTemplate('--only', 'first.*', '--fail-on-empty', '--privkey-file', key);
     assert.deepEqual(Object.keys(json(path.join(app, 'deployment', 'scripts.json')).devnet), ['first.bc']);
     fs.rmSync(path.join(app, 'dist', 'second.bc'));
     await runTemplate('--privkey-file', key);

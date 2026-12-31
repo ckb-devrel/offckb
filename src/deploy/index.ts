@@ -84,7 +84,13 @@ export async function deployBinaries(
   binPaths: string[],
   privateKey: HexString,
   enableTypeId: boolean,
-  context: { network: Network; reserved: ReadonlySet<string>; privkeyFile?: string | null; skipped?: number },
+  context: {
+    network: Network;
+    reserved: ReadonlySet<string>;
+    privkeyFile?: string | null;
+    skipped?: number;
+    firstOnly?: boolean;
+  },
   rejectInputsAtOrBeforeBlock?: bigint,
 ) {
   const { network, reserved } = context;
@@ -99,6 +105,7 @@ export async function deployBinaries(
         typeId: enableTypeId,
         privkeyFile: context.privkeyFile,
         skipped: context.skipped,
+        firstOnly: context.firstOnly,
       },
       privateKey,
       reserved,
@@ -110,7 +117,15 @@ export async function deployBinaries(
   const ckb = new CKB({ network });
   const results: DeployedInterfaceType[] = [];
   for (const bin of binPaths) {
-    const result = await deployBinary(outputFolder, bin, privateKey, enableTypeId, ckb, rejectInputsAtOrBeforeBlock);
+    const result = await deployBinary(
+      outputFolder,
+      bin,
+      privateKey,
+      enableTypeId,
+      ckb,
+      rejectInputsAtOrBeforeBlock,
+      context.firstOnly,
+    );
     results.push(result);
   }
   return results;
@@ -123,6 +138,7 @@ export async function deployBinary(
   enableTypeId: boolean,
   ckb: CKB,
   rejectInputsAtOrBeforeBlock?: bigint,
+  firstOnly = false,
 ): Promise<{
   deploymentRecipe: DeploymentRecipe;
   deploymentOptions: DeploymentOptions;
@@ -130,9 +146,11 @@ export async function deployBinary(
   const bin = await readFileToUint8Array(binPath);
   const contractName = path.basename(binPath);
 
+  const upgrade = enableTypeId && Migration.isDeployedWithTypeId(outputFolder, contractName, ckb.network);
+  if (firstOnly && upgrade) throw new Error('Deployment history changed. Use --type-id explicitly to upgrade.');
   const result = !enableTypeId
     ? await ckb.deployScript(bin, privateKey, rejectInputsAtOrBeforeBlock)
-    : Migration.isDeployedWithTypeId(outputFolder, contractName, ckb.network)
+    : upgrade
       ? await ckb.upgradeTypeIdScript(outputFolder, contractName, bin, privateKey, rejectInputsAtOrBeforeBlock)
       : await ckb.deployNewTypeIDScript(bin, privateKey, rejectInputsAtOrBeforeBlock);
 

@@ -24,6 +24,7 @@ export interface DeployOptions extends NetworkOption {
   typeId?: boolean;
   yes?: boolean;
   allowExternalKeyOnMainnetFork?: boolean;
+  bytecodeOnly?: boolean;
   failOnEmpty?: boolean;
   only?: string[];
   exclude?: string[];
@@ -91,6 +92,7 @@ export async function deploy(
   const outputFolder = isAbsolutePath(output) ? output : path.resolve(process.cwd(), output);
   const binFilesOrFolder = resolveDeployTargetPath(targetFolder);
   const { selected: binPaths, skipped } = selectDeployArtifacts(binFilesOrFolder, {
+    bytecodeOnly: opt.bytecodeOnly,
     only: opt.only,
     exclude: opt.exclude,
   });
@@ -116,7 +118,7 @@ export async function deploy(
     return;
   }
 
-  const enableTypeId = await firstDeploymentMode(network, outputFolder, binPaths, opt);
+  const enableTypeId = await firstDeploymentMode(network, outputFolder, binPaths, { ...opt, directoryRun: true });
   // Estimate minimum full Cell capacity using standard secp256k1 lock (20-byte args = 61 CKB overhead)
   // plus Type ID script (32-byte args = 65 CKB extra overhead) when --type-id is enabled.
   const previewLock = { args: '0x' + '00'.repeat(20) };
@@ -169,7 +171,13 @@ export async function deploy(
       binPaths,
       privateKey,
       enableTypeId,
-      { network, skipped: skipped.length, reserved: opt.reserved ?? new Set(), privkeyFile: opt.privkeyFile },
+      {
+        network,
+        firstOnly: enableTypeId && !opt.typeId,
+        skipped: skipped.length,
+        reserved: opt.reserved ?? new Set(),
+        privkeyFile: opt.privkeyFile,
+      },
       rejectInputsAtOrBeforeBlock,
     );
 
@@ -189,6 +197,11 @@ export async function deploy(
         .map(([name, count]) => name + ' ' + count)
         .join(' · '),
     );
+    if (result.counts.failed)
+      throw new BatchFailure(new Error('Batch contains unavailable deployments. Run contract status.'), {
+        network,
+        ...result,
+      });
     logger.result({ command: 'deploy', network, outcome: 'completed', ...result });
   } catch (error) {
     if (error instanceof BatchFailure && error.details.releases.length)

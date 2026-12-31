@@ -103,7 +103,7 @@ function main() {
   console.log('');
 
   // Build offckb deploy command
-  const args = ['deploy', '--network', NETWORK, '--target', TARGET, '--output', OUTPUT];
+  const args = ['deploy', '--bytecode-only', '--network', NETWORK, '--target', TARGET, '--output', OUTPUT];
 
   for (const flag of ['only', 'exclude']) {
     for (const pattern of options[flag] ?? []) {

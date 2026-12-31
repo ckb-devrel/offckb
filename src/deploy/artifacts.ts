@@ -18,6 +18,7 @@ export interface ArtifactSelection {
 export interface SelectDeployArtifactsOptions {
   /** Patterns replacing the default ELF/.bc include filter (still subject to --exclude and size limit). */
   only?: string[];
+  bytecodeOnly?: boolean;
   /** Patterns excluded on top of --only or the default include filter. */
   exclude?: string[];
   maxSizeBytes?: number;
@@ -214,6 +215,11 @@ export function selectDeployArtifacts(
           ? 'directory (e.g. *.dSYM bundle or subfolder); only top-level files are scanned'
           : 'not a regular file (e.g. FIFO or socket)',
       });
+      continue;
+    }
+
+    if (options.bytecodeOnly && !candidate.endsWith('.bc')) {
+      skipped.push({ path: candidate, reason: 'not a .bc file', sizeBytes });
       continue;
     }
 
