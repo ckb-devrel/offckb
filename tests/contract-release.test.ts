@@ -425,6 +425,41 @@ it.each([true, false])(
   },
 );
 
+it('rejects a scanned file bound to another managed ID after a rename before RPC', async () => {
+  const { chain, ws, state } = await pendingFixture();
+  state.committed = true;
+  await reconcile(ws, chain);
+  const file = path.join(root, 'counter.bc');
+  fs.writeFileSync(file, 'renamed artifact');
+  const other = structuredClone(ws.entries(chain.network)[0]);
+  other.id = 'other';
+  other.exportKey = 'other.bc';
+  other.file = path.relative(process.cwd(), file).split(path.sep).join('/');
+  ws.journal.contracts.push(other);
+  ws.save();
+  request.mockClear();
+  await expect(
+    runDeployments([file], 'deploy', { network: chain.network, output: root }, hash('17'), new Set(), true),
+  ).rejects.toThrow('This artifact belongs to another deployment (other)');
+  expect(request).not.toHaveBeenCalled();
+});
+
+it.each([true, false])('guides directory users with pending and spent records (Type ID %s)', async (typeId) => {
+  const { chain, ws, state } = await pendingFixture(typeId);
+  const file = path.join(root, 'counter.bc');
+  fs.writeFileSync(file, 'test artifact');
+  const run = () =>
+    runDeployments([file], 'deploy', { network: chain.network, output: root }, hash('17'), new Set(), true);
+  request.mockClear();
+  await expect(run()).rejects.toThrow('offckb contract status');
+  expect(request).not.toHaveBeenCalled();
+  state.spent = state.committed = true;
+  expect((await reconcile(ws, chain))[0].reason).toBe('cell_spent');
+  request.mockClear();
+  await expect(run()).rejects.toThrow(typeId ? 'offckb contract status' : 'offckb contract deploy');
+  expect(request).not.toHaveBeenCalled();
+});
+
 it('reports the receipt at warning level only after the transaction confirms', async () => {
   const { chain, plan, ws, state } = await pendingFixture();
   const [pending] = await reconcile(ws, chain);

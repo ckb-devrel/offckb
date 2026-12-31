@@ -9,13 +9,16 @@ import { deploymentChain, networkOf } from './chain';
 import { withDeployTool } from './ckb-cli';
 import { addressForKey, safeName } from './identity';
 import { findReceipt, prepareContract, PrepareOptions, readReceipt, selectContract, Selection } from './prepare';
-import { assertCurrent, stageImport, publish, refreshEntry, statusHint } from './release';
+import { assertCurrent, isSpentPlain, stageImport, publish, refreshEntry, statusHint } from './release';
 import { deploymentArtifactPath } from './toml';
 import { signPlan } from './sign';
 import { artifactKeys, latest, RecordEntry, Workspace, withOutputLock } from './workspace';
 
-function managedDirectoryError(owner: RecordEntry) {
-  const command = owner.pending ? 'status' : latest(owner)?.receipt.type_id ? 'upgrade' : 'deploy';
+function managedDirectoryError(ws: Workspace, owner: RecordEntry) {
+  const { usable, lastConfirmed } = ws.summary(owner);
+  let command = 'status';
+  if (!owner.pending && !owner.archivePending && (usable || isSpentPlain(owner)))
+    command = lastConfirmed?.type_id ? 'upgrade' : 'deploy';
   return new Error(
     `Exclude managed contract ${owner.id} from directory runs. Use offckb contract ${command} for this ID with the same --network and --output.`,
   );
@@ -39,7 +42,8 @@ function selection(ws: Workspace, action: string, target: string, opt: PrepareOp
     const owner = entries.find((c) => c.managed && c.exportKey === name);
     if (owner) {
       ws.lookup(network, owner.id, name);
-      throw managedDirectoryError(owner);
+      ws.assertArtifact(network, owner.id, file);
+      throw managedDirectoryError(ws, owner);
     }
   }
   ws.lookup(network, id, name);
@@ -50,7 +54,7 @@ function selection(ws: Workspace, action: string, target: string, opt: PrepareOp
     throw new Error(
       `Deployment is pending for ${id}. Run offckb contract status --network ${network} with the same --output before deploying again.`,
     );
-  if (legacy && entry?.managed) throw managedDirectoryError(entry);
+  if (legacy && entry?.managed) throw managedDirectoryError(ws, entry);
   const known = entry && latest(entry)?.receipt;
   if (explicit && action !== 'upgrade') throw new Error('--migration requires prepare upgrade');
   if (entry && known && !entry.file) {

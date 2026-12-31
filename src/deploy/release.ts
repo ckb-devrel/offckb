@@ -535,12 +535,16 @@ export async function importVersion(
   return (await stageImport(ws, chain, id, receipt, point, file, key, managed, !!receipt && !receipt.type_id)).commit();
 }
 
+export function isSpentPlain(entry: RecordEntry) {
+  const current = latest(entry);
+  return entry.unavailable === 'cell_spent' && !!current && !current.receipt.type_id;
+}
+
 export function assertCurrent(entry: RecordEntry | undefined, chain: DeployChain, plainDeploy = false) {
   if (!entry) return;
   if (entry.archivePending) throw new Error('Run contract status to finish rollback recovery.');
   if (entry.pending) throw new Error('Deployment pending. Check contract status before deploying again.');
-  const current = latest(entry);
-  const replaceable = plainDeploy && entry.unavailable === 'cell_spent' && current && !current.receipt.type_id;
+  const replaceable = plainDeploy && isSpentPlain(entry);
   if ((entry.unavailable && !replaceable) || !sameChain(entry, chain))
     throw new Error('Deployment unavailable on this chain. Run contract status and check the output directory.');
 }
