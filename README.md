@@ -277,7 +277,9 @@ offckb contract upgrade counter --network testnet --privkey-file "$TESTNET_KEY_F
 
 Run `offckb balance "$TESTNET_ADDRESS" --network testnet --no-udt` for the address corresponding to your dedicated key. If needed, [request test CKB](#testnet-faucet-deposit---network-testnet) before deploying. Choose a tier that covers the code size, Cell overhead and fees. A 10 KiB binary alone occupies 10,240 CKB.
 
-Keep the same output directory and deploy once on Testnet before upgrading there. Each network has its own history and Type IDs. Use `offckb deploy` for a directory or the v4 deploy script. Use `contract deploy` for a single file with a stable ID. Once managed with `contract`, update that entry individually and exclude it from directory runs.
+Keep the same output directory and deploy once on Testnet before upgrading there. Each network has its own history and Type IDs. Use `offckb deploy` for a directory or the v4 deploy script. Use `contract deploy` for a single file with a stable ID. Update managed entries individually and exclude them from directory runs.
+
+The first directory deployment below requires **no managed Testnet entries** in the selected output directory. If you already ran the single-file example above, even `--only` cannot create a new Type ID there. Use `offckb contract deploy build/release/beta --network testnet --type-id --privkey-file "$TESTNET_KEY_FILE"` for each new contract and `contract upgrade` for subsequent versions. The directory command can still upgrade its own existing Type IDs until you adopt them with `contract`.
 
 ```sh
 # Rust ELF files in an existing project. Use --type-id from the first deployment.

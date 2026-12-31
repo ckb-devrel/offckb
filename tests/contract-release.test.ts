@@ -27,7 +27,7 @@ import {
 } from '../src/deploy/release';
 import { Migration } from '../src/deploy/migration';
 import { nextMigration, withOutputLock, Workspace } from '../src/deploy/workspace';
-import { preview, runDeployments } from '../src/deploy/commands';
+import { preview, reportDeployment, runDeployments } from '../src/deploy/commands';
 import { contractRecords } from '../src/cmd/contract';
 import { logger } from '../src/util/logger';
 
@@ -324,6 +324,19 @@ it('returns the accepted Mainnet hash immediately and waits for 24 confirmations
   expect((await reconcile(ws, chain))[0]).toMatchObject({ status: 'confirmed', usable: true });
   expect(ws.scripts.mainnet['counter.bc']?.codeHash).toBe(plan.typeId);
   expect(state.attempts).toBe(1);
+});
+
+it('reports the receipt at warning level only after the transaction confirms', async () => {
+  const { chain, plan, ws, state } = await pendingFixture();
+  const [pending] = await reconcile(ws, chain);
+  reportDeployment(pending, root);
+  expect(logger.warn).toHaveBeenLastCalledWith(expect.stringContaining(`counter pending ${plan.txHash}.`));
+  state.committed = state.spent = true;
+  const [spent] = await reconcile(ws, chain);
+  reportDeployment(spent, root);
+  expect(logger.warn).toHaveBeenLastCalledWith(
+    `Confirmed counter ${plan.txHash}. Dependency unavailable (cell_spent). Run offckb contract status --network testnet --output ${JSON.stringify(root)}.`,
+  );
 });
 
 it('keeps confirmed history but withdraws a reorganized or spent dependency', async () => {

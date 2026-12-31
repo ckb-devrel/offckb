@@ -205,13 +205,18 @@ export async function runDeployments(
 
 export function reportDeployment(release: ReturnType<Workspace['summary']>, output: string, status = release.status) {
   const { id, network, exportKey, txHash, lastConfirmed } = release;
-  logger.info(`${id} ${status} ${txHash}`);
   if (!release.usable || !lastConfirmed) {
+    const confirmed = release.status === 'confirmed' || release.reason === 'cell_spent';
+    const receipt =
+      confirmed && lastConfirmed && lastConfirmed.tx_hash === txHash
+        ? `Confirmed ${id} ${txHash}`
+        : `${id} ${status} ${txHash}`;
     logger.warn(
-      `Dependency unavailable (${release.reason ?? release.status}). Run offckb contract status --network ${network} --output ${JSON.stringify(output)}.`,
+      `${receipt}. Dependency unavailable (${release.reason ?? release.status}). Run offckb contract status --network ${network} --output ${JSON.stringify(output)}.`,
     );
     return;
   }
+  logger.info(`${id} ${status} ${txHash}`);
   logger.info([
     lastConfirmed.type_id ? `  Type ID: ${lastConfirmed.type_id}` : `  Data hash: ${lastConfirmed.data_hash}`,
     `  CCC: ${path.join(output, 'scripts.json')} → scripts.${network}[${JSON.stringify(exportKey)}]`,
