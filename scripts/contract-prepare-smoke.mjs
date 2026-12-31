@@ -415,6 +415,17 @@ try {
       json(path.join(app, 'deployment', 'scripts.json')).devnet['first.bc'].dataHash,
       ccc.hashCkb(files['first.bc']),
     );
+    // Follow the generated deployment guide with both record directories.
+    for (const [dir, names] of [
+      ['deployment', ['first.bc']],
+      ['deployment-devnet-2', Object.keys(files)],
+    ]) {
+      for (const action of ['list', 'status']) {
+        const { records } = await contract(action, '--network', 'devnet', '--output', path.join(app, dir));
+        assert.deepEqual(records.map((r) => r.id).sort(), names);
+        assert(records.every((r) => r.usable));
+      }
+    }
     // Declining a deployment is a successful CLI exit without any broadcast.
     fs.writeFileSync(path.join(app, 'offckb'), '#!/bin/sh\necho "Deployment cancelled."\n');
     const cancelled = await runTemplate();

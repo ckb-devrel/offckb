@@ -11,15 +11,18 @@ This folder contains deployment configuration files for your CKB JavaScript VM c
 
 Run these commands from the project root. Start `offckb node` in another terminal for Devnet.
 
+The deploy script reads `OFFCKB_DEPLOYMENT_DIR`. Direct `offckb contract` commands need the same directory via `--output`. If you previously used a one-off `--output`, set `DEPLOY_DIR` to that path before querying the records.
+
 ```sh
 offckb plugin install ckb-cli --allow devnet-read
 {{PACKAGE_MANAGER}} run build
 {{PACKAGE_MANAGER}} run deploy
 
 # Use a funded dedicated Testnet account. Keep the key outside the project.
-{{PACKAGE_MANAGER}} run deploy -- --network testnet --privkey-file "$TESTNET_KEY_FILE"
-offckb contract list --network testnet
-offckb contract status --network testnet
+DEPLOY_DIR="${OFFCKB_DEPLOYMENT_DIR:-deployment}"
+{{PACKAGE_MANAGER}} run deploy -- --network testnet --privkey-file "$TESTNET_KEY_FILE" --output "$DEPLOY_DIR"
+offckb contract list --network testnet --output "$DEPLOY_DIR"
+offckb contract status --network testnet --output "$DEPLOY_DIR"
 ```
 
 Use `--type-id` from the first deployment for upgrades. Mainnet requires [prepare, review, sign and submit](https://github.com/ckb-devrel/offckb/blob/develop/README.md#review-and-submit-a-deployment). Rehearse those steps on Testnet first.
