@@ -1,5 +1,11 @@
 import { DeploymentOptions, generateDeploymentTomlInPath } from './toml';
-import { DeploymentRecipe, generateDeploymentMigrationFileInPath, getFormattedMigrationDate } from './migration';
+import {
+  DeploymentRecipe,
+  generateDeploymentMigrationFileInPath,
+  getFormattedMigrationDate,
+  getMigrationFolderPath,
+  Migration,
+} from './migration';
 import { readFileToUint8Array, isAbsolutePath, getBinaryFilesFromPath } from '../util/fs';
 import path from 'path';
 import fs from 'fs';
@@ -8,7 +14,7 @@ import { CKB } from '../sdk/ckb';
 import { readSettings } from '../cfg/setting';
 import { readForkState } from '../devnet/fork';
 import { checkDirectoryMode } from './mode';
-import { findReceipt } from './prepare';
+import { AmbiguousHistoryError, findReceipt } from './prepare';
 import { runDeployments } from './commands';
 import { HexString } from '../type/base';
 import { ccc } from '@ckb-ccc/core';
@@ -133,7 +139,33 @@ export async function deployBinaries(
 
 function forkUpgrade(output: string, bin: string, network: Network, typeId: boolean, firstOnly = false) {
   const name = path.basename(bin);
-  const prior = findReceipt('inspect', name, { output, network });
+  let prior;
+  try {
+    const dir = fs.lstatSync(getMigrationFolderPath(output, name, network), { throwIfNoEntry: false });
+    if (dir && !dir.isDirectory()) throw new Error('Linked or invalid migrations directory');
+    prior = findReceipt('inspect', name, { output, network });
+    // The SDK chooses its own migration. Require the same outpoint and mode
+    // before any member of this batch is allowed to spend a Cell.
+    const sdk = Migration.find(output, name, network)?.cellRecipes[0];
+    if (
+      prior
+        ? !sdk ||
+          sdk.txHash !== prior.tx_hash ||
+          Number(sdk.index) !== prior.index ||
+          (sdk.typeId ?? null) !== (prior.type_id ?? null)
+        : sdk
+    )
+      throw new Error('SDK migration mismatch');
+  } catch (error) {
+    const reason = error instanceof AmbiguousHistoryError ? 'Ambiguous deployment history.' : (error as Error).message;
+    throw new Error(
+      'Cannot verify fork history for ' +
+        name +
+        ': ' +
+        reason +
+        ' Preserve the original records and use a fresh --output directory for a new deployment.',
+    );
+  }
   checkDirectoryMode(name, prior && !!prior.type_id, typeId, firstOnly);
   return !!prior?.type_id;
 }

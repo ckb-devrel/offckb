@@ -3067,6 +3067,35 @@ describe('directory deployment review regressions', () => {
     await expect(run(hash('17'), false, path.join(root, 'new.bc'))).rejects.toThrow('missing or unbound');
   });
 
+  it('reports the unsent transaction after journal rename even if temporary file cleanup fails', async () => {
+    const { chain, plan, signature, state } = await fixture();
+    const ws = new Workspace(root);
+    const remove = fs.rmSync;
+    jest.spyOn(fs, 'rmSync').mockImplementation((file, opts) => {
+      if (String(file).startsWith(ws.file('deployments.json.'))) throw new Error('cleanup interrupted');
+      return remove(file, opts);
+    });
+    const progress = {};
+    await expect(publish(ws, chain, plan, signature, true, false, progress)).rejects.toThrow('did not broadcast it');
+    expect(new Workspace(root).entries(chain.network)[0].pending?.plan.txHash).toBe(plan.txHash);
+    expect(progress).toEqual({ status: 'unsent', txHash: plan.txHash });
+    expect(state.attempts).toBe(0);
+  });
+
+  it('shows the current and pending bindings separately without exposing the signing package', async () => {
+    const { chain, ws, plan } = await pendingFixture();
+    ws.entries(chain.network)[0].file = 'dist/original.bc';
+    ws.save();
+    jest.spyOn(chainModule, 'deploymentChain').mockResolvedValue(chain);
+    await contractRecords('status', plan.contractId, { network: chain.network, output: root });
+    expect(logger.info).toHaveBeenLastCalledWith(
+      expect.arrayContaining(['  Current artifact: "dist/original.bc"', '  Pending artifact: "dist/counter.bc"']),
+    );
+    const record = jest.mocked(logger.result).mock.calls.at(-1)![0].records as Record<string, unknown>[];
+    expect(record[0]).toMatchObject({ artifact: 'dist/original.bc', pendingArtifact: plan.artifact.file });
+    expect(record[0]).not.toHaveProperty('pending');
+  });
+
   it('reports a durable unsent intent when projection fails after journal replacement', async () => {
     const { chain, plan, signature, state } = await fixture();
     const ws = new Workspace(root);

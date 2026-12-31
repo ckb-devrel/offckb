@@ -1048,7 +1048,7 @@ export async function publish(
   };
   try {
     ws.save({
-      onJournalSaved: () => {
+      onJournalReplaced: () => {
         progress.txHash = plan.txHash;
         progress.status = 'unsent';
       },
@@ -1056,7 +1056,7 @@ export async function publish(
   } catch (error) {
     if (progress.status !== 'unsent') throw error;
     throw new Error(
-      'Recorded ' +
+      'Replaced the journal for ' +
         plan.txHash +
         ' but did not broadcast it. ' +
         statusHint(chain.network, ws.root) +

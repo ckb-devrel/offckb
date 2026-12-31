@@ -87,11 +87,13 @@ interface Journal {
   withdrawn?: Partial<NetworkMyScripts>;
 }
 
-function atomic(file: string, body: string) {
+function atomic(file: string, body: string, onReplaced?: () => void) {
   const tmp = file + '.' + randomUUID() + '.tmp';
   try {
     fs.writeFileSync(tmp, body, { mode: 0o600, flag: 'wx', flush: true });
     fs.renameSync(tmp, file);
+    // The replacement is visible even if directory sync or cleanup fails.
+    onReplaced?.();
     if (process.platform !== 'win32') {
       const dir = fs.openSync(path.dirname(file), 'r');
       try {
@@ -425,6 +427,7 @@ export class Workspace {
       exportKey: entry.exportKey,
       managed: entry.managed,
       artifact: entry.file,
+      pendingArtifact: entry.pending?.plan.artifact.file,
       status: entry.pending
         ? 'pending'
         : entry.unavailable || entry.ownershipWithdrawn || entry.artifactWithdrawn || !current
@@ -496,7 +499,7 @@ export class Workspace {
   // from the journal. The plain JSON reader loses a pending outpoint before send.
   save(
     options: {
-      onJournalSaved?: () => void;
+      onJournalReplaced?: () => void;
       verifiedNetwork?: Network;
       promotion?: RecordEntry;
       priorTomlSha256?: string | null;
@@ -526,11 +529,10 @@ export class Workspace {
     let journalSha256: string;
     const saveJournal = () => {
       const content = JSON.stringify(this.journal, null, 2);
-      atomic(this.file('deployments.json'), content);
+      atomic(this.file('deployments.json'), content, options.onJournalReplaced);
       journalSha256 = sha256(content);
     };
     saveJournal();
-    options.onJournalSaved?.();
     // A crash after writing a migration must leave its exact filename in
     // the journal so status can repair it or recovery can archive it.
     if (promotion) this.writeVersion(promotion, latest(promotion)!, target);

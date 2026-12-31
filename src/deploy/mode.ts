@@ -4,7 +4,7 @@ import path from 'node:path';
 import { logger } from '../util/logger';
 import { Network } from '../type/base';
 import { deploymentArtifactPath } from './toml';
-import { findReceipt } from './prepare';
+import { getMigrationFolderPath, migrationFiles } from './migration';
 import { Workspace, RecordEntry } from './workspace';
 
 export function checkDirectoryMode(
@@ -58,10 +58,12 @@ export async function firstDeploymentMode(
     targets.some((file) => {
       const name = path.basename(file);
       const binding = deploymentArtifactPath(file);
+      const folder = getMigrationFolderPath(output, name, network);
       return (
         entries.some((c) => c.id === options.id || c.id === name || c.exportKey === name || c.file === binding) ||
         ws.scripts[network][name] ||
-        findReceipt('inspect', name, { network, output })
+        fs.lstatSync(folder, { throwIfNoEntry: false })?.isSymbolicLink() ||
+        migrationFiles(folder).length > 0
       );
     })
   )

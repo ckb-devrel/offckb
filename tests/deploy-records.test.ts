@@ -587,6 +587,54 @@ describe('full Cell capacity calculations and migration metadata', () => {
     },
   );
 
+  it.each(['linked', 'ambiguous'])(
+    'rejects %s fork history before the first SDK call with fork-specific guidance',
+    async (kind) => {
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fork-history-'));
+      const read = jest.spyOn(fork, 'readForkState').mockReturnValue({} as fork.ForkState);
+      try {
+        const dir = path.join(tmp, 'devnet', 'second.bc', 'migrations');
+        fs.mkdirSync(path.dirname(dir), { recursive: true });
+        if (kind === 'linked') {
+          const real = path.join(tmp, 'history');
+          fs.mkdirSync(real);
+          fs.symlinkSync(real, dir, process.platform === 'win32' ? 'junction' : 'dir');
+        } else fs.mkdirSync(dir);
+        const hash = '0x' + '11'.repeat(32);
+        for (const day of kind === 'linked' ? ['01'] : ['01', '02']) {
+          fs.writeFileSync(
+            path.join(dir, '2026-01-' + day + '-000000.json'),
+            JSON.stringify({
+              cell_recipes: [
+                {
+                  name: 'second.bc',
+                  tx_hash: hash,
+                  index: 0,
+                  occupied_capacity: 1,
+                  data_hash: hash,
+                  type_id: day === '01' ? hash : undefined,
+                },
+              ],
+              dep_group_recipes: [],
+            }),
+          );
+        }
+        const run = deployBinaries(
+          tmp,
+          ['first.bc', 'second.bc'].map((name) => path.join(tmp, name)),
+          hash,
+          true,
+          { network: Network.devnet, reserved: new Set() },
+        );
+        await expect(run).rejects.toThrow(/fork history for second.bc.*fresh --output/);
+        await expect(run).rejects.not.toThrow('prepare upgrade');
+      } finally {
+        read.mockRestore();
+        fs.rmSync(tmp, { recursive: true, force: true });
+      }
+    },
+  );
+
   it('deployBinary exposes exact full min capacity, output capacity, dataHash in recipe and scripts.json info', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'offckb deploy bin '));
     try {
