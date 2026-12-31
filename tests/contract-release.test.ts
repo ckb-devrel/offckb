@@ -27,6 +27,7 @@ import {
 } from '../src/deploy/release';
 import { Migration } from '../src/deploy/migration';
 import { nextMigration, withOutputLock, Workspace } from '../src/deploy/workspace';
+import { selectDeployArtifacts } from '../src/deploy/artifacts';
 import { preview, reportDeployment, runDeployments } from '../src/deploy/commands';
 import { contractRecords } from '../src/cmd/contract';
 import { logger } from '../src/util/logger';
@@ -402,17 +403,27 @@ it.each(['split_export', 'journal_behind', 'journal_diverged'])(
   },
 );
 
-it('guides directory users to the matching managed command before any RPC or broadcast', async () => {
-  const { chain, plan, state, signature } = await fixture();
-  await publish(new Workspace(root), chain, plan, signature, true);
-  const options = { network: chain.network, output: root, typeId: true };
-  request.mockClear();
-  const run = (name: string) => runDeployments([name], 'deploy', options, hash('17'), new Set(), true);
-  await expect(run('counter')).rejects.toThrow('Use offckb contract upgrade');
-  await expect(run('new.bc')).rejects.toThrow('offckb contract deploy <artifact> --type-id');
-  expect(request).not.toHaveBeenCalled();
-  expect(state.attempts).toBe(1);
-});
+it.each([true, false])(
+  'guides directory users to the matching managed command before RPC (Type ID %s)',
+  async (typeId) => {
+    const { chain, plan, state, signature } = await fixture(Network.testnet, typeId);
+    await publish(new Workspace(root), chain, plan, signature, true);
+    const options = { network: chain.network, output: root, typeId: true };
+    request.mockClear();
+    const run = (name: string) => runDeployments([name], 'deploy', options, hash('17'), new Set(), true);
+    const dir = path.join(root, 'dist');
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, 'counter.bc'), 'test artifact');
+    const { selected } = selectDeployArtifacts(dir);
+    expect(selected).toEqual([path.join(dir, 'counter.bc')]);
+    const hint = 'managed contract counter from directory runs. Use offckb contract ' + (typeId ? 'upgrade' : 'deploy');
+    await expect(run(selected[0])).rejects.toThrow(hint);
+    await expect(run('counter')).rejects.toThrow(hint);
+    await expect(run('new.bc')).rejects.toThrow('offckb contract deploy <artifact> --type-id');
+    expect(request).not.toHaveBeenCalled();
+    expect(state.attempts).toBe(1);
+  },
+);
 
 it('reports the receipt at warning level only after the transaction confirms', async () => {
   const { chain, plan, ws, state } = await pendingFixture();

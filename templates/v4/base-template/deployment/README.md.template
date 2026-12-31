@@ -19,10 +19,10 @@ offckb plugin install ckb-cli --allow devnet-read
 {{PACKAGE_MANAGER}} run deploy
 
 # Use a funded dedicated Testnet account. Keep the key outside the project.
-DEPLOY_DIR="${DEPLOY_DIR:-${OFFCKB_DEPLOYMENT_DIR:-deployment}}"
-{{PACKAGE_MANAGER}} run deploy -- --network testnet --privkey-file "${TESTNET_KEY_FILE:?Set TESTNET_KEY_FILE to a dedicated Testnet key file}" --output "$DEPLOY_DIR"
-offckb contract list --network testnet --output "$DEPLOY_DIR"
-offckb contract status --network testnet --output "$DEPLOY_DIR"
+records_dir="${DEPLOY_DIR:-${OFFCKB_DEPLOYMENT_DIR:-deployment}}"
+{{PACKAGE_MANAGER}} run deploy -- --network testnet --privkey-file "${TESTNET_KEY_FILE:?Set TESTNET_KEY_FILE to a dedicated Testnet key file}" --output "$records_dir"
+offckb contract list --network testnet --output "$records_dir"
+offckb contract status --network testnet --output "$records_dir"
 ```
 
 Use `--type-id` from the first deployment for upgrades. Mainnet requires [prepare, review, sign and submit](https://github.com/ckb-devrel/offckb/blob/develop/README.md#review-and-submit-a-deployment). Rehearse those steps on Testnet first.

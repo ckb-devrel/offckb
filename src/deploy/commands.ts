@@ -12,7 +12,14 @@ import { findReceipt, prepareContract, PrepareOptions, readReceipt, selectContra
 import { assertCurrent, stageImport, publish, refreshEntry, statusHint } from './release';
 import { deploymentArtifactPath } from './toml';
 import { signPlan } from './sign';
-import { artifactKeys, latest, Workspace, withOutputLock } from './workspace';
+import { artifactKeys, latest, RecordEntry, Workspace, withOutputLock } from './workspace';
+
+function managedDirectoryError(owner: RecordEntry) {
+  const command = owner.pending ? 'status' : latest(owner)?.receipt.type_id ? 'upgrade' : 'deploy';
+  return new Error(
+    `Exclude managed contract ${owner.id} from directory runs. Use offckb contract ${command} for this ID with the same --network and --output.`,
+  );
+}
 
 function selection(ws: Workspace, action: string, target: string, opt: PrepareOptions, legacy = false): Selection {
   const network = networkOf(opt.network);
@@ -26,6 +33,15 @@ function selection(ws: Workspace, action: string, target: string, opt: PrepareOp
   const id = safeName(opt.id ?? byId?.id ?? explicit?.name ?? base);
   const entry = entries.find((c) => c.id === id);
   const name = entry?.exportKey ?? explicit?.name ?? base;
+  // Scans use basenames, while a managed ID may differ from its export key.
+  // Verify that owner solely for the diagnostic. Never adopt it for a batch.
+  if (legacy && !entry && id === name) {
+    const owner = entries.find((c) => c.managed && c.exportKey === name);
+    if (owner) {
+      ws.lookup(network, owner.id, name);
+      throw managedDirectoryError(owner);
+    }
+  }
   ws.lookup(network, id, name);
   ws.assertArtifact(network, id, file);
   if (!(entry && (opt.id || byId)) && entries.some((c) => c !== entry && (c.exportKey === base || c.id === base)))
@@ -34,13 +50,8 @@ function selection(ws: Workspace, action: string, target: string, opt: PrepareOp
     throw new Error(
       `Deployment is pending for ${id}. Run offckb contract status --network ${network} with the same --output before deploying again.`,
     );
+  if (legacy && entry?.managed) throw managedDirectoryError(entry);
   const known = entry && latest(entry)?.receipt;
-  if (legacy && entry?.managed) {
-    const command = known?.type_id ? 'upgrade' : 'deploy';
-    throw new Error(
-      `Exclude managed contract ${entry.id} from directory runs. Use offckb contract ${command} for this ID with the same --network and --output.`,
-    );
-  }
   if (explicit && action !== 'upgrade') throw new Error('--migration requires prepare upgrade');
   if (entry && known && !entry.file) {
     try {
