@@ -27,6 +27,10 @@ offckb contract status --network testnet --output "$records_dir"
 
 Use `--type-id` from the first deployment for upgrades. Mainnet requires [prepare, review, sign and submit](https://github.com/ckb-devrel/offckb/blob/develop/README.md#review-and-submit-a-deployment). Rehearse those steps on Testnet first.
 
+The deploy script scans `dist` and does not forward `--only` or `--exclude`. A managed contract in the selection stops the whole run. Update managed contracts individually with `offckb contract deploy` or `offckb contract upgrade`. For other files, use `offckb deploy --target dist` directly with `--only` or `--exclude` and the same network and output directory.
+
+Creating a new Type ID by directory deployment requires **no managed entries** for that network in the output directory, even with filters. Otherwise use `offckb contract deploy <artifact> --type-id` for each new Type ID.
+
 ## After Deployment
 
 After successful deployment, the `scripts.json` file will be updated with your contract's deployment information, including:

@@ -14,14 +14,23 @@ import { deploymentArtifactPath } from './toml';
 import { signPlan } from './sign';
 import { artifactKeys, latest, RecordEntry, Workspace, withOutputLock } from './workspace';
 
-function managedDirectoryError(ws: Workspace, owner: RecordEntry) {
-  const { usable, lastConfirmed } = ws.summary(owner);
-  let command = 'status';
-  if (!owner.pending && !owner.archivePending && (usable || isSpentPlain(owner)))
-    command = lastConfirmed?.type_id ? 'upgrade' : 'deploy';
-  return new Error(
-    `Exclude managed contract ${owner.id} from directory runs. Use offckb contract ${command} for this ID with the same --network and --output.`,
-  );
+function managedDirectoryError(ws: Workspace, owner: RecordEntry, file: string) {
+  const { usable, lastConfirmed, reason } = ws.summary(owner);
+  const recovered =
+    reason === 'input_conflict' && !owner.unavailable && !owner.ownershipWithdrawn && !owner.artifactWithdrawn;
+  const prefix = `Exclude managed contract ${owner.id} from directory runs. Use offckb contract`;
+  const options = 'with the same --network and --output.';
+  if (owner.pending || owner.archivePending || !(usable || isSpentPlain(owner) || recovered))
+    return new Error(`${prefix} status for this ID ${options}`);
+
+  const command = lastConfirmed?.type_id ? 'upgrade' : 'deploy';
+  const bound = new Set(owner.file ? artifactKeys(owner.file) : []);
+  if (!artifactKeys(file).some((key) => bound.has(key)))
+    return new Error(
+      `${prefix} ${command} <artifact> --id <id> ${options} ` +
+        'This file is not bound to that ID. Verify the intended artifact first, or choose a different filename for a new contract.',
+    );
+  return new Error(`${prefix} ${command} for this ID ${options}`);
 }
 
 function selection(ws: Workspace, action: string, target: string, opt: PrepareOptions, legacy = false): Selection {
@@ -43,7 +52,7 @@ function selection(ws: Workspace, action: string, target: string, opt: PrepareOp
     if (owner) {
       ws.lookup(network, owner.id, name);
       ws.assertArtifact(network, owner.id, file);
-      throw managedDirectoryError(ws, owner);
+      throw managedDirectoryError(ws, owner, file);
     }
   }
   ws.lookup(network, id, name);
@@ -54,7 +63,7 @@ function selection(ws: Workspace, action: string, target: string, opt: PrepareOp
     throw new Error(
       `Deployment is pending for ${id}. Run offckb contract status --network ${network} with the same --output before deploying again.`,
     );
-  if (legacy && entry?.managed) throw managedDirectoryError(ws, entry);
+  if (legacy && entry?.managed) throw managedDirectoryError(ws, entry, file);
   const known = entry && latest(entry)?.receipt;
   if (explicit && action !== 'upgrade') throw new Error('--migration requires prepare upgrade');
   if (entry && known && !entry.file) {

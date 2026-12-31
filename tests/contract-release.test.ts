@@ -417,13 +417,35 @@ it.each([true, false])(
     const { selected } = selectDeployArtifacts(dir);
     expect(selected).toEqual([path.join(dir, 'counter.bc')]);
     const hint = 'managed contract counter from directory runs. Use offckb contract ' + (typeId ? 'upgrade' : 'deploy');
-    await expect(run(selected[0])).rejects.toThrow(hint);
+    // The export key matches, but this build is outside the recorded dist directory.
+    await expect(run(selected[0])).rejects.toThrow(hint + ' <artifact> --id <id>');
+    await expect(run(plan.artifact.file)).rejects.toThrow(hint + ' for this ID');
     await expect(run('counter')).rejects.toThrow(hint);
     await expect(run('new.bc')).rejects.toThrow('offckb contract deploy <artifact> --type-id');
     expect(request).not.toHaveBeenCalled();
     expect(state.attempts).toBe(1);
   },
 );
+
+it.each(['dist/renamed.bc', undefined])('avoids an ID shortcut when the stored binding is %s', async (binding) => {
+  const { chain, ws, state } = await pendingFixture();
+  state.committed = true;
+  await reconcile(ws, chain);
+  ws.entries(chain.network)[0].file = binding;
+  ws.save();
+  request.mockClear();
+  await expect(
+    runDeployments(
+      ['dist/counter.bc'],
+      'deploy',
+      { network: chain.network, output: root },
+      hash('17'),
+      new Set(),
+      true,
+    ),
+  ).rejects.toThrow('contract upgrade <artifact> --id <id>');
+  expect(request).not.toHaveBeenCalled();
+});
 
 it('rejects a scanned file bound to another managed ID after a rename before RPC', async () => {
   const { chain, ws, state } = await pendingFixture();
@@ -749,6 +771,19 @@ it('requires a sufficiently confirmed conflicting spend before releasing a block
   expect(() => assertCurrent(entry, chain)).not.toThrow();
   expect(disk.scripts.testnet).toEqual({});
   expect(state.attempts).toBe(1);
+
+  request.mockClear();
+  await expect(
+    runDeployments(
+      [plan.artifact.file],
+      'deploy',
+      { network: chain.network, output: root },
+      hash('17'),
+      new Set(),
+      true,
+    ),
+  ).rejects.toThrow('offckb contract deploy');
+  expect(request).not.toHaveBeenCalled();
 
   // Historical inclusion can change after a conflict, even with no replacement.
   jest.spyOn(chainModule, 'deploymentChain').mockResolvedValue(chain);
