@@ -1,6 +1,6 @@
 import { BatchFailure, batchResult, BatchRelease, SubmissionProgress } from './results';
 import { isBuiltInDevKey } from '../util/fork-safety';
-import { activeBinding, missingManagedBuild } from './mode';
+import { activeBinding, checkDirectoryMode, missingManagedBuild } from './mode';
 import path from 'node:path';
 import { ccc } from '@ckb-ccc/core';
 import { JsonRpcTransformers as rpc } from '@ckb-ccc/core/advanced';
@@ -59,8 +59,8 @@ function selection(ws: Workspace, action: string, target: string, opt: PrepareOp
   const owner = binding?.managed ? binding : named?.managed ? named : undefined;
   if (
     owner &&
-    owner.exportKey !== base &&
-    (ws.scripts[network][base] || findReceipt('inspect', base, { network, output: ws.root }))
+    (Object.keys(ws.scripts[network]).some((key) => key !== owner.exportKey && ws.nameKey(key) === ws.nameKey(base)) ||
+      (ws.nameKey(owner.exportKey) !== ws.nameKey(base) && findReceipt('inspect', base, { network, output: ws.root })))
   )
     throw new Error('Artifact basename conflicts with a legacy deployment. Specify its --id.');
   const id = safeName(opt.id ?? byId?.id ?? owner?.id ?? explicit?.name ?? base);
@@ -103,14 +103,15 @@ function selection(ws: Workspace, action: string, target: string, opt: PrepareOp
   const prior = known ?? explicit ?? (entry ? undefined : findReceipt('inspect', name, { network, output: ws.root }));
   if (!prior && ws.scripts[network][name])
     throw new Error('Export key already exists without a matching receipt. Import it first.');
-  if (legacy && opt.typeId && prior?.type_id) action = 'upgrade';
+  if (legacy && prior) {
+    checkDirectoryMode(name, !!prior.type_id, !!opt.typeId);
+    if (prior.type_id) action = 'upgrade';
+  }
   if (legacy && opt.typeId && !prior && missingManagedBuild(entries))
     throw new Error(
       `Cannot create a new Type ID for ${name} in a directory run because a managed contract has a missing or unbound artifact on ${network}. ` +
         'For a new contract use offckb contract deploy <artifact> --type-id with the same --network and --output. For an existing Type ID verify the artifact and ID, then use offckb contract upgrade <artifact> --id <id>.',
     );
-  if (owner && action === 'deploy' && prior?.type_id)
-    throw new Error('This managed contract requires --type-id. Use contract upgrade or exclude ' + base + '.');
   if (action === 'deploy' && prior?.type_id)
     throw new Error('This name belongs to a Type ID. Use contract upgrade or choose a new name.');
   if (action === 'deploy' && prior && opt.typeId)

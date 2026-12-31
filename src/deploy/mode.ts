@@ -7,6 +7,24 @@ import { deploymentArtifactPath } from './toml';
 import { findReceipt } from './prepare';
 import { Workspace, RecordEntry } from './workspace';
 
+export function checkDirectoryMode(
+  name: string,
+  previousTypeId: boolean | undefined,
+  typeId: boolean,
+  firstOnly = false,
+) {
+  if (previousTypeId === undefined) return;
+  if (firstOnly)
+    throw new Error('Deployment history changed after the prompt. Review it before deploying ' + name + '.');
+  if (previousTypeId && !typeId)
+    throw new Error(name + ' requires --type-id to upgrade. Use --exclude to deploy plain builds separately.');
+  if (!previousTypeId && typeId)
+    throw new Error(
+      name +
+        ' has a plain deployment. Omit --type-id for plain builds or use --exclude to deploy Type ID builds separately.',
+    );
+}
+
 export function activeBinding(entry: RecordEntry) {
   return !!entry.file && !entry.artifactWithdrawn && !entry.ownershipWithdrawn;
 }

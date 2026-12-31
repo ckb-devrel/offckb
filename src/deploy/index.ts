@@ -1,10 +1,5 @@
 import { DeploymentOptions, generateDeploymentTomlInPath } from './toml';
-import {
-  DeploymentRecipe,
-  generateDeploymentMigrationFileInPath,
-  getFormattedMigrationDate,
-  Migration,
-} from './migration';
+import { DeploymentRecipe, generateDeploymentMigrationFileInPath, getFormattedMigrationDate } from './migration';
 import { readFileToUint8Array, isAbsolutePath, getBinaryFilesFromPath } from '../util/fs';
 import path from 'path';
 import fs from 'fs';
@@ -12,6 +7,8 @@ import { Network } from '../type/base';
 import { CKB } from '../sdk/ckb';
 import { readSettings } from '../cfg/setting';
 import { readForkState } from '../devnet/fork';
+import { checkDirectoryMode } from './mode';
+import { findReceipt } from './prepare';
 import { runDeployments } from './commands';
 import { HexString } from '../type/base';
 import { ccc } from '@ckb-ccc/core';
@@ -114,6 +111,9 @@ export async function deployBinaries(
   // Forked chains need the SDK's copied-input and ancestry checks.
   if (fs.existsSync(path.join(outputFolder, 'deployments.json')))
     throw new Error('Use a separate --output directory for fork deployments.');
+  // Check every history before the first SDK call. A later mismatch must
+  // never strand earlier transactions without their deployment receipts.
+  for (const bin of binPaths) forkUpgrade(outputFolder, bin, network, enableTypeId, context.firstOnly);
   const ckb = new CKB({ network });
   const results: DeployedInterfaceType[] = [];
   for (const bin of binPaths) {
@@ -131,6 +131,13 @@ export async function deployBinaries(
   return results;
 }
 
+function forkUpgrade(output: string, bin: string, network: Network, typeId: boolean, firstOnly = false) {
+  const name = path.basename(bin);
+  const prior = findReceipt('inspect', name, { output, network });
+  checkDirectoryMode(name, prior && !!prior.type_id, typeId, firstOnly);
+  return !!prior?.type_id;
+}
+
 export async function deployBinary(
   outputFolder: string,
   binPath: string,
@@ -146,8 +153,7 @@ export async function deployBinary(
   const bin = await readFileToUint8Array(binPath);
   const contractName = path.basename(binPath);
 
-  const upgrade = enableTypeId && Migration.isDeployedWithTypeId(outputFolder, contractName, ckb.network);
-  if (firstOnly && upgrade) throw new Error('Deployment history changed. Use --type-id explicitly to upgrade.');
+  const upgrade = forkUpgrade(outputFolder, binPath, ckb.network, enableTypeId, firstOnly);
   const result = !enableTypeId
     ? await ckb.deployScript(bin, privateKey, rejectInputsAtOrBeforeBlock)
     : upgrade

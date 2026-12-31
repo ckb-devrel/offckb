@@ -331,7 +331,7 @@ try {
   const simple = await contract('deploy', 'template.bc', '--id', 'widget', '--type-id', ...options);
   assert.equal(simple.releases[0].status, 'confirmed');
   fs.writeFileSync(path.join(project, 'template.bc'), 'template v2');
-  await assert.rejects(invoke('deploy', '--target', 'template.bc', '--yes', ...options), /managed contract/);
+  await assert.rejects(invoke('deploy', '--target', 'template.bc', '--yes', ...options), /requires --type-id/);
   const next = JSON.parse(
     await invoke('--json', 'deploy', '--target', 'template.bc', '--type-id', '--yes', ...options),
   );
@@ -437,7 +437,10 @@ try {
     }
     // Declining a deployment is a successful CLI exit without any broadcast.
     fs.writeFileSync(path.join(app, 'offckb'), '#!/bin/sh\necho "Deployment cancelled."\n');
+    fs.renameSync(path.join(app, 'dist', 'first.bc'), path.join(app, 'dist', 'upper.BC'));
+    fs.writeFileSync(path.join(app, 'dist', '.bc'), 'dotfile');
     const cancelled = await runTemplate();
+    assert.match(cancelled.stdout, /Found 1 contract\(s\): upper/);
     assert.match(cancelled.stdout, /Deployment cancelled/);
     assert.doesNotMatch(cancelled.stdout, /successfully deployed|deployment completed/i);
     console.log(

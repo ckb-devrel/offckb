@@ -218,7 +218,7 @@ export function selectDeployArtifacts(
       continue;
     }
 
-    if (options.bytecodeOnly && !candidate.endsWith('.bc')) {
+    if (options.bytecodeOnly && !isBytecodeFile(candidate)) {
       skipped.push({ path: candidate, reason: 'not a .bc file', sizeBytes });
       continue;
     }

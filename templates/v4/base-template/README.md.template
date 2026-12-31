@@ -126,6 +126,8 @@ Tests use the `ckb-testtool` framework to simulate CKB blockchain execution. Eac
 
 ## Deployment
 
+The deploy script runs `offckb` from PATH and requires `@offckb/cli` 0.6.0 or later for `--bytecode-only`. For a development build, check that `offckb deploy --help` lists that option. Update any older pinned or global CLI before deploying.
+
 Deploy your contracts to CKB networks using the built-in deploy script:
 
 ### Basic Usage

@@ -3027,6 +3027,23 @@ describe('directory deployment review regressions', () => {
     await expect(run()).rejects.toThrow('legacy deployment');
   });
 
+  it('normalizes competing legacy script keys on case-insensitive volumes', async () => {
+    const { run, ws } = await managed(true);
+    jest.spyOn(Workspace.prototype, 'nameKey').mockImplementation((name) => name.toLowerCase());
+    ws.scripts.testnet['RENAMED.BC'] = ws.scripts.testnet['counter.bc'];
+    ws.save();
+    await expect(run()).rejects.toThrow('legacy deployment');
+  });
+
+  it('does not mistake the bound export for a legacy receipt after a case-only rename', async () => {
+    const { run, ws } = await managed(true);
+    const file = path.join(root, 'COUNTER.bc');
+    fs.writeFileSync(file, 'test artifact');
+    ws.rebind(ws.entries(Network.testnet)[0], path.relative(process.cwd(), file).split(path.sep).join('/'));
+    jest.spyOn(Workspace.prototype, 'nameKey').mockImplementation((name) => name.toLowerCase());
+    await expect(run(hash('17'), false, file)).rejects.toThrow('reached generator');
+  });
+
   it('ignores a withdrawn path before the active owner but blocks fresh Type IDs', async () => {
     const { run, ws } = await managed(true);
     const stale = structuredClone(ws.entries(Network.testnet)[0]);
@@ -3048,6 +3065,21 @@ describe('directory deployment review regressions', () => {
     fs.unlinkSync(file);
     fs.mkdirSync(file);
     await expect(run(hash('17'), false, path.join(root, 'new.bc'))).rejects.toThrow('missing or unbound');
+  });
+
+  it('reports a durable unsent intent when projection fails after journal replacement', async () => {
+    const { chain, plan, signature, state } = await fixture();
+    const ws = new Workspace(root);
+    fs.mkdirSync(ws.file('scripts.json'));
+    const progress = {};
+    await expect(publish(ws, chain, plan, signature, true, false, progress)).rejects.toThrow(
+      'did not broadcast it. Run offckb contract status',
+    );
+    expect(state.attempts).toBe(0);
+    expect(progress).toEqual({ status: 'unsent', txHash: plan.txHash });
+    expect(JSON.parse(fs.readFileSync(ws.file('deployments.json'), 'utf8')).contracts[0].pending.plan.txHash).toBe(
+      plan.txHash,
+    );
   });
 
   it.each(['before', 'uncertain', 'pending', 'confirmed'])(

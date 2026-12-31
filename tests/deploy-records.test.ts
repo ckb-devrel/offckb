@@ -17,7 +17,8 @@ import {
   generateDeploymentMigrationFileInPath,
 } from '../src/deploy/migration';
 import { computeDataOccupiedCapacityShannons, computeMinCellCapacityShannons } from '../src/deploy/capacity';
-import { deployBinary } from '../src/deploy';
+import * as fork from '../src/devnet/fork';
+import { deployBinary, deployBinaries } from '../src/deploy';
 import { getScriptInfoFrom } from '../src/scripts/util';
 import { Network } from '../src/type/base';
 import { logger } from '../src/util/logger';
@@ -543,6 +544,48 @@ describe('full Cell capacity calculations and migration metadata', () => {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it.each([
+    [true, false, false, 'requires --type-id'],
+    [false, true, false, 'Omit --type-id'],
+    [true, true, true, 'history changed'],
+    [false, true, true, 'history changed'],
+  ] as const)(
+    'checks all fork histories before submitting the first file (previous %s requested %s firstOnly %s)',
+    async (previous, requested, firstOnly, message) => {
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fork-mode-'));
+      const read = jest.spyOn(fork, 'readForkState').mockReturnValue({} as fork.ForkState);
+      try {
+        const dir = path.join(tmp, 'devnet', 'second.bc', 'migrations');
+        fs.mkdirSync(dir, { recursive: true });
+        const hash = '0x' + '11'.repeat(32);
+        fs.writeFileSync(
+          path.join(dir, '2026-01-01-000000.json'),
+          JSON.stringify({
+            cell_recipes: [
+              {
+                name: 'second.bc',
+                tx_hash: hash,
+                data_hash: hash,
+                index: 0,
+                occupied_capacity: 1,
+                type_id: previous ? hash : undefined,
+              },
+            ],
+            dep_group_recipes: [],
+          }),
+        );
+        // A per-item implementation would try to open this missing first file before it saw the second history.
+        const files = ['first.bc', 'second.bc'].map((name) => path.join(tmp, name));
+        await expect(
+          deployBinaries(tmp, files, hash, requested, { network: Network.devnet, reserved: new Set(), firstOnly }),
+        ).rejects.toThrow(message);
+      } finally {
+        read.mockRestore();
+        fs.rmSync(tmp, { recursive: true, force: true });
+      }
+    },
+  );
 
   it('deployBinary exposes exact full min capacity, output capacity, dataHash in recipe and scripts.json info', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'offckb deploy bin '));

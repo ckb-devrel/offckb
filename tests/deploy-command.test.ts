@@ -194,6 +194,7 @@ describe('deploy command Phase 0 guardrails and filtering', () => {
     await expect(deploy({ network: Network.devnet, target: tmpDir, yes: true })).rejects.toMatchObject({
       details: { releases, counts: { deployed: 1, failed: 1, pending: 1 } },
     });
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('Batch completed with unavailable results'));
     expect(logger.result).not.toHaveBeenCalled();
   });
 

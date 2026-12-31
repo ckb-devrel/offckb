@@ -1046,11 +1046,27 @@ export async function publish(
     attempts: attempts + 1,
     priorTomlSha256,
   };
-  ws.save();
+  try {
+    ws.save({
+      onJournalSaved: () => {
+        progress.txHash = plan.txHash;
+        progress.status = 'unsent';
+      },
+    });
+  } catch (error) {
+    if (progress.status !== 'unsent') throw error;
+    throw new Error(
+      'Recorded ' +
+        plan.txHash +
+        ' but did not broadcast it. ' +
+        statusHint(chain.network, ws.root) +
+        ' ' +
+        (error as Error).message,
+    );
+  }
   logger.info('Submitting ' + plan.name + ' ' + plan.txHash);
   try {
     // Only a persisted intent can reach the RPC. A lost response leaves submission uncertain.
-    progress.txHash = plan.txHash;
     progress.status = 'uncertain';
     const returned = await callJsonRpc(chain.rpcUrl, 'send_transaction', [tx]);
     if (returned !== plan.txHash) throw new Error('Unexpected transaction hash returned by node.');

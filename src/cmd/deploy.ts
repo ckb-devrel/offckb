@@ -206,7 +206,10 @@ export async function deploy(
   } catch (error) {
     if (error instanceof BatchFailure && error.details.releases.length)
       logger.warn(
-        'Batch stopped. Recorded transactions: ' +
+        (error.details.stoppedAt
+          ? 'Batch stopped at ' + error.details.stoppedAt + '. '
+          : 'Batch completed with unavailable results. ') +
+          'Recorded transactions: ' +
           error.details.releases.map((r) => r.id + ' ' + r.status + ' ' + r.txHash).join(', '),
       );
     throw error;

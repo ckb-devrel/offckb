@@ -496,6 +496,7 @@ export class Workspace {
   // from the journal. The plain JSON reader loses a pending outpoint before send.
   save(
     options: {
+      onJournalSaved?: () => void;
       verifiedNetwork?: Network;
       promotion?: RecordEntry;
       priorTomlSha256?: string | null;
@@ -529,6 +530,7 @@ export class Workspace {
       journalSha256 = sha256(content);
     };
     saveJournal();
+    options.onJournalSaved?.();
     // A crash after writing a migration must leave its exact filename in
     // the journal so status can repair it or recovery can archive it.
     if (promotion) this.writeVersion(promotion, latest(promotion)!, target);
