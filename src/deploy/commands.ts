@@ -4,6 +4,7 @@ import { JsonRpcTransformers as rpc } from '@ckb-ccc/core/advanced';
 import { Network } from '../type/base';
 import { logger } from '../util/logger';
 import { normalizePrivKey } from '../util/validator';
+import { formatShannonsInCkb } from './capacity';
 import { deploymentChain, networkOf } from './chain';
 import { withDeployTool } from './ckb-cli';
 import { addressForKey, safeName } from './identity';
@@ -174,15 +175,7 @@ export async function runDeployments(
             return { id: item.id, status: plan.status, txHash: plan.previous?.outPoint.tx_hash };
           }
           logger.info(
-            'Prepared ' +
-              plan.name +
-              ' on ' +
-              network +
-              ' · ' +
-              plan.outputCapacity +
-              ' shannons · fee ' +
-              plan.fee +
-              ' shannons',
+            `Prepared ${plan.name} on ${network} · ${formatShannonsInCkb(BigInt(plan.outputCapacity))} · fee ${plan.fee} shannons`,
           );
           const signature = await signPlan(tool, plan, signingKey);
           return { plan, signature };
@@ -198,11 +191,29 @@ export async function runDeployments(
           if (!legacy) entry.managed = true;
           ws.rebind(entry, item.file);
         }
+        releases.push(result);
+        reportDeployment(ws.summary(entry), ws.root, result.status);
+        continue;
       }
-      const release = result.plan ? await publish(ws, chain, result.plan, result.signature, !legacy) : result;
+      const release = await publish(ws, chain, result.plan, result.signature, !legacy);
       releases.push(release);
-      logger.info(item.name + ' ' + release.status + ' ' + release.txHash);
+      reportDeployment(release, ws.root);
     }
     return { network, releases };
   });
+}
+
+export function reportDeployment(release: ReturnType<Workspace['summary']>, output: string, status = release.status) {
+  const { id, network, exportKey, txHash, lastConfirmed } = release;
+  logger.info(`${id} ${status} ${txHash}`);
+  if (!release.usable || !lastConfirmed) {
+    logger.warn(
+      `Dependency unavailable (${release.reason ?? release.status}). Run offckb contract status --network ${network} --output ${JSON.stringify(output)}.`,
+    );
+    return;
+  }
+  logger.info([
+    lastConfirmed.type_id ? `  Type ID: ${lastConfirmed.type_id}` : `  Data hash: ${lastConfirmed.data_hash}`,
+    `  CCC: ${path.join(output, 'scripts.json')} → scripts.${network}[${JSON.stringify(exportKey)}]`,
+  ]);
 }

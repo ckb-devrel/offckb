@@ -398,6 +398,19 @@ export class Workspace {
       throw new Error('Contract ID or export key already belongs to another deployment.');
     return matches[0] as RecordEntry | undefined;
   }
+  // Status and scripts.json must agree even during a split-export repair.
+  private exportable(entry: RecordEntry, current: Version | undefined) {
+    if (
+      entry.pending ||
+      entry.unavailable ||
+      entry.ownershipWithdrawn ||
+      entry.artifactWithdrawn ||
+      this.repairing(entry.network)
+    )
+      return undefined;
+    return current;
+  }
+
   summary(entry: RecordEntry) {
     const current = latest(entry);
     const conflict = entry.conflicts?.at(-1);
@@ -411,13 +424,7 @@ export class Workspace {
         : entry.unavailable || entry.ownershipWithdrawn || entry.artifactWithdrawn || !current
           ? 'unavailable'
           : 'confirmed',
-      usable:
-        !!current &&
-        !entry.pending &&
-        !entry.unavailable &&
-        !entry.ownershipWithdrawn &&
-        !entry.artifactWithdrawn &&
-        !this.repairing(entry.network),
+      usable: !!this.exportable(entry, current),
       reason: this.conflictingStatus
         ? this.conflictingStatus.reason
         : this.repairing(entry.network)
@@ -527,16 +534,8 @@ export class Workspace {
       delete unverified![verifiedNetwork];
     }
     for (const c of contracts) {
-      const current = latest(c);
-      if (
-        this.repairing(c.network) ||
-        c.pending ||
-        c.unavailable ||
-        c.ownershipWithdrawn ||
-        c.artifactWithdrawn ||
-        !current
-      )
-        delete this.scripts[c.network][c.exportKey];
+      const current = this.exportable(c, latest(c));
+      if (!current) delete this.scripts[c.network][c.exportKey];
       else this.scripts[c.network][c.exportKey] = scriptFor(current.receipt);
     }
     const body = JSON.stringify(this.scripts, null, 2);

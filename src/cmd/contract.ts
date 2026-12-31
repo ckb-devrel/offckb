@@ -8,7 +8,7 @@ import { resolvePrivateKey } from '../util/private-key';
 import { Network } from '../type/base';
 import { networkOf, deploymentChain } from '../deploy/chain';
 import { withDeployTool } from '../deploy/ckb-cli';
-import { preview, runDeployments } from '../deploy/commands';
+import { preview, reportDeployment, runDeployments } from '../deploy/commands';
 import { deploymentArtifactPath } from '../deploy/toml';
 import { formatShannonsInCkb } from '../deploy/capacity';
 import { Plan, Preview, PrepareOptions, readReceipt } from '../deploy/prepare';
@@ -121,8 +121,7 @@ export async function contractPackage(action: string, options: Options, reserved
       logger.info(
         `Submitted ${release.txHash}. Run offckb contract status --network ${network} --output ${JSON.stringify(options.output)} to check for ${CONFIRMATIONS[network]} confirmations.`,
       );
-    } else if (!release.usable) logger.warn(`Confirmed ${release.txHash}, code Cell unavailable (${release.reason}).`);
-    else logger.info('Confirmed ' + release.txHash);
+    } else reportDeployment(release, options.output!);
     logger.result({ command: 'contract.submit', network, release });
     return;
   }

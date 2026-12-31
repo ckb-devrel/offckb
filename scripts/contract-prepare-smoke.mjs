@@ -238,9 +238,11 @@ try {
   await assert.rejects(prepare('deploy', file, '--plan', 'first.json'), /overwrite/);
   await signAndCheck(first);
   console.log('PASS plain and Type ID preparation, no submission or deployment records');
-  await invoke('deploy', '--network', 'devnet', '--type-id', '--target', file, '--yes');
+  const deployed = await invoke('deploy', '--network', 'devnet', '--type-id', '--target', file, '--yes');
   const recordPath = path.join(project, 'deployment', 'scripts.json');
   const old = json(recordPath).devnet[file];
+  assert(deployed.includes('Type ID: ' + old.codeHash));
+  assert(deployed.includes(`scripts.devnet[${JSON.stringify(file)}]`));
   const same = await prepare('upgrade', file);
   assert.equal(same.status, 'unchanged');
   assert.equal(same.transaction, null);
@@ -404,6 +406,8 @@ try {
     for (const [name, data] of Object.entries(files)) {
       assert.equal(scripts[name].dataHash, ccc.hashCkb(data));
       assert.equal(scripts[name].hashType, 'data2');
+      assert(stdout.includes('Data hash: ' + scripts[name].codeHash));
+      assert(stdout.includes(`scripts.devnet[${JSON.stringify(name)}]`));
     }
     fs.rmSync(path.join(app, 'dist', 'second.bc'));
     await runTemplate();
@@ -411,6 +415,11 @@ try {
       json(path.join(app, 'deployment', 'scripts.json')).devnet['first.bc'].dataHash,
       ccc.hashCkb(files['first.bc']),
     );
+    // Declining a deployment is a successful CLI exit without any broadcast.
+    fs.writeFileSync(path.join(app, 'offckb'), '#!/bin/sh\necho "Deployment cancelled."\n');
+    const cancelled = await runTemplate();
+    assert.match(cancelled.stdout, /Deployment cancelled/);
+    assert.doesNotMatch(cancelled.stdout, /successfully deployed|deployment completed/i);
     console.log(
       'PASS v4 template with empty environment fallback, explicit output, private key file and two .bc contracts including 450 KiB',
     );

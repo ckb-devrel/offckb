@@ -273,6 +273,34 @@ offckb contract deploy dist/counter.bc --network testnet --id counter --type-id 
 offckb contract upgrade counter --network testnet --privkey-file "$TESTNET_KEY_FILE"
 ```
 
+#### Switching a project from Devnet to Testnet
+
+Run `offckb balance "$TESTNET_ADDRESS" --network testnet --no-udt` for the address corresponding to your dedicated key. If needed, [request test CKB](#testnet-faucet-deposit---network-testnet) before deploying. Choose a tier that covers the code size, Cell overhead and fees. A 10 KiB binary alone occupies 10,240 CKB.
+
+Keep the same output directory and deploy once on Testnet before upgrading there. Each network has its own history and Type IDs. Use `offckb deploy` for a directory or the v4 deploy script. Use `contract deploy` for a single file with a stable ID. Once managed with `contract`, update that entry individually and exclude it from directory runs.
+
+```sh
+# Rust ELF files in an existing project. Use --type-id from the first deployment.
+offckb deploy --target build/release --network testnet --type-id --privkey-file "$TESTNET_KEY_FILE"
+# After rebuilding only beta
+offckb deploy --target build/release --only beta --network testnet --type-id --privkey-file "$TESTNET_KEY_FILE"
+offckb contract list --network testnet
+offckb contract status beta --network testnet
+offckb contract history beta --network testnet
+```
+
+After status reports `usable: true`, use the **export key** printed by the CLI. It can differ from the contract ID. For example, `--id counter` on `dist/counter.bc` normally exports `counter.bc`. CKB identifies the script by code hash, hash type and application-specific args.
+
+```js
+import { readFileSync } from 'node:fs';
+import { ccc } from '@ckb-ccc/core';
+
+const scripts = JSON.parse(readFileSync('deployment/scripts.json', 'utf8'));
+const beta = scripts.testnet['beta'];
+if (!beta) throw new Error('Check offckb contract status beta --network testnet');
+const deps = beta.cellDeps.map(({ cellDep }) => ccc.CellDep.from(cellDep));
+```
+
 #### Existing projects and directory deployments
 
 The original command keeps its flags, including directory selection and the v4 template's one-step deployment. It uses the same plugin and records on plain Devnet and Testnet. Local forks retain the SDK path and existing input safety checks. Use a separate output directory for forks. The `contract` commands reject local forks.

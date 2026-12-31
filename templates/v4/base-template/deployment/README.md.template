@@ -9,28 +9,20 @@ This folder contains deployment configuration files for your CKB JavaScript VM c
 
 ## Deploying Contracts
 
-To deploy your contracts to the CKB blockchain, use the `offckb deploy` command:
+Run these commands from the project root. Start `offckb node` in another terminal for Devnet.
 
-### Deploy to Devnet
-
-```bash
-# Build your contracts first
+```sh
+offckb plugin install ckb-cli --allow devnet-read
 {{PACKAGE_MANAGER}} run build
+{{PACKAGE_MANAGER}} run deploy
 
-# Deploy to devnet (default)
-offckb deploy --network devnet --target <contract-binary-path> --output {{PROJECT_PATH}}/deployment
+# Use a funded dedicated Testnet account. Keep the key outside the project.
+{{PACKAGE_MANAGER}} run deploy -- --network testnet --privkey-file "$TESTNET_KEY_FILE"
+offckb contract list --network testnet
+offckb contract status --network testnet
 ```
 
-### Deploy to Testnet
-
-```bash
-# Deploy to testnet
-offckb deploy --network testnet --target <contract-binary-path> --output {{PROJECT_PATH}}/deployment
-```
-
-### Deploy to Mainnet
-
-For better security, we recommend the mainnet deployment using [ckb-cli](https://github.com/nervosnetwork/ckb-cli)
+Use `--type-id` from the first deployment for upgrades. Mainnet requires [prepare, review, sign and submit](https://github.com/ckb-devrel/offckb/blob/develop/README.md#review-and-submit-a-deployment). Rehearse those steps on Testnet first.
 
 ## After Deployment
 
@@ -46,6 +38,6 @@ This information is automatically used by your devnet tests in the `tests/` fold
 ## Notes
 
 - The `system-scripts.json` file is automatically generated during project creation
-- Make sure to commit both files to version control after deployment
+- Use only entries marked `usable` by `contract status`. Keep `deployments.json` and `.offckb-recovery/` together in a private backup. They may contain signed transactions.
 - Always test on devnet before deploying to testnet or mainnet
 - Keep your private keys secure and never commit them to version control

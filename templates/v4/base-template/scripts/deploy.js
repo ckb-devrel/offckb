@@ -17,9 +17,8 @@
  *
  * Usage:
  *   pnpm run deploy
- *   pnpm run deploy --network testnet
  *   pnpm run deploy --network testnet --privkey-file /path/to/test.key
- *   pnpm run deploy --network testnet --type-id
+ *   pnpm run deploy --network testnet --privkey-file /path/to/test.key --type-id
  *   pnpm run deploy --yes
  */
 
@@ -138,23 +137,9 @@ function main() {
   });
 
   deployProcess.on('close', (code) => {
-    console.log(`Deploy process exited with code: ${code}`);
-    if (code === 0) {
-      console.log('');
-      console.log('✅ Successfully deployed all contracts!');
-      console.log('🎉 Deployment completed successfully!');
-      console.log(`📁 Deployment artifacts saved to: ${OUTPUT}/`);
-      console.log('');
-      console.log('💡 Next steps:');
-      console.log(`   - Check the deployment artifacts in ${OUTPUT}/`);
-      console.log('   - Run your tests to use the deployed contract scripts');
-      process.exit(0);
-    } else {
-      console.error('');
-      console.error('❌ Deployment failed.');
-      console.error(`   Exit code: ${code}`);
-      process.exit(code ?? 1);
-    }
+    // The CLI also exits successfully on cancellation or an empty selection.
+    // Let it report the actual outcome for each contract.
+    process.exit(code ?? 1);
   });
 
   deployProcess.on('error', (error) => {

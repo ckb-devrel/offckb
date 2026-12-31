@@ -78,6 +78,41 @@ describe('public deployment controls', () => {
       await expect(verifyPublic(network, 'http://127.0.0.1')).rejects.toThrow('HTTPS');
     },
   );
+  it.each([Network.testnet, Network.mainnet] as const)(
+    'scopes empty account guidance to Testnet on %s',
+    async (network) => {
+      const from = await addressForKey(network, hash('17'));
+      const generate = jest.fn().mockRejectedValue(new Error('No live cell found from address: ' + from));
+      const genesisHash = network === Network.testnet ? TESTNET_GENESIS_HASH : MAINNET_GENESIS_HASH;
+      const attempt = prepareContract(
+        {
+          network,
+          generate,
+          directory: root,
+          rpcUrl: 'https://rpc.invalid',
+          scripts: publicScripts[network],
+          identity: { version: '2.0.0', binarySha256: 'ab'.repeat(32) },
+          genesisHash,
+          instanceHash: genesisHash,
+        },
+        {
+          action: 'deploy',
+          name: 'a.bc',
+          id: 'a',
+          from,
+          bytes: Buffer.from('code'),
+          file: 'a.bc',
+          typeId: false,
+          receipt: undefined,
+        },
+      );
+      if (network === Network.testnet) {
+        await expect(attempt).rejects.toThrow(`offckb balance ${from} --network testnet --no-udt`);
+        await expect(attempt).rejects.toThrow('Pudge faucet');
+      } else await expect(attempt).rejects.toThrow(new Error('No live cell found from address: ' + from));
+    },
+  );
+
   it('blocks public development accounts on Mainnet even when re-encoded with a production prefix', async () => {
     const mainAddress = await addressForKey(Network.mainnet, deployerAccount.privkey);
     await expect(ownerAddress(Network.mainnet, mainAddress)).rejects.toThrow('public accounts');
@@ -995,6 +1030,10 @@ it('persists refreshed availability and an unchanged explicit rename without sig
     new Set(),
   );
   expect(result.releases[0].status).toBe('unchanged');
+  expect(logger.info).toHaveBeenCalledWith([
+    '  Type ID: ' + plan.typeId,
+    `  CCC: ${path.join(root, 'scripts.json')} → scripts.testnet["counter.bc"]`,
+  ]);
   const disk = new Workspace(root);
   expect(disk.scripts.testnet['counter.bc']?.codeHash).toBe(plan.typeId);
   expect(disk.entries(chain.network)[0].file).toMatch(/same\.bc$/);
