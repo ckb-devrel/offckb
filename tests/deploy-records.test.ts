@@ -17,6 +17,7 @@ import {
   generateDeploymentMigrationFileInPath,
 } from '../src/deploy/migration';
 import { computeDataOccupiedCapacityShannons, computeMinCellCapacityShannons } from '../src/deploy/capacity';
+import * as devnetScripts from '../src/scripts/private';
 import { CKB } from '../src/sdk/ckb';
 import * as fork from '../src/devnet/fork';
 import { deployBinary, deployBinaries } from '../src/deploy';
@@ -718,6 +719,10 @@ describe('fork batch ownership', () => {
     root = fs.mkdtempSync(path.join(os.tmpdir(), 'fork-batch-'));
     for (const name of names) fs.writeFileSync(path.join(root, name), 'code');
     jest.spyOn(fork, 'readForkState').mockReturnValue({} as fork.ForkState);
+    // The SDK constructor otherwise loads system scripts from the user's installed Devnet.
+    jest
+      .spyOn(devnetScripts, 'buildDevnetCCCClient')
+      .mockReturnValue({} as ReturnType<typeof devnetScripts.buildDevnetCCCClient>);
     jest.spyOn(CKB.prototype, 'deployScript').mockRejectedValue(new Error('unexpected send'));
     jest.spyOn(CKB.prototype, 'upgradeTypeIdScript').mockRejectedValue(new Error('unexpected upgrade'));
   });
