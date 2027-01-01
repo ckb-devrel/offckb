@@ -4,7 +4,12 @@ import { MyScriptsRecord, NetworkMyScripts } from '../scripts/type';
 import { Network } from '../type/base';
 import fs from 'fs';
 
-export function generateScriptInfoJsonFile(network: Network, myScriptsRecord: MyScriptsRecord, outputFilePath: string) {
+export function generateScriptInfoJsonFile(
+  network: Network,
+  myScriptsRecord: MyScriptsRecord,
+  outputFilePath: string,
+  withdraw?: string,
+) {
   let scripts: NetworkMyScripts = {
     devnet: {},
     testnet: {},
@@ -27,6 +32,7 @@ export function generateScriptInfoJsonFile(network: Network, myScriptsRecord: My
     scripts[network] = myScriptsRecord;
   }
 
+  if (withdraw) delete scripts[network][withdraw];
   fs.mkdirSync(path.dirname(outputFilePath), { recursive: true });
-  atomic(outputFilePath, JSON.stringify(scripts, null, 2));
+  atomic(outputFilePath, JSON.stringify(scripts, null, 2), { publicFile: true });
 }

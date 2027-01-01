@@ -166,6 +166,13 @@ export class CKB {
     return address.toString();
   }
 
+  async confirmedLiveCell(outPoint: OutPointLike) {
+    const point = ccc.OutPoint.from(outPoint);
+    const result = await this.client.getTransactionNoCache(point.txHash);
+    if (result?.status !== 'committed' || result.transaction.hash() !== point.txHash) return;
+    return this.client.getCellLiveNoCache(point, true, true);
+  }
+
   async waitForTxConfirm(txHash: HexString, timeout: number = 60000) {
     const query = async () => {
       const res = await this.client.getTransactionNoCache(txHash);

@@ -17,6 +17,7 @@ import {
   generateDeploymentMigrationFileInPath,
 } from '../src/deploy/migration';
 import { computeDataOccupiedCapacityShannons, computeMinCellCapacityShannons } from '../src/deploy/capacity';
+import { TYPE_ID_SCRIPT as SYSTEM_TYPE_ID } from '../src/scripts/const';
 import * as devnetScripts from '../src/scripts/private';
 import { CKB } from '../src/sdk/ckb';
 import * as fork from '../src/devnet/fork';
@@ -787,6 +788,81 @@ describe('fork batch ownership', () => {
       expect(transport).toHaveBeenCalledTimes(broadcast ? 1 : 0);
     },
   );
+
+  (process.platform === 'win32' ? it.skip : it)('preserves public script permissions across replacement', () => {
+    const file = path.join(root, 'scripts.json');
+    generateScriptInfoJsonFile(Network.devnet, {}, file);
+    expect(fs.statSync(file).mode & 0o777).toBe(0o666 & ~process.umask());
+    fs.chmodSync(file, 0o640);
+    generateScriptInfoJsonFile(Network.devnet, {}, file);
+    expect(fs.statSync(file).mode & 0o777).toBe(0o640);
+  });
+
+  it('reports the fork transaction to check on confirmation timeout', async () => {
+    const tx = ccc.Transaction.from({ outputs: [{ lock: LOCK_SCRIPT }], outputsData: ['0x01'] });
+    jest
+      .mocked(CKB.prototype.deployScript)
+      .mockResolvedValueOnce({ tx, txHash: hash, isTypeId: false, scriptOutputCellIndex: 0 });
+    jest.spyOn(CKB.prototype, 'waitForTxConfirm').mockRejectedValue(new Error('timeout'));
+    await expect(run()).rejects.toMatchObject({
+      message: expect.stringContaining('Check ' + hash + ' on the fork before retrying'),
+      details: { counts: { pending: 1, unattempted: 1 }, releases: [{ status: 'pending', txHash: hash }] },
+    });
+  });
+
+  it('withdraws a fork Type ID before sending and restores only the confirmed live upgrade after an export failure', async () => {
+    const file = path.join(root, 'scripts.json');
+    const type = ccc.Script.from({ ...SYSTEM_TYPE_ID.script, args: hash });
+    const name = 'a.bc';
+    history(name, hash, type.hash());
+    const previous = {
+      codeHash: type.hash(),
+      hashType: 'type',
+      cellDeps: [{ cellDep: { depType: 'code', outPoint: { txHash: hash, index: 0 } } }],
+    };
+    fs.writeFileSync(file, JSON.stringify({ devnet: { [name]: previous, other: previous } }));
+    const scripts = () => JSON.parse(fs.readFileSync(file, 'utf8')).devnet;
+    const tx = ccc.Transaction.from({
+      outputs: [{ lock: LOCK_SCRIPT, type }],
+      outputsData: [ccc.hexFrom(Buffer.from('code'))],
+    });
+    const txHash = tx.hash();
+    const client = new ccc.ClientPublicTestnet({ url: 'http://localhost:1', fallbacks: [] });
+    const send = jest.fn().mockImplementation(async () => {
+      expect(scripts()[name]).toBeUndefined();
+      return txHash;
+    });
+    client.sendTransactionNoCache = send;
+    jest.mocked(devnetScripts.buildDevnetCCCClient).mockReturnValue(client);
+    jest.mocked(CKB.prototype.upgradeTypeIdScript).mockImplementationOnce(async () => {
+      await client.sendTransactionNoCache(tx);
+      return { tx, txHash, typeId: type, isTypeId: true, scriptOutputCellIndex: 0 };
+    });
+    jest.spyOn(CKB.prototype, 'waitForTxConfirm').mockResolvedValue(undefined);
+    const rename = fs.renameSync;
+    let replacements = 0;
+    jest.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (path.basename(String(to)) === 'scripts.json' && ++replacements === 2) throw new Error('replacement failed');
+      rename(from, to);
+    });
+    const upgrade = () =>
+      deployBinaries(root, [path.join(root, name)], hash, true, { network: Network.devnet, reserved: new Set() });
+    await expect(upgrade()).rejects.toThrow('replacement failed');
+    expect(scripts()).toEqual({ other: previous });
+    client.getTransactionNoCache = jest.fn().mockResolvedValue({ status: 'committed', transaction: tx });
+    client.getCellLiveNoCache = jest
+      .fn()
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValue(
+        ccc.Cell.from({ outPoint: { txHash, index: 0 }, cellOutput: tx.outputs[0], outputData: tx.outputsData[0] }),
+      );
+    await expect(upgrade()).rejects.toThrow('Cannot restore fork export');
+    expect(scripts()[name]).toBeUndefined();
+    await expect(upgrade()).resolves.toMatchObject({ releases: [{ status: 'unchanged', txHash }] });
+    expect(scripts()[name].cellDeps[0].cellDep.outPoint.txHash).toBe(txHash);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(CKB.prototype.upgradeTypeIdScript).toHaveBeenCalledTimes(1);
+  });
 
   it('preserves the first export if replacing the second one fails', async () => {
     const tx = ccc.Transaction.from({ outputs: [{ lock: LOCK_SCRIPT }], outputsData: ['0x010203'] });

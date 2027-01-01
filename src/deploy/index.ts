@@ -14,7 +14,8 @@ import { readSettings } from '../cfg/setting';
 import { readForkState } from '../devnet/fork';
 import { samePoint } from './release';
 import { checkDirectoryMode } from './mode';
-import { AmbiguousHistoryError, findReceipt } from './prepare';
+import { TYPE_ID_SCRIPT } from '../scripts/const';
+import { AmbiguousHistoryError, findReceipt, Receipt } from './prepare';
 import { nextMigration, scriptFor, withOutputLock, Workspace } from './workspace';
 import { batchResult, BatchFailure, BatchRelease, SubmissionProgress } from './results';
 import { assertDistinctTargets, claimReceipt, runDeployments } from './commands';
@@ -122,11 +123,16 @@ export async function deployBinaries(
     const selected = binPaths.map((file) => ({ file, name: path.basename(file), id: path.basename(file) }));
     assertDistinctTargets(ws, selected);
     const claims = new Set<string>();
+    const repairs = new Map<string, Receipt>();
+    const scriptFile = ws.file('scripts.json');
     for (const item of selected) {
       const prior = forkReceipt(outputFolder, item.file, network, enableTypeId, context.firstOnly);
       if (prior) claimReceipt(claims, prior);
       const exported = ws.scripts[network];
       const matching = Object.keys(exported).filter((key) => ws.nameKey(key) === ws.nameKey(item.name));
+      if (!matching.length && prior?.type_id && prior.data_hash === ccc.hashCkb(fs.readFileSync(item.file))) {
+        repairs.set(item.id, prior);
+      }
       if (matching.length) {
         const actual = exported[item.name];
         const expected = prior && scriptFor(prior);
@@ -150,16 +156,33 @@ export async function deployBinaries(
       }
     }
     let progress: SubmissionProgress = {};
+    let withdraw: string | undefined;
     const ckb = new CKB({
       network,
       onBroadcast(txHash) {
+        // The predecessor may be spent even if the RPC reply never arrives.
+        if (withdraw) generateScriptInfoJsonFile(network, {}, scriptFile, withdraw);
         progress.txHash = txHash;
         progress.status = 'uncertain';
       },
     });
+    // Check every repair before submitting siblings and again at publication.
+    for (const { file, id } of selected) {
+      const receipt = repairs.get(id);
+      if (receipt) await verifyForkRepair(ckb, file, receipt);
+    }
     for (const { file, id } of selected) {
       progress = {};
+      withdraw = enableTypeId && ws.scripts[network][id] ? id : undefined;
       try {
+        const receipt = repairs.get(id);
+        if (receipt) {
+          await verifyForkRepair(ckb, file, receipt);
+          generateScriptInfoJsonFile(network, { [id]: scriptFor(receipt) }, scriptFile);
+          releases.push({ id, status: 'unchanged', txHash: receipt.tx_hash });
+          logger.info('Restored fork export for ' + id + ' without sending a transaction.');
+          continue;
+        }
         const result = await deployBinary(
           outputFolder,
           file,
@@ -175,15 +198,17 @@ export async function deployBinaries(
       } catch (error) {
         const remaining = selected.length - releases.length - 1;
         if (progress.status) releases.push({ id, status: progress.status, txHash: progress.txHash, usable: false });
-        const cause =
-          progress.status === 'uncertain'
-            ? new Error(
-                'Fork submission uncertain. Check ' +
-                  progress.txHash +
-                  ' on the fork before retrying. ' +
-                  (error instanceof Error ? error.message : String(error)),
-              )
-            : error;
+        const reason = error instanceof Error ? error.message : String(error);
+        let cause = error;
+        if (progress.status === 'uncertain' || progress.status === 'pending') {
+          cause = new Error(
+            `Fork submission ${progress.status}. Check ${progress.txHash} on the fork before retrying. ${reason}`,
+          );
+        } else if (progress.status === 'confirmed' && enableTypeId) {
+          cause = new Error(
+            `Confirmed fork transaction ${progress.txHash}. Verify its migration was saved before rerunning with --target ${JSON.stringify(file)} --type-id and the same --output to restore a missing export. ${reason}`,
+          );
+        }
         throw new BatchFailure(cause, {
           network,
           stoppedAt: id,
@@ -202,6 +227,25 @@ export async function deployBinaries(
         { ...summary(), cleanupErrors },
       ),
   );
+}
+
+async function verifyForkRepair(ckb: CKB, file: string, receipt: Receipt) {
+  const point = ccc.OutPoint.from({ txHash: receipt.tx_hash, index: receipt.index });
+  const cell = await ckb.confirmedLiveCell(point);
+  const type = cell?.cellOutput.type;
+  if (
+    !cell ||
+    !cell.outPoint.eq(point) ||
+    !type ||
+    type.codeHash !== TYPE_ID_SCRIPT.script.codeHash ||
+    type.hashType !== 'type' ||
+    type.hash() !== receipt.type_id ||
+    ccc.hashCkb(cell.outputData) !== receipt.data_hash ||
+    ccc.hashCkb(fs.readFileSync(file)) !== receipt.data_hash
+  )
+    throw new Error(
+      'Cannot restore fork export for ' + receipt.name + ': check the confirmed live Type ID Cell and build.',
+    );
 }
 
 function forkReceipt(output: string, bin: string, network: Network, typeId: boolean, firstOnly = false) {

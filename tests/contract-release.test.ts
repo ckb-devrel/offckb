@@ -8,6 +8,7 @@ import { Network } from '../src/type/base';
 import { TESTNET_GENESIS_HASH, MAINNET_GENESIS_HASH, TYPE_ID_SCRIPT } from '../src/scripts/const';
 import publicScripts from '../src/scripts/public';
 import { callJsonRpc } from '../src/util/json-rpc';
+import * as releaseModule from '../src/deploy/release';
 import * as chainModule from '../src/deploy/chain';
 import * as toolModule from '../src/deploy/ckb-cli';
 import * as daemon from '../src/util/daemon';
@@ -3003,6 +3004,44 @@ describe('directory deployment review regressions', () => {
       );
     return { ...f, ws, run, tool, file };
   }
+
+  it('stops before preparing a managed plain output spent while the first release confirmed', async () => {
+    const { chain, file, tool, state, plan, signature, ws } = await managed();
+    const first = path.join(root, 'first.bc');
+    fs.writeFileSync(first, 'first');
+    tool.mockResolvedValueOnce({ plan, signature });
+    const summary = ws.summary(ws.entries(chain.network)[0]);
+    const submit = jest.spyOn(releaseModule, 'publish').mockImplementationOnce(async () => {
+      state.spent = true;
+      return { ...summary, id: 'first.bc', txHash: hash('56') };
+    });
+    await expect(
+      runDeployments([first, file], 'deploy', { network: chain.network, output: root }, hash('17'), new Set(), true),
+    ).rejects.toMatchObject({
+      message: expect.stringContaining('contract deploy'),
+      details: {
+        stoppedAt: 'counter',
+        counts: { deployed: 1, failed: 1 },
+        releases: [{ id: 'first.bc', txHash: hash('56') }],
+      },
+    });
+    expect(tool).toHaveBeenCalledTimes(1);
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(new Workspace(root).scripts.testnet['counter.bc']).toBeUndefined();
+  });
+
+  it('blocks an unbound TOML on a later new item before preparing the first managed deployment', async () => {
+    const { chain, file, tool } = await managed();
+    const second = path.join(root, 'new.bc');
+    fs.writeFileSync(second, 'new');
+    const dir = path.join(root, chain.network, 'new.bc');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'deployment.toml'), 'unbound');
+    await expect(
+      runDeployments([file, second], 'deploy', { network: chain.network, output: root }, hash('17'), new Set(), true),
+    ).rejects.toThrow('without a prior binding');
+    expect(tool).not.toHaveBeenCalled();
+  });
 
   it('checks older managed receipts before preparing the first batch item', async () => {
     const { ws, chain, file, state, tool } = await managed(true);

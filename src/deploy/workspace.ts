@@ -89,13 +89,16 @@ interface Journal {
   withdrawn?: Partial<NetworkMyScripts>;
 }
 
-export function atomic(file: string, body: string, onReplaced?: () => void) {
+export function atomic(file: string, body: string, options: { onReplaced?: () => void; publicFile?: boolean } = {}) {
   const tmp = file + '.' + randomUUID() + '.tmp';
   try {
-    fs.writeFileSync(tmp, body, { mode: 0o600, flag: 'wx', flush: true });
+    const existing = options.publicFile ? fs.lstatSync(file, { throwIfNoEntry: false }) : undefined;
+    if (existing && !existing.isFile()) throw new Error('Expected a regular deployment file: ' + file);
+    fs.writeFileSync(tmp, body, { mode: options.publicFile && !existing ? 0o666 : 0o600, flag: 'wx', flush: true });
+    if (existing && process.platform !== 'win32') fs.chmodSync(tmp, existing.mode & 0o777);
     fs.renameSync(tmp, file);
     // The replacement is visible even if directory sync or cleanup fails.
-    onReplaced?.();
+    options.onReplaced?.();
     if (process.platform !== 'win32') {
       const dir = fs.openSync(path.dirname(file), 'r');
       try {
@@ -466,7 +469,7 @@ export class Workspace {
   }
   // Mutating callers hold the output lock. Validate the actual filesystem
   // before recording a pending release, an import or a changed binding.
-  preflightExport(network: Network, key: string) {
+  preflightExport(network: Network, key: string, unbound = false) {
     const net = path.join(this.root, safeName(network));
     const dir = path.join(net, safeName(key));
     const migrations = path.join(dir, 'migrations');
@@ -480,7 +483,9 @@ export class Workspace {
       if (!stat.isDirectory()) throw new Error('Expected a real deployment directory: ' + target);
       if (target !== net) fs.accessSync(target, fs.constants.W_OK | fs.constants.X_OK);
     }
-    regularFile(path.join(dir, 'deployment.toml'));
+    const tomlFile = path.join(dir, 'deployment.toml');
+    if (regularFile(tomlFile) && unbound)
+      throw new Error('Conflicting deployment TOML without a prior binding: ' + tomlFile);
     return { dir, migrations };
   }
   snapshotBinding(c: RecordEntry, artifact = c.pending?.plan.artifact.file) {
@@ -535,7 +540,7 @@ export class Workspace {
     let journalSha256: string;
     const saveJournal = () => {
       const content = JSON.stringify(this.journal, null, 2);
-      atomic(this.file('deployments.json'), content, options.onJournalReplaced);
+      atomic(this.file('deployments.json'), content, { onReplaced: options.onJournalReplaced });
       journalSha256 = sha256(content);
     };
     saveJournal();

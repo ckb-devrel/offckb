@@ -209,18 +209,33 @@ export async function runDeployments(
     const chain = await deploymentChain(network);
     const claims = new Set<string>();
     const imports = new Map<Selection, Awaited<ReturnType<typeof stageImport>>>();
+    const checkEntry = async (item: Selection, entry: RecordEntry) => {
+      await refreshEntry(ws, chain, entry);
+      ws.save();
+      if (legacy && entry.managed && !ws.summary(entry).usable) throw managedDirectoryError(ws, entry, options.typeId);
+      assertCurrent(entry, chain, !item.typeId);
+      const current = latest(entry);
+      if (current) ws.migrationFor(entry, current.receipt);
+      return current?.lock;
+    };
+    const checkOwner = (
+      item: Selection,
+      entry: RecordEntry | undefined,
+      owner?: RecordEntry['versions'][number]['lock'],
+    ) => {
+      const requireOwner = item.receipt || (legacy && entry?.managed);
+      if (requireOwner && !owner)
+        throw new Error(
+          'No active deployment for ' + item.id + '. Run offckb contract import with the matching receipt first.',
+        );
+      if (requireOwner && owner && new ccc.Address(rpc.scriptTo(owner), 'ckt').toString() !== from)
+        throw new Error('The selected account does not control ' + item.name);
+    };
     for (const item of selected) {
       const entry = ws.lookup(network, item.id, item.name);
       let owner;
       if (entry) {
-        await refreshEntry(ws, chain, entry);
-        ws.save();
-        if (legacy && entry.managed && !ws.summary(entry).usable)
-          throw managedDirectoryError(ws, entry, options.typeId);
-        assertCurrent(entry, chain, !item.typeId);
-        const current = latest(entry);
-        if (current) ws.migrationFor(entry, current.receipt);
-        owner = current?.lock;
+        owner = await checkEntry(item, entry);
       } else {
         const prior = item.receipt ?? findReceipt('inspect', item.name, { network, output: ws.root });
         if (prior) {
@@ -240,19 +255,17 @@ export async function runDeployments(
           imports.set(item, staged);
         }
       }
-      const requireOwner = item.receipt || (legacy && entry?.managed);
-      if (requireOwner && !owner)
-        throw new Error(
-          'No active deployment for ' + item.id + '. Run offckb contract import with the matching receipt first.',
-        );
-      if (requireOwner && owner && new ccc.Address(rpc.scriptTo(owner), 'ckt').toString() !== from)
-        throw new Error('The selected account does not control ' + item.name);
+      checkOwner(item, entry, owner);
+      ws.preflightExport(network, item.name, !entry && !imports.has(item));
     }
-    for (const item of selected) ws.preflightExport(network, item.name);
 
     for (const item of selected) {
       const progress: SubmissionProgress = {};
       try {
+        // A plain plan has no previous Cell, so preparation cannot detect
+        // a managed output spent while an earlier item was confirming.
+        const existing = ws.lookup(network, item.id, item.name);
+        if (legacy && existing?.managed && !item.typeId) checkOwner(item, existing, await checkEntry(item, existing));
         const result = await withDeployTool(
           reserved,
           async (tool) => {
