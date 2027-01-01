@@ -14,6 +14,7 @@ import { addressForKey, safeName } from './identity';
 import { findReceipt, prepareContract, PrepareOptions, readReceipt, selectContract, Selection } from './prepare';
 import { assertCurrent, isSpentPlain, stageImport, publish, refreshEntry, statusHint } from './release';
 import { deploymentArtifactPath } from './toml';
+import { UnavailableCell } from './verify-prepared';
 import { signPlan } from './sign';
 import { artifactKeys, latest, RecordEntry, Workspace, withOutputLock } from './workspace';
 
@@ -170,6 +171,57 @@ export function claimReceipt(claims: Set<string>, receipt: { tx_hash: string; in
   if (receipt.type_id) claims.add(receipt.type_id);
 }
 
+interface UnchangedPublication {
+  generation: number;
+  release: BatchRelease;
+}
+
+function reconcileBatchFailure(
+  root: string,
+  network: Network,
+  releases: BatchRelease[],
+  item: Selection,
+  progress: SubmissionProgress,
+  unchanged?: UnchangedPublication,
+) {
+  // A later interrupted save can invalidate the whole network projection.
+  // Inspect the same generation a reader will see, still under the lock.
+  let disk: Workspace | undefined;
+  try {
+    disk = new Workspace(root);
+  } catch (readError) {
+    logger.warn('Could not verify published deployment records: ' + String(readError));
+  }
+  const entries = new Map(disk?.entries(network).map((entry) => [entry.id, entry]));
+  const usable = (release: BatchRelease) => {
+    const entry = entries.get(release.id);
+    if (!disk || !entry) return false;
+    const current = disk.summary(entry);
+    return current.usable && current.txHash === release.txHash && !!disk.scripts[network][entry.exportKey];
+  };
+  const adopted =
+    unchanged &&
+    disk &&
+    disk.journal.generation > unchanged.generation &&
+    entries.get(item.id)?.file === item.file &&
+    usable(unchanged.release);
+  if (adopted && unchanged) releases.push({ ...unchanged.release, usable: true });
+  else if (progress.status)
+    releases.push({
+      id: item.id,
+      status: progress.status,
+      txHash: progress.txHash,
+      usable: !!progress.published,
+    });
+  for (const release of releases) {
+    if ((release.status === 'confirmed' || release.status === 'unchanged') && !usable(release)) {
+      release.usable = false;
+      if ('reason' in release && disk?.repairing(network)) release.reason = 'split_export';
+    }
+  }
+  return !!adopted;
+}
+
 export async function runDeployments(
   targets: string[],
   action: string,
@@ -264,6 +316,7 @@ export async function runDeployments(
     for (const item of selected) {
       const progress: SubmissionProgress = {};
       let predecessor: RecordEntry | undefined;
+      let unchanged: UnchangedPublication | undefined;
       try {
         // A managed output may have been spent while an earlier item was confirming.
         const existing = ws.lookup(network, item.id, item.name);
@@ -288,6 +341,7 @@ export async function runDeployments(
         );
         // Adopt only the item that finished preparation and any required signing.
         // Failed and unattempted siblings keep their original legacy records.
+        if (!result.plan) unchanged = { generation: ws.journal.generation, release: result };
         const adopted = imports.get(item)?.commit();
         if (!result.plan) {
           const entry = adopted ?? ws.lookup(network, item.id, item.name)!;
@@ -308,7 +362,18 @@ export async function runDeployments(
         // the predecessor. Never reconcile over a new or persisted intent.
         if (predecessor && !progress.status && !predecessor.pending) {
           try {
-            await refreshEntry(ws, chain, predecessor);
+            const receipt = latest(predecessor)?.receipt;
+            if (
+              error instanceof UnavailableCell &&
+              receipt &&
+              error.point.txHash === receipt.tx_hash &&
+              Number(error.point.index) === receipt.index
+            ) {
+              // Withdraw known stale dependencies before any further RPC can fail.
+              predecessor.unavailable = 'cell_spent';
+            } else {
+              await refreshEntry(ws, chain, predecessor);
+            }
             ws.save();
           } catch (reconcileError) {
             logger.warn('Could not refresh ' + item.id + ' after validation failed: ' + String(reconcileError));
@@ -316,18 +381,12 @@ export async function runDeployments(
         }
         if (!legacy) throw error;
         const remaining = selected.length - releases.length - 1;
-        if (progress.status)
-          releases.push({
-            id: item.id,
-            status: progress.status,
-            txHash: progress.txHash,
-            usable: !!progress.published,
-          });
+        const adopted = reconcileBatchFailure(ws.root, network, releases, item, progress, unchanged);
         throw new BatchFailure(error, {
           network,
           stoppedAt: item.id,
-          ...(progress.published ? { cleanupErrors: [(error as Error).message] } : {}),
-          ...batchResult(releases, options.skipped ?? 0, progress.status ? 0 : 1, remaining),
+          ...(progress.published || adopted ? { cleanupErrors: [(error as Error).message] } : {}),
+          ...batchResult(releases, options.skipped ?? 0, progress.status || adopted ? 0 : 1, remaining),
         });
       }
     }

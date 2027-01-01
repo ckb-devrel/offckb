@@ -9,7 +9,8 @@ export function batchResult(releases: BatchRelease[], skipped: number, failed = 
   const counts = { deployed: 0, unchanged: 0, pending: 0, uncertain: 0, failed, skipped, unattempted };
   for (const release of releases) {
     if (release.status === 'uncertain') counts.uncertain++;
-    else if (release.status === 'confirmed' && release.usable === false) counts.failed++;
+    else if ((release.status === 'confirmed' || release.status === 'unchanged') && release.usable === false)
+      counts.failed++;
     else if (release.status === 'confirmed') counts.deployed++;
     else if (release.status === 'unchanged') counts.unchanged++;
     else if (release.status === 'pending') counts.pending++;

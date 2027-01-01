@@ -7,7 +7,11 @@ import { computeMinCellCapacityShannons } from './capacity';
 
 export const FEE_RATE = 1000;
 
-export class UnavailableCell extends Error {}
+export class UnavailableCell extends Error {
+  constructor(readonly point: ccc.OutPoint) {
+    super(`Input is not live: ${point.txHash}:${point.index}. Check the deployment history and node.`);
+  }
+}
 
 export async function readLiveCell(url: string, point: ccc.OutPoint) {
   const response = await callJsonRpc(
@@ -17,9 +21,7 @@ export async function readLiveCell(url: string, point: ccc.OutPoint) {
     url.startsWith('https:') ? 15000 : 5000,
   );
   if (response?.status === 'dead' || response?.status === 'unknown') {
-    throw new UnavailableCell(
-      `Input is not live: ${point.txHash}:${point.index}. Check the deployment history and node.`,
-    );
+    throw new UnavailableCell(point);
   }
   if (response?.status !== 'live' || !response.cell?.output || typeof response.cell.data?.content !== 'string')
     throw new Error('Malformed live Cell response.');

@@ -8,6 +8,7 @@ import { Network } from '../src/type/base';
 import { TESTNET_GENESIS_HASH, MAINNET_GENESIS_HASH, TYPE_ID_SCRIPT } from '../src/scripts/const';
 import publicScripts from '../src/scripts/public';
 import { callJsonRpc } from '../src/util/json-rpc';
+import { readLiveCell } from '../src/deploy/verify-prepared';
 import * as signModule from '../src/deploy/sign';
 import * as prepareModule from '../src/deploy/prepare';
 import * as releaseModule from '../src/deploy/release';
@@ -3007,17 +3008,35 @@ describe('directory deployment review regressions', () => {
     return { ...f, ws, run, tool, file };
   }
 
-  it.each([false, true])(
-    'stops before preparing a managed output spent while the first release confirmed (Type ID %s)',
-    async (typeId) => {
+  it.each([
+    [false, false],
+    [true, false],
+    [true, true],
+  ])(
+    'stops before preparing a managed output spent while the first release confirmed (Type ID %s, split %s)',
+    async (typeId, split) => {
       const { chain, file, tool, state, plan, signature, ws } = await managed(typeId);
       const first = path.join(root, 'first.bc');
       fs.writeFileSync(first, 'first');
       tool.mockResolvedValueOnce({ plan, signature });
-      const summary = ws.summary(ws.entries(chain.network)[0]);
-      const submit = jest.spyOn(releaseModule, 'publish').mockImplementationOnce(async () => {
+      const submit = jest.spyOn(releaseModule, 'publish').mockImplementationOnce(async (locked) => {
+        const prior = structuredClone(ws.entries(chain.network)[0]);
+        prior.id = prior.exportKey = 'first.bc';
+        prior.file = prior.versions[0].file = path.relative(process.cwd(), first).split(path.sep).join('/');
+        prior.versions[0].receipt.name = prior.exportKey;
+        prior.versions[0].receipt.tx_hash = hash('56');
+        if (typeId) prior.versions[0].receipt.type_id = hash('57');
+        locked.journal.contracts.push(prior);
+        locked.save();
         state.spent = true;
-        return { ...summary, id: 'first.bc', txHash: hash('56') };
+        if (split) {
+          const rename = fs.renameSync;
+          jest.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+            if (path.basename(String(to)) === 'deployments-status.json') throw Error('status rename failure');
+            rename(from, to);
+          });
+        }
+        return locked.summary(prior);
       });
       await expect(
         runDeployments(
@@ -3029,11 +3048,11 @@ describe('directory deployment review regressions', () => {
           true,
         ),
       ).rejects.toMatchObject({
-        message: expect.stringContaining('contract'),
+        message: expect.stringContaining(split ? 'status rename failure' : 'contract'),
         details: {
           stoppedAt: 'counter',
-          counts: { deployed: 1, failed: 1 },
-          releases: [{ id: 'first.bc', txHash: hash('56') }],
+          counts: { deployed: split ? 0 : 1, failed: split ? 2 : 1 },
+          releases: [{ id: 'first.bc', txHash: hash('56'), usable: !split }],
         },
       });
       expect(tool).toHaveBeenCalledTimes(1);
@@ -3041,6 +3060,65 @@ describe('directory deployment review regressions', () => {
       expect(new Workspace(root).scripts.testnet['counter.bc']).toBeUndefined();
     },
   );
+
+  it.each([0, 1])(
+    'only withdraws an unavailable predecessor with matching output index %s when RPC goes offline',
+    async (index) => {
+      const { tool, chain, plan, run } = await managed(true);
+      tool.mockImplementationOnce(async (_, cb) => {
+        request.mockResolvedValueOnce({ status: 'dead' }).mockRejectedValue(new Error('offline'));
+        if (index === 1) await readLiveCell(chain.rpcUrl, ccc.OutPoint.from({ txHash: plan.txHash, index }));
+        return cb({ ...chain, identity: plan.plugin } as unknown as toolModule.DeployTool);
+      });
+      await expect(run()).rejects.toThrow('Input is not live: ' + plan.txHash + ':' + index);
+      const disk = new Workspace(root);
+      expect(disk.summary(disk.entries(chain.network)[0]).usable).toBe(index !== 0);
+      expect(!!disk.scripts.testnet['counter.bc']).toBe(index !== 0);
+    },
+  );
+
+  it.each([
+    ['adopt', true],
+    ['adopt', false],
+    ['rebind', true],
+    ['rebind', false],
+  ] as const)('reports unchanged %s only after status replacement (visible %s)', async (kind, visible) => {
+    const { tool, chain, plan, run, ws } = await managed(true);
+    const target = path.join(root, 'counter.bc');
+    fs.writeFileSync(target, 'test artifact');
+    if (kind === 'adopt') {
+      for (const name of ['deployments.json', 'deployments-status.json']) fs.unlinkSync(ws.file(name));
+      fs.unlinkSync(path.join(root, chain.network, 'counter.bc', 'deployment.toml'));
+    } else {
+      const entry = ws.entries(chain.network)[0];
+      entry.managed = false;
+      entry.id = entry.exportKey;
+      ws.save();
+    }
+    tool.mockImplementationOnce(async (_, cb) => {
+      const result = await cb({ ...chain, identity: plan.plugin } as unknown as toolModule.DeployTool);
+      const remove = fs.rmSync;
+      const rename = fs.renameSync;
+      if (visible)
+        jest.spyOn(fs, 'rmSync').mockImplementation((file, opts) => {
+          if (path.basename(String(file)).startsWith('deployments-status.json.')) throw Error('status cleanup failure');
+          return remove(file, opts);
+        });
+      else
+        jest.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+          if (path.basename(String(to)) === 'deployments-status.json') throw Error('status rename failure');
+          rename(from, to);
+        });
+      return result;
+    });
+    await expect(run(hash('17'), false, target)).rejects.toMatchObject({
+      details: {
+        counts: { unchanged: visible ? 1 : 0, failed: visible ? 0 : 1 },
+        releases: visible ? [{ id: 'counter.bc', status: 'unchanged', txHash: plan.txHash }] : [],
+        ...(visible ? { cleanupErrors: ['status cleanup failure'] } : {}),
+      },
+    });
+  });
 
   it.each(['sign', 'submit'])('withdraws the spent managed predecessor when %s validation fails', async (stage) => {
     const { chain, tool, state, plan, run, signature } = await managed(true);
@@ -3094,7 +3172,7 @@ describe('directory deployment review regressions', () => {
       runDeployments(
         [target],
         'deploy',
-        { network: chain.network, output: root, typeId: true },
+        { network: chain.network, output: root, typeId: true, id: plan.contractId },
         hash('17'),
         new Set(),
         true,
