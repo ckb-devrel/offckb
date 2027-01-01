@@ -3004,6 +3004,30 @@ describe('directory deployment review regressions', () => {
     return { ...f, ws, run, tool, file };
   }
 
+  it('checks older managed receipts before preparing the first batch item', async () => {
+    const { ws, chain, file, state, tool } = await managed(true);
+    const entry = ws.entries(chain.network)[0];
+    const first = path.join(root, 'a.bc');
+    fs.writeFileSync(first, 'new');
+    fs.writeFileSync(
+      path.join(root, chain.network, entry.exportKey, 'migrations', '2020-01-01-000000.json'),
+      JSON.stringify({ cell_recipes: [{ ...entry.versions[0].receipt, type_id: hash('19') }], dep_group_recipes: [] }),
+    );
+    const attempts = state.attempts;
+    await expect(
+      runDeployments(
+        [first, file],
+        'deploy',
+        { network: chain.network, output: root, typeId: true },
+        hash('17'),
+        new Set(),
+        true,
+      ),
+    ).rejects.toThrow('Conflicting migration');
+    expect(tool).not.toHaveBeenCalled();
+    expect(state.attempts).toBe(attempts);
+  });
+
   it('requires the pending rename build but ignores a replay of the current transaction', async () => {
     const { ws, chain, plan, signature, run } = await managed(true);
     const entry = ws.entries(chain.network)[0];

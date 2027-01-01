@@ -107,10 +107,20 @@ function reserves(other: RecordEntry, hash: string, index: number, typeId?: stri
   );
 }
 
-function samePoint(point: { txHash: string; index: unknown }, hash: string, index: number) {
+export function validOutputIndex(value: unknown) {
+  return (
+    (typeof value === 'number' || (typeof value === 'string' && /^(0x[0-9a-f]+|[0-9]+)$/i.test(value))) &&
+    Number.isInteger(Number(value)) &&
+    Number(value) >= 0 &&
+    Number(value) <= 0xffffffff
+  );
+}
+
+export function samePoint(point: { txHash: string; index: unknown }, hash: string, index: number) {
   return (
     typeof point.txHash === 'string' &&
     point.txHash.toLowerCase() === hash.toLowerCase() &&
+    validOutputIndex(point.index) &&
     Number(point.index) === index
   );
 }
@@ -354,13 +364,7 @@ export async function reconcile(ws: Workspace, chain: DeployChain) {
       continue;
     }
     const rawIndex = dep.outPoint?.index;
-    if (
-      (typeof rawIndex !== 'number' && (typeof rawIndex !== 'string' || !/^(0x[0-9a-f]+|[0-9]+)$/.test(rawIndex))) ||
-      !Number.isInteger(Number(rawIndex)) ||
-      Number(rawIndex) < 0 ||
-      Number(rawIndex) > 0xffffffff
-    )
-      throw new Error('Invalid legacy output index for ' + name);
+    if (!validOutputIndex(rawIndex)) throw new Error('Invalid legacy output index for ' + name);
     const point = ccc.OutPoint.from(dep.outPoint);
     const index = Number(point.index);
 

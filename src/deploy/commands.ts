@@ -218,7 +218,9 @@ export async function runDeployments(
         if (legacy && entry.managed && !ws.summary(entry).usable)
           throw managedDirectoryError(ws, entry, options.typeId);
         assertCurrent(entry, chain, !item.typeId);
-        owner = latest(entry)?.lock;
+        const current = latest(entry);
+        if (current) ws.migrationFor(entry, current.receipt);
+        owner = current?.lock;
       } else {
         const prior = item.receipt ?? findReceipt('inspect', item.name, { network, output: ws.root });
         if (prior) {

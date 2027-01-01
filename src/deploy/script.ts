@@ -1,3 +1,4 @@
+import { atomic } from './workspace';
 import path from 'path';
 import { MyScriptsRecord, NetworkMyScripts } from '../scripts/type';
 import { Network } from '../type/base';
@@ -27,5 +28,5 @@ export function generateScriptInfoJsonFile(network: Network, myScriptsRecord: My
   }
 
   fs.mkdirSync(path.dirname(outputFilePath), { recursive: true });
-  fs.writeFileSync(outputFilePath, JSON.stringify(scripts, null, 2));
+  atomic(outputFilePath, JSON.stringify(scripts, null, 2));
 }

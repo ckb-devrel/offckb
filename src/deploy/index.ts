@@ -12,6 +12,7 @@ import { Network } from '../type/base';
 import { CKB } from '../sdk/ckb';
 import { readSettings } from '../cfg/setting';
 import { readForkState } from '../devnet/fork';
+import { samePoint } from './release';
 import { checkDirectoryMode } from './mode';
 import { AmbiguousHistoryError, findReceipt } from './prepare';
 import { nextMigration, scriptFor, withOutputLock, Workspace } from './workspace';
@@ -138,8 +139,8 @@ export async function deployBinaries(
           (actual.dataHash !== undefined && actual.dataHash !== expected.dataHash) ||
           actual.cellDeps?.length !== 1 ||
           actual.cellDeps[0]?.cellDep?.depType !== 'code' ||
-          actual.cellDeps[0].cellDep.outPoint?.txHash !== prior.tx_hash ||
-          actual.cellDeps[0].cellDep.outPoint.index !== prior.index
+          !actual.cellDeps[0].cellDep.outPoint ||
+          !samePoint(actual.cellDeps[0].cellDep.outPoint, prior.tx_hash, prior.index)
         )
           throw new Error(
             'Fork export for ' +
@@ -148,9 +149,16 @@ export async function deployBinaries(
           );
       }
     }
-    const ckb = new CKB({ network });
+    let progress: SubmissionProgress = {};
+    const ckb = new CKB({
+      network,
+      onBroadcast(txHash) {
+        progress.txHash = txHash;
+        progress.status = 'uncertain';
+      },
+    });
     for (const { file, id } of selected) {
-      const progress: SubmissionProgress = {};
+      progress = {};
       try {
         const result = await deployBinary(
           outputFolder,
@@ -167,7 +175,16 @@ export async function deployBinaries(
       } catch (error) {
         const remaining = selected.length - releases.length - 1;
         if (progress.status) releases.push({ id, status: progress.status, txHash: progress.txHash, usable: false });
-        throw new BatchFailure(error, {
+        const cause =
+          progress.status === 'uncertain'
+            ? new Error(
+                'Fork submission uncertain. Check ' +
+                  progress.txHash +
+                  ' on the fork before retrying. ' +
+                  (error instanceof Error ? error.message : String(error)),
+              )
+            : error;
+        throw new BatchFailure(cause, {
           network,
           stoppedAt: id,
           ...batchResult(releases, context.skipped ?? 0, progress.status ? 0 : 1, remaining),
@@ -243,6 +260,8 @@ export async function deployBinary(
       ? await ckb.upgradeTypeIdScript(outputFolder, contractName, bin, privateKey, rejectInputsAtOrBeforeBlock)
       : await ckb.deployNewTypeIDScript(bin, privateKey, rejectInputsAtOrBeforeBlock);
 
+  if (progress.txHash && progress.txHash !== result.txHash)
+    throw new Error('Unexpected transaction hash from fork RPC.');
   progress.txHash = result.txHash;
   progress.status = 'pending';
   logger.info(`contract ${contractName} deployed, tx hash:`, result.txHash);

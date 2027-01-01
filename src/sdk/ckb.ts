@@ -29,6 +29,7 @@ export class CKBProps {
   network?: Network;
   feeRate?: number;
   isEnableProxyRpc?: boolean;
+  onBroadcast?: (txHash: HexString) => void;
 }
 
 export interface DeploymentResult {
@@ -102,7 +103,10 @@ export class CKB {
   public isEnableProxyRpc: boolean;
   private client: ClientPublicTestnet | ClientPublicMainnet;
 
-  constructor({ network = Network.devnet, feeRate = 1000, isEnableProxyRpc = true }: CKBProps) {
+  private readonly onBroadcast?: CKBProps['onBroadcast'];
+
+  constructor({ network = Network.devnet, feeRate = 1000, isEnableProxyRpc = true, onBroadcast }: CKBProps) {
+    this.onBroadcast = onBroadcast;
     if (!isValidNetworkString(network)) {
       throw new Error('invalid network option');
     }
@@ -135,6 +139,19 @@ export class CKB {
               }) // pass it to avoid using websocket and fallback RPCs
             : buildDevnetCCCClient(networks.devnet.rpc_url);
     }
+    this.observeBroadcast(this.client);
+  }
+
+  // CCC signs and checks the fee before entering this transport method.
+  // Decorate only clients created by this SDK instance, including pinned fork RPCs.
+  private observeBroadcast(client: ccc.Client) {
+    const notify = this.onBroadcast;
+    if (!notify) return;
+    const send = client.sendTransactionNoCache;
+    client.sendTransactionNoCache = (tx, validator) => {
+      notify(ccc.Transaction.from(tx).hash());
+      return send.call(client, tx, validator);
+    };
   }
 
   buildSigner(privateKey: HexString, client: ccc.Client = this.client) {
@@ -437,6 +454,7 @@ export class CKB {
     // Share the cache, so that the usual client does not select the spent cells again.
     const client = buildDevnetCCCClient(url, [], this.client.cache);
     await this.assertInputsCreatedAfter(client, tx, rejectInputsAtOrBeforeBlock);
+    this.observeBroadcast(client);
     return this.buildSigner(privateKey, client).sendTransaction(tx);
   }
 

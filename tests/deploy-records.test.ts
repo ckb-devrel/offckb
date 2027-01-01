@@ -748,6 +748,63 @@ describe('fork batch ownership', () => {
     await expect(run()).rejects.toThrow('no matching migration');
     expect(CKB.prototype.deployScript).not.toHaveBeenCalled();
   });
+  it.each([
+    ['0x0', true],
+    ['00', true],
+    [1, false],
+    [null, false],
+    ['', false],
+  ] as const)('checks legacy fork output index %p', async (index, matches) => {
+    const txHash = '0x' + 'ab'.repeat(32);
+    history('a.bc', txHash);
+    const outPoint = { txHash: '0x' + 'AB'.repeat(32), index };
+    const script = { codeHash: hash, hashType: 'data2', cellDeps: [{ cellDep: { depType: 'code', outPoint } }] };
+    fs.writeFileSync(path.join(root, 'scripts.json'), JSON.stringify({ devnet: { 'a.bc': script } }));
+    await expect(run()).rejects.toThrow(matches ? 'unexpected send' : 'no matching migration');
+    expect(CKB.prototype.deployScript).toHaveBeenCalledTimes(matches ? 1 : 0);
+  });
+
+  it.each([true, false])(
+    'distinguishes lost replies from fee validation failures (broadcast %s)',
+    async (broadcast) => {
+      const client = new ccc.ClientPublicTestnet({ url: 'http://localhost:1', fallbacks: [] });
+      const transport = jest.fn().mockRejectedValue(new Error('response lost'));
+      client.sendTransactionNoCache = transport;
+      jest.mocked(devnetScripts.buildDevnetCCCClient).mockReturnValue(client);
+      const tx = ccc.Transaction.from({ outputs: [{ lock: LOCK_SCRIPT }], outputsData: ['0x01'] });
+      jest.spyOn(tx, 'getFeeRate').mockResolvedValue(broadcast ? BigInt(0) : BigInt('999999999999'));
+      jest.mocked(CKB.prototype.deployScript).mockImplementationOnce(async () => {
+        await client.sendTransaction(tx);
+        throw new Error('unexpected success');
+      });
+      await expect(run()).rejects.toMatchObject({
+        details: {
+          stoppedAt: 'a.bc',
+          counts: { failed: broadcast ? 0 : 1, uncertain: broadcast ? 1 : 0, unattempted: 1 },
+          releases: broadcast ? [{ id: 'a.bc', txHash: tx.hash(), status: 'uncertain', usable: false }] : [],
+        },
+      });
+      expect(transport).toHaveBeenCalledTimes(broadcast ? 1 : 0);
+    },
+  );
+
+  it('preserves the first export if replacing the second one fails', async () => {
+    const tx = ccc.Transaction.from({ outputs: [{ lock: LOCK_SCRIPT }], outputsData: ['0x010203'] });
+    jest
+      .mocked(CKB.prototype.deployScript)
+      .mockResolvedValue({ tx, txHash: hash, isTypeId: false, scriptOutputCellIndex: 0 });
+    jest.spyOn(CKB.prototype, 'waitForTxConfirm').mockResolvedValue(undefined);
+    const rename = fs.renameSync;
+    let replacements = 0;
+    jest.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (path.basename(String(to)) === 'scripts.json' && ++replacements === 2) throw new Error('replacement failed');
+      rename(from, to);
+    });
+    await expect(run()).rejects.toThrow('replacement failed');
+    expect(Object.keys(JSON.parse(fs.readFileSync(path.join(root, 'scripts.json'), 'utf8')).devnet)).toEqual(['a.bc']);
+    expect(fs.readdirSync(root).filter((name) => name.endsWith('.tmp'))).toEqual([]);
+  });
+
   it('persists confirmed siblings before later SDK failures', async () => {
     const tx = ccc.Transaction.from({ outputs: [{ lock: LOCK_SCRIPT }], outputsData: ['0x010203'] });
     jest

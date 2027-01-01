@@ -89,7 +89,7 @@ interface Journal {
   withdrawn?: Partial<NetworkMyScripts>;
 }
 
-function atomic(file: string, body: string, onReplaced?: () => void) {
+export function atomic(file: string, body: string, onReplaced?: () => void) {
   const tmp = file + '.' + randomUUID() + '.tmp';
   try {
     fs.writeFileSync(tmp, body, { mode: 0o600, flag: 'wx', flush: true });
