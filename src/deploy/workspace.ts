@@ -511,6 +511,7 @@ export class Workspace {
   save(
     options: {
       onJournalReplaced?: () => void;
+      onStatusReplaced?: () => void;
       verifiedNetwork?: Network;
       promotion?: RecordEntry;
       priorTomlSha256?: string | null;
@@ -590,6 +591,7 @@ export class Workspace {
         null,
         2,
       ),
+      { onReplaced: options.onStatusReplaced },
     );
     for (const name of retire) {
       if (/^exports-[a-f0-9]{64}\.json$/.test(name))

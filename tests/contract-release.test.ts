@@ -8,6 +8,8 @@ import { Network } from '../src/type/base';
 import { TESTNET_GENESIS_HASH, MAINNET_GENESIS_HASH, TYPE_ID_SCRIPT } from '../src/scripts/const';
 import publicScripts from '../src/scripts/public';
 import { callJsonRpc } from '../src/util/json-rpc';
+import * as signModule from '../src/deploy/sign';
+import * as prepareModule from '../src/deploy/prepare';
 import * as releaseModule from '../src/deploy/release';
 import * as chainModule from '../src/deploy/chain';
 import * as toolModule from '../src/deploy/ckb-cli';
@@ -3039,6 +3041,76 @@ describe('directory deployment review regressions', () => {
       expect(new Workspace(root).scripts.testnet['counter.bc']).toBeUndefined();
     },
   );
+
+  it.each(['sign', 'submit'])('withdraws the spent managed predecessor when %s validation fails', async (stage) => {
+    const { chain, tool, state, plan, run, signature } = await managed(true);
+    tool.mockImplementationOnce(async (_, cb) =>
+      cb({ ...chain, identity: plan.plugin } as unknown as toolModule.DeployTool),
+    );
+    const previous = {
+      outPoint: { tx_hash: plan.txHash, index: '0x0' },
+      typeId: plan.typeId!,
+      dataHash: plan.artifact.dataHash,
+    };
+    jest.spyOn(prepareModule, 'prepareContract').mockResolvedValueOnce({ ...plan, previous });
+    const fail = async () => {
+      state.spent = true;
+      throw new Error('validation detected spent predecessor');
+    };
+    const signing = jest.spyOn(signModule, 'signPlan');
+    if (stage === 'sign') signing.mockImplementationOnce(fail);
+    else {
+      signing.mockResolvedValueOnce(signature);
+      jest.spyOn(signModule, 'checkSubmission').mockImplementationOnce(fail);
+    }
+    await expect(run()).rejects.toThrow('validation detected spent predecessor');
+    const disk = new Workspace(root);
+    expect(disk.scripts.testnet['counter.bc']).toBeUndefined();
+    expect(disk.entries(chain.network)[0].pending).toBeUndefined();
+    expect(state.attempts).toBe(1);
+  });
+
+  it.each([true, false])('counts a confirmed export only after status replacement (replaced %s)', async (replaced) => {
+    const { chain, plan, signature, state } = await fixture();
+    const target = path.join(root, plan.name);
+    fs.writeFileSync(target, 'test artifact');
+    jest.spyOn(chainModule, 'deploymentChain').mockResolvedValue(chain);
+    jest.spyOn(toolModule, 'withDeployTool').mockResolvedValueOnce({ plan, signature });
+    const rename = fs.renameSync;
+    const remove = fs.rmSync;
+    if (replaced)
+      jest.spyOn(fs, 'rmSync').mockImplementation((file, opts) => {
+        if (state.attempts && path.basename(String(file)).startsWith('deployments-status.json.'))
+          throw Error('status cleanup failed');
+        return remove(file, opts);
+      });
+    else
+      jest.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+        if (state.attempts && path.basename(String(to)) === 'deployments-status.json')
+          throw Error('status rename failed');
+        rename(from, to);
+      });
+    await expect(
+      runDeployments(
+        [target],
+        'deploy',
+        { network: chain.network, output: root, typeId: true },
+        hash('17'),
+        new Set(),
+        true,
+      ),
+    ).rejects.toMatchObject({
+      message: expect.stringContaining(replaced ? 'published deployment records' : 'failed to save'),
+      details: {
+        counts: { deployed: replaced ? 1 : 0, failed: replaced ? 0 : 1 },
+        releases: [{ status: 'confirmed', txHash: plan.txHash, usable: replaced }],
+        ...(replaced ? { cleanupErrors: [expect.stringContaining('status cleanup failed')] } : {}),
+      },
+    });
+    const disk = new Workspace(root);
+    expect(disk.summary(disk.entries(chain.network)[0]).usable).toBe(replaced);
+    expect(state.attempts).toBe(1);
+  });
 
   it('withdraws a managed Type ID spent during preparation and retains the original error', async () => {
     const { chain, tool, state, plan, run } = await managed(true);

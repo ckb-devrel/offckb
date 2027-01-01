@@ -1,4 +1,8 @@
-export type SubmissionProgress = { txHash?: string; status?: 'unsent' | 'uncertain' | 'pending' | 'confirmed' };
+export type SubmissionProgress = {
+  published?: boolean;
+  txHash?: string;
+  status?: 'unsent' | 'uncertain' | 'pending' | 'confirmed';
+};
 export type BatchRelease = { id: string; status: string; txHash?: string; usable?: boolean };
 
 export function batchResult(releases: BatchRelease[], skipped: number, failed = 0, unattempted = 0) {

@@ -263,6 +263,7 @@ export async function runDeployments(
 
     for (const item of selected) {
       const progress: SubmissionProgress = {};
+      let predecessor: RecordEntry | undefined;
       try {
         // A managed output may have been spent while an earlier item was confirming.
         const existing = ws.lookup(network, item.id, item.name);
@@ -270,18 +271,11 @@ export async function runDeployments(
         const result = await withDeployTool(
           reserved,
           async (tool) => {
-            const plan = await prepareContract(tool, item).catch(async (error) => {
-              if (legacy && existing?.managed && item.receipt) {
-                try {
-                  await refreshEntry(ws, chain, existing);
-                  ws.save();
-                } catch (reconcileError) {
-                  logger.warn('Could not refresh ' + item.id + ' after preparation failed: ' + String(reconcileError));
-                }
-              }
-              throw error;
-            });
+            if (existing?.managed && item.receipt) predecessor = existing;
+            const plan = await prepareContract(tool, item);
             if (plan.status === 'unchanged') {
+              // Rebinding has its own journal recovery, with no further validation.
+              predecessor = undefined;
               return { id: item.id, status: plan.status, txHash: plan.previous?.outPoint.tx_hash };
             }
             logger.info(
@@ -310,13 +304,29 @@ export async function runDeployments(
         releases.push(release);
         reportDeployment(release, ws.root);
       } catch (error) {
+        // Preparation, signing and final submission validation all re-read
+        // the predecessor. Never reconcile over a new or persisted intent.
+        if (predecessor && !progress.status && !predecessor.pending) {
+          try {
+            await refreshEntry(ws, chain, predecessor);
+            ws.save();
+          } catch (reconcileError) {
+            logger.warn('Could not refresh ' + item.id + ' after validation failed: ' + String(reconcileError));
+          }
+        }
         if (!legacy) throw error;
         const remaining = selected.length - releases.length - 1;
         if (progress.status)
-          releases.push({ id: item.id, status: progress.status, txHash: progress.txHash, usable: false });
+          releases.push({
+            id: item.id,
+            status: progress.status,
+            txHash: progress.txHash,
+            usable: !!progress.published,
+          });
         throw new BatchFailure(error, {
           network,
           stoppedAt: item.id,
+          ...(progress.published ? { cleanupErrors: [(error as Error).message] } : {}),
           ...batchResult(releases, options.skipped ?? 0, progress.status ? 0 : 1, remaining),
         });
       }

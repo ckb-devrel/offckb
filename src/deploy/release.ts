@@ -205,7 +205,7 @@ function checkExport<T>(ws: Workspace, entry: RecordEntry, check: () => T) {
   }
 }
 
-function promote(ws: Workspace, c: RecordEntry, version: Version, spent: boolean) {
+function promote(ws: Workspace, c: RecordEntry, version: Version, spent: boolean, progress?: SubmissionProgress) {
   const r = version.receipt;
   const active = latest(c);
   const replaceBinding = !!version.file;
@@ -238,7 +238,14 @@ function promote(ws: Workspace, c: RecordEntry, version: Version, spent: boolean
   delete c.ownershipWithdrawn;
   if (!replay) delete c.artifactWithdrawn;
   c.unavailable = spent ? 'cell_spent' : c.artifactWithdrawn ? 'artifact_conflict' : undefined;
-  ws.save({ promotion: c.artifactWithdrawn ? undefined : c, priorTomlSha256, replaceBinding });
+  ws.save({
+    promotion: c.artifactWithdrawn ? undefined : c,
+    priorTomlSha256,
+    replaceBinding,
+    onStatusReplaced: () => {
+      if (progress && progress.txHash === version.receipt.tx_hash && ws.summary(c).usable) progress.published = true;
+    },
+  });
 }
 
 function sameChain(entry: RecordEntry, chain: DeployChain) {
@@ -315,7 +322,7 @@ export async function refreshEntry(
       throw new Error('Confirmed deployment differs from the intended code, Type ID, capacity or lock.');
     v.approvalDigest = plan.approvalDigest;
     if (progress) progress.status = 'confirmed';
-    promote(ws, entry, v, spent);
+    promote(ws, entry, v, spent, progress);
   } else if (active) {
     if (!sameReceipt(active.receipt, v.receipt) || !rpc.scriptTo(active.lock).eq(rpc.scriptTo(v.lock)))
       throw new Error('Confirmed deployment differs from local records.');
@@ -1085,6 +1092,10 @@ export async function publish(
       await delay(chain.network === Network.devnet ? 500 : 4000);
     } while (Date.now() < deadline);
   } catch (e) {
+    if (progress.published)
+      throw new Error(
+        `Confirmed ${plan.txHash} and published deployment records, but sync or cleanup failed. ${statusHint(chain.network, ws.root)} ${(e as Error).message}`,
+      );
     if ((progress as SubmissionProgress).status === 'confirmed')
       throw new Error(
         'Confirmed ' +
