@@ -810,6 +810,46 @@ describe('fork batch ownership', () => {
     });
   });
 
+  it.each(['cell', 'type'])('rejects an unselected competing fork %s before an upgrade', async (kind) => {
+    const txHash = '0x' + 'ab'.repeat(32);
+    const typeId = '0x' + 'cd'.repeat(32);
+    history('b.bc', txHash, typeId);
+    const point = { txHash: '0x' + 'AB'.repeat(32), index: kind === 'cell' ? '0x00' : 1 };
+    const other = {
+      codeHash: kind === 'type' ? '0x' + 'CD'.repeat(32) : hash,
+      hashType: 'type',
+      cellDeps: [{ cellDep: { depType: 'code', outPoint: point } }],
+    };
+    fs.writeFileSync(path.join(root, 'scripts.json'), JSON.stringify({ devnet: { other } }));
+    await expect(run(true)).rejects.toThrow('Duplicate deployment ownership');
+    expect(CKB.prototype.upgradeTypeIdScript).not.toHaveBeenCalled();
+  });
+
+  it('keeps a completed export usable when temporary file cleanup fails after replacement', async () => {
+    const tx = ccc.Transaction.from({ outputs: [{ lock: LOCK_SCRIPT }], outputsData: ['0x01'] });
+    jest
+      .mocked(CKB.prototype.deployScript)
+      .mockResolvedValueOnce({ tx, txHash: hash, isTypeId: false, scriptOutputCellIndex: 0 });
+    jest.spyOn(CKB.prototype, 'waitForTxConfirm').mockResolvedValue(undefined);
+    const remove = fs.rmSync;
+    jest.spyOn(fs, 'rmSync').mockImplementation((file, opts) => {
+      if (path.basename(String(file)).startsWith('scripts.json.')) throw new Error('cleanup failed');
+      return remove(file, opts);
+    });
+    await expect(run()).rejects.toMatchObject({
+      message: expect.stringContaining('was replaced'),
+      details: {
+        cleanupErrors: ['scripts.json: cleanup failed'],
+        counts: { deployed: 1, failed: 0, unattempted: 1 },
+        releases: [{ id: 'a.bc', status: 'confirmed', txHash: hash }],
+      },
+    });
+    expect(
+      JSON.parse(fs.readFileSync(path.join(root, 'scripts.json'), 'utf8')).devnet['a.bc'].cellDeps[0].cellDep.outPoint
+        .txHash,
+    ).toBe(hash);
+  });
+
   it('withdraws a fork Type ID before sending and restores only the confirmed live upgrade after an export failure', async () => {
     const file = path.join(root, 'scripts.json');
     const type = ccc.Script.from({ ...SYSTEM_TYPE_ID.script, args: hash });
@@ -820,7 +860,12 @@ describe('fork batch ownership', () => {
       hashType: 'type',
       cellDeps: [{ cellDep: { depType: 'code', outPoint: { txHash: hash, index: 0 } } }],
     };
-    fs.writeFileSync(file, JSON.stringify({ devnet: { [name]: previous, other: previous } }));
+    const other = {
+      codeHash: hash,
+      hashType: 'data2',
+      cellDeps: [{ cellDep: { depType: 'code', outPoint: { txHash: hash, index: 1 } } }],
+    };
+    fs.writeFileSync(file, JSON.stringify({ devnet: { [name]: previous, other } }));
     const scripts = () => JSON.parse(fs.readFileSync(file, 'utf8')).devnet;
     const tx = ccc.Transaction.from({
       outputs: [{ lock: LOCK_SCRIPT, type }],
@@ -848,7 +893,7 @@ describe('fork batch ownership', () => {
     const upgrade = () =>
       deployBinaries(root, [path.join(root, name)], hash, true, { network: Network.devnet, reserved: new Set() });
     await expect(upgrade()).rejects.toThrow('replacement failed');
-    expect(scripts()).toEqual({ other: previous });
+    expect(scripts()).toEqual({ other });
     client.getTransactionNoCache = jest.fn().mockResolvedValue({ status: 'committed', transaction: tx });
     client.getCellLiveNoCache = jest
       .fn()

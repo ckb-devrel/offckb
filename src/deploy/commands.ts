@@ -68,7 +68,9 @@ function selection(
     (Object.keys(ws.scripts[network]).some((key) => key !== owner.exportKey && ws.nameKey(key) === ws.nameKey(base)) ||
       (ws.nameKey(owner.exportKey) !== ws.nameKey(base) && findReceipt('inspect', base, { network, output: ws.root })))
   )
-    throw new Error('Artifact basename conflicts with a legacy deployment. Specify its --id.');
+    throw new Error(
+      `Artifact basename conflicts with a legacy deployment. Run offckb contract status ${JSON.stringify(owner.id)} with the same --network and --output. Verify ownership before using offckb contract ${latest(owner)?.receipt.type_id ? 'upgrade' : 'deploy'} <artifact> --id ${JSON.stringify(owner.id)} with those options.`,
+    );
   const id = safeName(opt.id ?? byId?.id ?? owner?.id ?? explicit?.name ?? base);
   const entry = entries.find((c) => c.id === id);
   const name = entry?.exportKey ?? explicit?.name ?? base;
@@ -256,20 +258,29 @@ export async function runDeployments(
         }
       }
       checkOwner(item, entry, owner);
-      ws.preflightExport(network, item.name, !entry && !imports.has(item));
+      ws.preflightExport(network, item.name, (!entry || !latest(entry)) && !imports.has(item));
     }
 
     for (const item of selected) {
       const progress: SubmissionProgress = {};
       try {
-        // A plain plan has no previous Cell, so preparation cannot detect
-        // a managed output spent while an earlier item was confirming.
+        // A managed output may have been spent while an earlier item was confirming.
         const existing = ws.lookup(network, item.id, item.name);
-        if (legacy && existing?.managed && !item.typeId) checkOwner(item, existing, await checkEntry(item, existing));
+        if (legacy && existing?.managed) checkOwner(item, existing, await checkEntry(item, existing));
         const result = await withDeployTool(
           reserved,
           async (tool) => {
-            const plan = await prepareContract(tool, item);
+            const plan = await prepareContract(tool, item).catch(async (error) => {
+              if (legacy && existing?.managed && item.receipt) {
+                try {
+                  await refreshEntry(ws, chain, existing);
+                  ws.save();
+                } catch (reconcileError) {
+                  logger.warn('Could not refresh ' + item.id + ' after preparation failed: ' + String(reconcileError));
+                }
+              }
+              throw error;
+            });
             if (plan.status === 'unchanged') {
               return { id: item.id, status: plan.status, txHash: plan.previous?.outPoint.tx_hash };
             }

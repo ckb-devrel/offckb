@@ -827,7 +827,8 @@ export async function withOutputLock<T>(
       errors.push('Temporary lock: ' + (error as Error).message);
     }
     if (errors.length && primary) {
-      if (primary instanceof BatchFailure) primary.details.cleanupErrors = errors;
+      if (primary instanceof BatchFailure)
+        primary.details.cleanupErrors = [...(primary.details.cleanupErrors ?? []), ...errors];
       logger.warn('Output lock cleanup failed. ' + errors.join(' '));
     }
   }

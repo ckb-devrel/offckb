@@ -49,7 +49,12 @@ export function getToDeployBinsPath(userOffCKBConfigPath: string) {
   }
 }
 
-export async function saveArtifacts(artifactsPath: string, results: DeployedInterfaceType[], network: Network) {
+export async function saveArtifacts(
+  artifactsPath: string,
+  results: DeployedInterfaceType[],
+  network: Network,
+  onReplaced?: () => void,
+) {
   if (results.length === 0) {
     logger.info('📦 No artifacts to save.');
     return;
@@ -74,10 +79,17 @@ export async function saveArtifacts(artifactsPath: string, results: DeployedInte
   }
 
   const scriptInfoFilePath = path.join(artifactsPath, 'scripts.json');
-  generateScriptInfoJsonFile(network, deployedScriptsInfo, scriptInfoFilePath);
+  generateScriptInfoJsonFile(network, deployedScriptsInfo, scriptInfoFilePath, { onReplaced });
   logger.info(`- 📄 Script info file generated: ${scriptInfoFilePath}`);
   logger.info('');
   logger.info('🎉 All deployment artifacts saved successfully!');
+}
+
+export function checkForkOutput(network: Network, output: string) {
+  const fork = network === Network.devnet && readForkState(readSettings().devnet.configPath);
+  if (fork && fs.lstatSync(path.join(output, 'deployments.json'), { throwIfNoEntry: false }))
+    throw new Error('Use a separate --output directory for fork deployments.');
+  return !!fork;
 }
 
 export async function deployBinaries(
@@ -95,8 +107,7 @@ export async function deployBinaries(
   rejectInputsAtOrBeforeBlock?: bigint,
 ) {
   const { network, reserved } = context;
-  const fork = network === Network.devnet && readForkState(readSettings().devnet.configPath);
-  if (!fork)
+  if (!checkForkOutput(network, outputFolder))
     return runDeployments(
       binPaths,
       'deploy',
@@ -113,8 +124,6 @@ export async function deployBinaries(
       true,
     );
   // Forked chains need the SDK's copied-input and ancestry checks.
-  if (fs.existsSync(path.join(outputFolder, 'deployments.json')))
-    throw new Error('Use a separate --output directory for fork deployments.');
   const releases: BatchRelease[] = [];
   const summary = () => ({ network, ...batchResult(releases, context.skipped ?? 0) });
   const execute = async (ws: Workspace) => {
@@ -129,6 +138,24 @@ export async function deployBinaries(
       const prior = forkReceipt(outputFolder, item.file, network, enableTypeId, context.firstOnly);
       if (prior) claimReceipt(claims, prior);
       const exported = ws.scripts[network];
+      if (prior) {
+        for (const [key, other] of Object.entries(exported)) {
+          if (key === item.name || !other) continue;
+          const sameType =
+            prior.type_id &&
+            other.hashType === 'type' &&
+            typeof other.codeHash === 'string' &&
+            other.codeHash.toLowerCase() === prior.type_id;
+          const sameCell = other.cellDeps?.some((dep) => {
+            const point = dep?.cellDep?.outPoint;
+            return point && samePoint(point, prior.tx_hash, prior.index);
+          });
+          if (sameCell || sameType)
+            throw new Error(
+              `Duplicate deployment ownership for ${item.name} and fork export ${key}. Reconcile the records before deploying.`,
+            );
+        }
+      }
       const matching = Object.keys(exported).filter((key) => ws.nameKey(key) === ws.nameKey(item.name));
       if (!matching.length && prior?.type_id && prior.data_hash === ccc.hashCkb(fs.readFileSync(item.file))) {
         repairs.set(item.id, prior);
@@ -161,7 +188,7 @@ export async function deployBinaries(
       network,
       onBroadcast(txHash) {
         // The predecessor may be spent even if the RPC reply never arrives.
-        if (withdraw) generateScriptInfoJsonFile(network, {}, scriptFile, withdraw);
+        if (withdraw) generateScriptInfoJsonFile(network, {}, scriptFile, { withdraw });
         progress.txHash = txHash;
         progress.status = 'uncertain';
       },
@@ -173,32 +200,52 @@ export async function deployBinaries(
     }
     for (const { file, id } of selected) {
       progress = {};
+      let published: BatchRelease | undefined;
       withdraw = enableTypeId && ws.scripts[network][id] ? id : undefined;
       try {
         const receipt = repairs.get(id);
         if (receipt) {
           await verifyForkRepair(ckb, file, receipt);
-          generateScriptInfoJsonFile(network, { [id]: scriptFor(receipt) }, scriptFile);
-          releases.push({ id, status: 'unchanged', txHash: receipt.tx_hash });
+          generateScriptInfoJsonFile(network, { [id]: scriptFor(receipt) }, scriptFile, {
+            onReplaced: () => {
+              published = { id, status: 'unchanged', txHash: receipt.tx_hash };
+            },
+          });
           logger.info('Restored fork export for ' + id + ' without sending a transaction.');
-          continue;
+        } else {
+          const result = await deployBinary(
+            outputFolder,
+            file,
+            privateKey,
+            enableTypeId,
+            ckb,
+            rejectInputsAtOrBeforeBlock,
+            context.firstOnly,
+            progress,
+          );
+          await saveArtifacts(outputFolder, [result], network, () => {
+            published = { id, status: 'confirmed', txHash: progress.txHash };
+          });
         }
-        const result = await deployBinary(
-          outputFolder,
-          file,
-          privateKey,
-          enableTypeId,
-          ckb,
-          rejectInputsAtOrBeforeBlock,
-          context.firstOnly,
-          progress,
-        );
-        await saveArtifacts(outputFolder, [result], network);
-        releases.push({ id, status: 'confirmed', txHash: progress.txHash });
+        if (published) releases.push(published);
       } catch (error) {
         const remaining = selected.length - releases.length - 1;
-        if (progress.status) releases.push({ id, status: progress.status, txHash: progress.txHash, usable: false });
         const reason = error instanceof Error ? error.message : String(error);
+        if (published) {
+          releases.push(published);
+          throw new BatchFailure(
+            new Error(
+              `Fork export for ${id} was replaced but sync or cleanup failed. Check scripts.json and the fork before any further deployment. ${reason}`,
+            ),
+            {
+              network,
+              stoppedAt: id,
+              cleanupErrors: ['scripts.json: ' + reason],
+              ...batchResult(releases, context.skipped ?? 0, 0, remaining),
+            },
+          );
+        }
+        if (progress.status) releases.push({ id, status: progress.status, txHash: progress.txHash, usable: false });
         let cause = error;
         if (progress.status === 'uncertain' || progress.status === 'pending') {
           cause = new Error(

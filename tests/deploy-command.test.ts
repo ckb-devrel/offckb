@@ -33,6 +33,7 @@ jest.mock('../src/util/logger', () => ({
 }));
 
 import { contractQuick } from '../src/cmd/contract';
+import * as fork from '../src/devnet/fork';
 import * as commands from '../src/deploy/commands';
 import { deploy, resolveDeployTargetPath } from '../src/cmd/deploy';
 import { isBuiltInDevKey } from '../src/util/fork-safety';
@@ -68,6 +69,24 @@ describe('deploy command Phase 0 guardrails and filtering', () => {
     setTty(origStdinTty, origCI);
     Object.defineProperty(process.stdin, 'isTTY', { value: origStdinTty, configurable: true });
     Object.defineProperty(process.stdout, 'isTTY', { value: origStdoutTty, configurable: true });
+  });
+
+  it('rejects a fork with a managed output before interacting or touching records', async () => {
+    setTty(true);
+    const mock = jest.spyOn(fork, 'readForkState').mockReturnValue({} as fork.ForkState);
+    try {
+      const target = path.join(tmpDir, 'counter.bc');
+      fs.writeFileSync(target, 'code');
+      const journal = path.join(tmpDir, 'deployments.json');
+      fs.writeFileSync(journal, 'do not parse');
+      await expect(deploy({ network: Network.devnet, target, output: tmpDir })).rejects.toThrow('separate --output');
+      expect(mockConfirm).not.toHaveBeenCalled();
+      expect(mockDeployBinaries).not.toHaveBeenCalled();
+      expect(fs.readFileSync(journal, 'utf8')).toBe('do not parse');
+      expect(fs.readdirSync(tmpDir).sort()).toEqual(['counter.bc', 'deployments.json']);
+    } finally {
+      mock.mockRestore();
+    }
   });
 
   it('isBuiltInDevKey matches by actual key value regardless of case/0x formatting', () => {

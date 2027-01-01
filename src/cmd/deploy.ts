@@ -6,7 +6,7 @@ import fs from 'fs';
 import { deployerAccount } from '../cfg/account';
 import { isAbsolutePath } from '../util/fs';
 import { validateNetworkOpt } from '../util/validator';
-import { deployBinaries } from '../deploy';
+import { checkForkOutput, deployBinaries } from '../deploy';
 import { MAX_DEPLOY_ARTIFACT_BYTES, selectDeployArtifacts } from '../deploy/artifacts';
 import { computeMinCellCapacityShannons, formatShannonsInCkb } from '../deploy/capacity';
 import { confirm } from '@inquirer/prompts';
@@ -118,6 +118,7 @@ export async function deploy(
     return;
   }
 
+  checkForkOutput(network, outputFolder);
   const enableTypeId = await firstDeploymentMode(network, outputFolder, binPaths, { ...opt, directoryRun: true });
   // Estimate minimum full Cell capacity using standard secp256k1 lock (20-byte args = 61 CKB overhead)
   // plus Type ID script (32-byte args = 65 CKB extra overhead) when --type-id is enabled.

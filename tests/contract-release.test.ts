@@ -3005,43 +3005,81 @@ describe('directory deployment review regressions', () => {
     return { ...f, ws, run, tool, file };
   }
 
-  it('stops before preparing a managed plain output spent while the first release confirmed', async () => {
-    const { chain, file, tool, state, plan, signature, ws } = await managed();
-    const first = path.join(root, 'first.bc');
-    fs.writeFileSync(first, 'first');
-    tool.mockResolvedValueOnce({ plan, signature });
-    const summary = ws.summary(ws.entries(chain.network)[0]);
-    const submit = jest.spyOn(releaseModule, 'publish').mockImplementationOnce(async () => {
+  it.each([false, true])(
+    'stops before preparing a managed output spent while the first release confirmed (Type ID %s)',
+    async (typeId) => {
+      const { chain, file, tool, state, plan, signature, ws } = await managed(typeId);
+      const first = path.join(root, 'first.bc');
+      fs.writeFileSync(first, 'first');
+      tool.mockResolvedValueOnce({ plan, signature });
+      const summary = ws.summary(ws.entries(chain.network)[0]);
+      const submit = jest.spyOn(releaseModule, 'publish').mockImplementationOnce(async () => {
+        state.spent = true;
+        return { ...summary, id: 'first.bc', txHash: hash('56') };
+      });
+      await expect(
+        runDeployments(
+          [first, file],
+          'deploy',
+          { network: chain.network, output: root, typeId },
+          hash('17'),
+          new Set(),
+          true,
+        ),
+      ).rejects.toMatchObject({
+        message: expect.stringContaining('contract'),
+        details: {
+          stoppedAt: 'counter',
+          counts: { deployed: 1, failed: 1 },
+          releases: [{ id: 'first.bc', txHash: hash('56') }],
+        },
+      });
+      expect(tool).toHaveBeenCalledTimes(1);
+      expect(submit).toHaveBeenCalledTimes(1);
+      expect(new Workspace(root).scripts.testnet['counter.bc']).toBeUndefined();
+    },
+  );
+
+  it('withdraws a managed Type ID spent during preparation and retains the original error', async () => {
+    const { chain, tool, state, plan, run } = await managed(true);
+    tool.mockImplementationOnce(async (_, cb) => {
       state.spent = true;
-      return { ...summary, id: 'first.bc', txHash: hash('56') };
+      return cb({ ...chain, identity: plan.plugin } as unknown as toolModule.DeployTool);
     });
-    await expect(
-      runDeployments([first, file], 'deploy', { network: chain.network, output: root }, hash('17'), new Set(), true),
-    ).rejects.toMatchObject({
-      message: expect.stringContaining('contract deploy'),
-      details: {
-        stoppedAt: 'counter',
-        counts: { deployed: 1, failed: 1 },
-        releases: [{ id: 'first.bc', txHash: hash('56') }],
-      },
-    });
-    expect(tool).toHaveBeenCalledTimes(1);
-    expect(submit).toHaveBeenCalledTimes(1);
+    await expect(run()).rejects.toThrow(/live|spent|dead|unavailable/i);
     expect(new Workspace(root).scripts.testnet['counter.bc']).toBeUndefined();
+    expect(state.attempts).toBe(1);
   });
 
-  it('blocks an unbound TOML on a later new item before preparing the first managed deployment', async () => {
-    const { chain, file, tool } = await managed();
-    const second = path.join(root, 'new.bc');
-    fs.writeFileSync(second, 'new');
-    const dir = path.join(root, chain.network, 'new.bc');
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, 'deployment.toml'), 'unbound');
-    await expect(
-      runDeployments([file, second], 'deploy', { network: chain.network, output: root }, hash('17'), new Set(), true),
-    ).rejects.toThrow('without a prior binding');
-    expect(tool).not.toHaveBeenCalled();
-  });
+  it.each([false, true])(
+    'blocks an unbound TOML before preparing the first managed deployment (empty record %s)',
+    async (empty) => {
+      const { chain, file, tool, ws } = await managed();
+      const second = path.join(root, 'new.bc');
+      fs.writeFileSync(second, 'new');
+      if (empty) {
+        const { network, genesisHash, instanceHash } = chain;
+        ws.journal.contracts.push({
+          network,
+          genesisHash,
+          instanceHash,
+          managed: false,
+          id: 'new.bc',
+          exportKey: 'new.bc',
+          file: '',
+          versions: [],
+        });
+        ws.save();
+      }
+      const dir = path.join(root, chain.network, 'new.bc');
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'deployment.toml'), 'unbound');
+      await expect(
+        runDeployments([file, second], 'deploy', { network: chain.network, output: root }, hash('17'), new Set(), true),
+      ).rejects.toThrow('without a prior binding');
+      expect(tool).not.toHaveBeenCalled();
+    },
+  );
 
   it('checks older managed receipts before preparing the first batch item', async () => {
     const { ws, chain, file, state, tool } = await managed(true);
@@ -3165,7 +3203,7 @@ describe('directory deployment review regressions', () => {
     const { run, ws } = await managed(true);
     ws.scripts.testnet['renamed.bc'] = ws.scripts.testnet['counter.bc'];
     ws.save();
-    await expect(run()).rejects.toThrow('legacy deployment');
+    await expect(run()).rejects.toThrow(/legacy deployment.*contract status.*contract upgrade.*--id .*counter/);
   });
 
   it('normalizes competing legacy script keys on case-insensitive volumes', async () => {

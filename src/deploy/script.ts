@@ -8,7 +8,7 @@ export function generateScriptInfoJsonFile(
   network: Network,
   myScriptsRecord: MyScriptsRecord,
   outputFilePath: string,
-  withdraw?: string,
+  options: { withdraw?: string; onReplaced?: () => void } = {},
 ) {
   let scripts: NetworkMyScripts = {
     devnet: {},
@@ -32,7 +32,7 @@ export function generateScriptInfoJsonFile(
     scripts[network] = myScriptsRecord;
   }
 
-  if (withdraw) delete scripts[network][withdraw];
+  if (options.withdraw) delete scripts[network][options.withdraw];
   fs.mkdirSync(path.dirname(outputFilePath), { recursive: true });
-  atomic(outputFilePath, JSON.stringify(scripts, null, 2), { publicFile: true });
+  atomic(outputFilePath, JSON.stringify(scripts, null, 2), { publicFile: true, onReplaced: options.onReplaced });
 }
