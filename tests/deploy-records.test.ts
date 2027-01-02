@@ -740,6 +740,20 @@ describe('fork batch ownership', () => {
     expect(fs.readFileSync(file, 'utf8')).toBe('prior binding');
     expect(devnetScripts.buildDevnetCCCClient).not.toHaveBeenCalled();
   });
+  it('checks a later fork binding for write access before starting the SDK', async () => {
+    history('b.bc', hash);
+    const toml = path.join(root, 'devnet', 'b.bc', 'deployment.toml');
+    fs.writeFileSync(toml, 'prior');
+    const access = fs.accessSync;
+    jest.spyOn(fs, 'accessSync').mockImplementation((file, mode) => {
+      if (String(file) === fs.realpathSync(toml) && mode === fs.constants.W_OK) throw new Error('binding not writable');
+      access(file, mode);
+    });
+    await expect(run()).rejects.toThrow('binding not writable');
+    expect(devnetScripts.buildDevnetCCCClient).not.toHaveBeenCalled();
+    expect(fs.readFileSync(toml, 'utf8')).toBe('prior');
+  });
+
   it.each(['cell', 'type', 'artifact'])('blocks duplicate %s claims before sending', async (kind) => {
     if (kind === 'artifact') {
       fs.unlinkSync(path.join(root, 'b.bc'));

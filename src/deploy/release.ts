@@ -457,6 +457,32 @@ function newEntry(chain: DeployChain, id: string, key: string, file: string, man
   };
 }
 
+// Reserve hidden legacy keys until their own confirmed receipt is adopted.
+// Case aliases must agree on both the output and script identity.
+export function withdrawnForImport(ws: Workspace, network: Network, name: string, receipt?: Receipt) {
+  const hidden = ws.journal.withdrawn?.[network] ?? {};
+  const keys = Object.keys(hidden).filter((key) => ws.nameKey(key) === ws.nameKey(name));
+  for (const key of keys) {
+    const script = hidden[key];
+    const dep = script?.cellDeps?.[0]?.cellDep;
+    if (
+      !receipt ||
+      !script ||
+      script.cellDeps?.length !== 1 ||
+      dep?.depType !== 'code' ||
+      !dep.outPoint ||
+      !samePoint(dep.outPoint, receipt.tx_hash, receipt.index) ||
+      (receipt.type_id ? script.hashType !== 'type' : !['data', 'data1', 'data2'].includes(script.hashType)) ||
+      script.codeHash !== (receipt.type_id ?? receipt.data_hash) ||
+      (script.dataHash !== undefined && script.dataHash !== receipt.data_hash)
+    )
+      throw new Error(
+        `A withdrawn legacy export conflicts with ${name}. Run offckb contract status --network ${network} with the same --output and reconcile its ownership before deploying.`,
+      );
+  }
+  return keys;
+}
+
 // Stage new bindings until preparation succeeds. An independently verified
 // spend of a tracked Cell invalidates its export even if the import fails.
 export async function stageImport(
@@ -496,6 +522,7 @@ export async function stageImport(
   )
     throw new Error('Migration does not match a confirmed live Cell.');
   const { version, spent } = result;
+  const retiring = withdrawnForImport(ws, chain.network, key, version.receipt);
   const candidate = entry ?? newEntry(chain, id, key, file, managed);
   assertOwnership(ws, candidate, point.txHash, point.index, version.receipt.type_id);
   if (entry) {
@@ -524,6 +551,8 @@ export async function stageImport(
   return {
     version,
     commit() {
+      // Transfer ownership only when committing the verified import, never while staging siblings.
+      for (const name of retiring) delete ws.journal.withdrawn![chain.network]![name];
       const refresh = current && sameReceipt(current.receipt, version.receipt);
       if (refresh && !file) {
         ws.assertArtifact(chain.network, id, candidate.file);

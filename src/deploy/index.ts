@@ -137,7 +137,9 @@ export async function deployBinaries(
     for (const item of selected) {
       const prior = forkReceipt(outputFolder, item.file, network, enableTypeId, context.firstOnly);
       const { dir } = ws.preflightExport(network, item.name);
-      if (!prior && fs.lstatSync(path.join(dir, 'deployment.toml'), { throwIfNoEntry: false })) {
+      const toml = path.join(dir, 'deployment.toml');
+      const existingToml = fs.lstatSync(toml, { throwIfNoEntry: false });
+      if (!prior && existingToml) {
         throw new Error(
           `Fork deployment.toml for ${item.name} has no matching migration. Preserve the records and reconcile them against the fork before deploying, or use a fresh --output directory.`,
         );
@@ -165,6 +167,9 @@ export async function deployBinaries(
       const matching = Object.keys(exported).filter((key) => ws.nameKey(key) === ws.nameKey(item.name));
       if (!matching.length && prior?.type_id && prior.data_hash === ccc.hashCkb(fs.readFileSync(item.file))) {
         repairs.set(item.id, prior);
+      } else if (existingToml) {
+        // Repairs only replace scripts.json. Deployments rewrite the binding in place.
+        fs.accessSync(toml, fs.constants.W_OK);
       }
       if (matching.length) {
         const actual = exported[item.name];

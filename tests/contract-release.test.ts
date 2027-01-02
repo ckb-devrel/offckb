@@ -509,7 +509,9 @@ it('rejects a scanned file bound to another managed ID after a rename before RPC
   request.mockClear();
   await expect(
     runDeployments([file], 'deploy', { network: chain.network, output: root }, hash('17'), new Set(), true),
-  ).rejects.toThrow('This artifact belongs to another deployment (other)');
+  ).rejects.toThrow(
+    /This artifact belongs to another deployment \(other\).*--exclude.*contract upgrade <artifact> --id "other"/,
+  );
   expect(request).not.toHaveBeenCalled();
 });
 
@@ -3424,6 +3426,47 @@ describe('directory deployment review regressions', () => {
     ws.save();
     await expect(run()).rejects.toThrow(/legacy deployment.*contract status.*contract upgrade.*--id .*counter/);
   });
+
+  it('disambiguates an explicit managed rename from a withdrawn basename', async () => {
+    const { chain, ws, run, plan, file } = await managed(true);
+    ws.withdrawnScripts(chain.network)['renamed.bc'] = legacyScript(plan, hash('aa'));
+    ws.save();
+    await expect(run()).rejects.toThrow('withdrawn legacy export');
+    await expect(
+      runDeployments([file], 'upgrade', { network: chain.network, id: 'counter', output: root }, hash('17'), new Set()),
+    ).rejects.toThrow('reached generator');
+    expect(new Workspace(root).hasWithdrawnName(chain.network, 'renamed.bc')).toBe(true);
+  });
+
+  it.each([false, true])(
+    'verifies a spent plain legacy receipt before retiring a withdrawn case alias (mismatch %s)',
+    async (mismatch) => {
+      const { chain, ws, run, state, plan, tool, signature } = await managed();
+      jest.spyOn(Workspace.prototype, 'nameKey').mockImplementation((name) => name.toLowerCase());
+      const target = path.join(root, plan.name);
+      fs.writeFileSync(target, 'test artifact');
+      fs.unlinkSync(path.join(root, chain.network, plan.name, 'deployment.toml'));
+      ws.journal.contracts = [];
+      ws.scripts.testnet = {};
+      ws.withdrawnScripts(chain.network)['COUNTER.BC'] = legacyScript(plan, mismatch ? hash('aa') : plan.txHash);
+      ws.save();
+      state.spent = true;
+      const attempt = () => run(hash('17'), false, target);
+      if (mismatch) {
+        await expect(attempt()).rejects.toThrow('withdrawn legacy export');
+        expect(tool).not.toHaveBeenCalled();
+      } else {
+        await expect(attempt()).rejects.toThrow('reached generator');
+        expect(new Workspace(root).hasWithdrawnName(chain.network, plan.name)).toBe(true);
+        tool.mockResolvedValueOnce({ plan, signature });
+        jest.spyOn(releaseModule, 'publish').mockRejectedValueOnce(new Error('reached publish'));
+        await expect(attempt()).rejects.toThrow('reached publish');
+      }
+      const disk = new Workspace(root);
+      expect(disk.hasWithdrawnName(chain.network, plan.name)).toBe(mismatch);
+      if (!mismatch) expect(disk.entries(chain.network)[0].unavailable).toBe('cell_spent');
+    },
+  );
 
   it('normalizes competing legacy script keys on case-insensitive volumes', async () => {
     const { run, ws } = await managed(true);

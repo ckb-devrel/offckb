@@ -20,6 +20,7 @@ import {
   refreshEntry,
   statusHint,
   withdrawForRevalidation,
+  withdrawnForImport,
 } from './release';
 import { deploymentArtifactPath } from './toml';
 import { UnavailableCell } from './verify-prepared';
@@ -64,13 +65,16 @@ function selection(
   // A scan selects a file, never an ID shortcut. Reuse a managed binding
   // only when the recorded project path agrees with the selected build.
   const bound = legacy ? entries.filter((c) => activeBinding(c) && c.file === file) : [];
-  if (bound.length > 1) throw new Error('Ambiguous artifact ownership. Specify the contract ID explicitly.');
+  if (bound.length > 1)
+    throw new Error('Ambiguous artifact ownership. Exclude this file with --exclude and check offckb contract status.');
   const named = legacy
     ? entries.find((c) => [c.exportKey, c.id].some((n) => ws.nameKey(n) === ws.nameKey(base)))
     : undefined;
   const binding = bound[0];
   if (binding && named && binding !== named)
-    throw new Error('This artifact belongs to another deployment (' + binding.id + '). Specify its --id.');
+    throw new Error(
+      `This artifact belongs to another deployment (${binding.id}). Exclude it with --exclude or run offckb contract ${latest(binding)?.receipt.type_id ? 'upgrade' : 'deploy'} <artifact> --id ${JSON.stringify(binding.id)} with the same --network and --output after checking ownership.`,
+    );
   const owner = binding?.managed ? binding : named?.managed ? named : undefined;
   if (
     owner &&
@@ -83,7 +87,10 @@ function selection(
   const id = safeName(opt.id ?? byId?.id ?? owner?.id ?? explicit?.name ?? base);
   const entry = entries.find((c) => c.id === id);
   const name = entry?.exportKey ?? explicit?.name ?? base;
-  if (ws.hasWithdrawnName(network, base, id, name))
+  if (
+    (legacy && ws.nameKey(base) !== ws.nameKey(name) && ws.hasWithdrawnName(network, base)) ||
+    (ws.nameKey(id) !== ws.nameKey(name) && ws.hasWithdrawnName(network, id))
+  )
     throw new Error(
       `A withdrawn legacy export conflicts with ${base}. Run offckb contract status --network ${network} with the same --output and reconcile its ownership before deploying.`,
     );
@@ -92,7 +99,11 @@ function selection(
   if (owner && (!activeBinding(owner) || owner.file !== file || !ws.summary(owner).usable || owner.archivePending))
     throw managedDirectoryError(ws, owner, opt.typeId);
   if (!(entry && (opt.id || byId)) && entries.some((c) => c !== entry && (c.exportKey === base || c.id === base)))
-    throw new Error('This artifact belongs to another deployment. Specify its --id.');
+    throw new Error(
+      legacy
+        ? 'This artifact belongs to another deployment. Exclude it with --exclude and check offckb contract status.'
+        : 'This artifact belongs to another deployment. Specify its --id.',
+    );
   if (entry?.pending)
     throw new Error(
       `Deployment is pending for ${id}. Run offckb contract status --network ${network} with the same --output before deploying again.`,
@@ -122,6 +133,7 @@ function selection(
   // A conflict can orphan a formerly confirmed first release. Its legacy
   // migration remains historical and cannot select the next deployment.
   const prior = known ?? explicit ?? (entry ? undefined : findReceipt('inspect', name, { network, output: ws.root }));
+  withdrawnForImport(ws, network, name, prior);
   if (!prior && Object.keys(ws.scripts[network]).some((key) => ws.nameKey(key) === ws.nameKey(name)))
     throw new Error('Export key already exists without a matching receipt. Import it first.');
   if (legacy && prior) {
