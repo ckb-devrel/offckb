@@ -263,8 +263,9 @@ export async function contractRecords(action: string, id: string | undefined, op
       const r = result[0];
       const lines = [
         JSON.stringify(r.id) + ' · ' + network + ' · ' + r.status + ' · ' + (r.usable ? 'usable' : 'not usable'),
-        '  Current artifact: ' + JSON.stringify(r.artifact || '(unbound)'),
-        ...(r.pendingArtifact && r.pendingArtifact !== r.artifact
+        ...(r.exportKey !== r.id ? ['  Export key: ' + JSON.stringify(r.exportKey)] : []),
+        ...(r.lastConfirmed ? ['  Current artifact: ' + JSON.stringify(r.artifact || '(unbound)')] : []),
+        ...(r.pendingArtifact && (!r.lastConfirmed || r.pendingArtifact !== r.artifact)
           ? ['  Pending artifact: ' + JSON.stringify(r.pendingArtifact)]
           : []),
         '  Management: ' + (r.managed ? 'managed' : 'directory'),

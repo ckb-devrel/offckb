@@ -32,6 +32,7 @@ jest.mock('../src/util/logger', () => ({
   },
 }));
 
+import { Workspace } from '../src/deploy/workspace';
 import { firstDeploymentMode } from '../src/deploy/mode';
 import { contractQuick } from '../src/cmd/contract';
 import * as fork from '../src/devnet/fork';
@@ -70,6 +71,17 @@ describe('deploy command Phase 0 guardrails and filtering', () => {
     setTty(origStdinTty, origCI);
     Object.defineProperty(process.stdin, 'isTTY', { value: origStdinTty, configurable: true });
     Object.defineProperty(process.stdout, 'isTTY', { value: origStdoutTty, configurable: true });
+  });
+
+  it('skips the first deployment prompt while a legacy name is withdrawn', async () => {
+    setTty(true);
+    const ws = new Workspace(tmpDir);
+    ws.withdrawnScripts(Network.devnet)['counter.bc'] = { codeHash: '0x01', hashType: 'type', cellDeps: [] };
+    ws.save();
+    const target = path.join(tmpDir, 'counter.bc');
+    fs.writeFileSync(target, 'code');
+    await expect(firstDeploymentMode(Network.devnet, tmpDir, [target], { directoryRun: true })).resolves.toBe(false);
+    expect(mockConfirm).not.toHaveBeenCalled();
   });
 
   it('does not offer first Type ID deployment for a TOML-only history', async () => {

@@ -170,7 +170,13 @@ export class CKB {
     const point = ccc.OutPoint.from(outPoint);
     const result = await this.client.getTransactionNoCache(point.txHash);
     if (result?.status !== 'committed' || result.transaction.hash() !== point.txHash) return;
-    return this.client.getCellLiveNoCache(point, true, true);
+    const index = Number(point.index);
+    const output = result.transaction.outputs[index];
+    const data = result.transaction.outputsData[index];
+    if (!output || data === undefined) return;
+    const cell = await this.client.getCellLiveNoCache(point, true, true);
+    if (!cell || !cell.outPoint.eq(point) || !cell.cellOutput.eq(output) || cell.outputData !== data) return;
+    return cell;
   }
 
   async waitForTxConfirm(txHash: HexString, timeout: number = 60000) {

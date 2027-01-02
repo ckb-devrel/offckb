@@ -1717,6 +1717,37 @@ it.each(['import', 'unchanged upgrade'])(
   },
 );
 
+it('reserves a temporarily withdrawn legacy name until the export recovers', async () => {
+  const { chain, plan, state } = await fixture();
+  const ws = new Workspace(root);
+  ws.scripts.testnet['legacy.bc'] = legacyScript(plan);
+  ws.save();
+  await reconcile(ws, chain);
+  const disk = new Workspace(root);
+  const name = disk.nameKey('LEGACY.BC') === 'legacy.bc' ? 'LEGACY.BC' : 'legacy.bc';
+  const file = path.join(root, name);
+  fs.writeFileSync(file, 'test artifact');
+  const run = () =>
+    runDeployments(
+      [file],
+      'deploy',
+      { network: chain.network, output: root, typeId: true },
+      hash('17'),
+      new Set(),
+      true,
+    );
+  const tool = jest.spyOn(toolModule, 'withDeployTool');
+  await expect(run()).rejects.toThrow(/withdrawn legacy export.*contract status/);
+  expect(tool).not.toHaveBeenCalled();
+  state.committed = true;
+  await reconcile(disk, chain);
+  const restored = new Workspace(root);
+  expect(restored.hasWithdrawnName(chain.network, name)).toBe(false);
+  expect(restored.scripts.testnet['legacy.bc']).toEqual(legacyScript(plan));
+  await expect(run()).rejects.toThrow('without a matching receipt');
+  expect(tool).not.toHaveBeenCalled();
+});
+
 it.each(['constructor', 'toString', '__proto__'])(
   'rechecks a withdrawn historical export named %s after a restart during quarantine',
   async (name) => {
@@ -3449,9 +3480,32 @@ describe('directory deployment review regressions', () => {
     expect(state.attempts).toBe(0);
   });
 
+  it('labels an initial artifact as pending until confirmation and keeps the export key', async () => {
+    const { chain, plan, state } = await pendingFixture();
+    jest.spyOn(chainModule, 'deploymentChain').mockResolvedValue(chain);
+    const status = () => contractRecords('status', plan.contractId, { network: chain.network, output: root });
+    await status();
+    expect(logger.info).toHaveBeenLastCalledWith(
+      expect.arrayContaining(['  Export key: "counter.bc"', '  Pending artifact: "dist/counter.bc"']),
+    );
+    expect(logger.info).not.toHaveBeenLastCalledWith(
+      expect.arrayContaining([expect.stringContaining('Current artifact')]),
+    );
+    state.committed = true;
+    await status();
+    expect(logger.info).toHaveBeenLastCalledWith(expect.arrayContaining(['  Current artifact: "dist/counter.bc"']));
+    expect(logger.info).not.toHaveBeenLastCalledWith(
+      expect.arrayContaining([expect.stringContaining('Pending artifact')]),
+    );
+  });
+
   it('shows the current and pending bindings separately without exposing the signing package', async () => {
-    const { chain, ws, plan } = await pendingFixture();
-    ws.entries(chain.network)[0].file = 'dist/original.bc';
+    const { chain, ws, plan, signature, state } = await managed(true);
+    const entry = ws.entries(chain.network)[0];
+    entry.file = 'dist/original.bc';
+    const pending = { ...plan, txHash: hash('99'), artifact: { ...plan.artifact, file: 'dist/counter.bc' } };
+    entry.pending = { plan: pending, signature, attempts: 1 };
+    state.committed = false;
     ws.save();
     jest.spyOn(chainModule, 'deploymentChain').mockResolvedValue(chain);
     await contractRecords('status', plan.contractId, { network: chain.network, output: root });
@@ -3459,7 +3513,7 @@ describe('directory deployment review regressions', () => {
       expect.arrayContaining(['  Current artifact: "dist/original.bc"', '  Pending artifact: "dist/counter.bc"']),
     );
     const record = jest.mocked(logger.result).mock.calls.at(-1)![0].records as Record<string, unknown>[];
-    expect(record[0]).toMatchObject({ artifact: 'dist/original.bc', pendingArtifact: plan.artifact.file });
+    expect(record[0]).toMatchObject({ artifact: 'dist/original.bc', pendingArtifact: pending.artifact.file });
     expect(record[0]).not.toHaveProperty('pending');
   });
 

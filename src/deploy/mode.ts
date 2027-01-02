@@ -75,6 +75,7 @@ export async function firstDeploymentMode(
       const name = path.basename(file);
       const binding = deploymentArtifactPath(file);
       const folder = getMigrationFolderPath(output, name, network);
+      if (ws.hasWithdrawnName(network, name, options.id ?? name)) return true;
       const names = new Set([ws.nameKey(name), ws.nameKey(options.id ?? name)]);
       if (
         entries.some(

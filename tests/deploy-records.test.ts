@@ -859,6 +859,22 @@ describe('fork batch ownership', () => {
     ).toBe(hash);
   });
 
+  it.each(['output', 'data', 'index'])('rejects a live fork Cell inconsistent with the committed %s', async (kind) => {
+    const tx = ccc.Transaction.from({ outputs: [{ lock: LOCK_SCRIPT }], outputsData: ['0x01'] });
+    const outPoint = { txHash: tx.hash(), index: kind === 'index' ? 1 : 0 };
+    const cell = ccc.Cell.from({
+      outPoint,
+      cellOutput:
+        kind === 'output' ? { lock: LOCK_SCRIPT, capacity: tx.outputs[0].capacity + BigInt(1) } : tx.outputs[0],
+      outputData: kind === 'data' ? '0x02' : '0x01',
+    });
+    const client = new ccc.ClientPublicTestnet({ url: 'http://localhost:1', fallbacks: [] });
+    client.getTransactionNoCache = jest.fn().mockResolvedValue({ status: 'committed', transaction: tx });
+    client.getCellLiveNoCache = jest.fn().mockResolvedValue(cell);
+    jest.mocked(devnetScripts.buildDevnetCCCClient).mockReturnValue(client);
+    await expect(new CKB({ network: Network.devnet }).confirmedLiveCell(outPoint)).resolves.toBeUndefined();
+  });
+
   it('withdraws a fork Type ID before sending and restores only the confirmed live upgrade after an export failure', async () => {
     const file = path.join(root, 'scripts.json');
     const type = ccc.Script.from({ ...SYSTEM_TYPE_ID.script, args: hash });

@@ -83,6 +83,10 @@ function selection(
   const id = safeName(opt.id ?? byId?.id ?? owner?.id ?? explicit?.name ?? base);
   const entry = entries.find((c) => c.id === id);
   const name = entry?.exportKey ?? explicit?.name ?? base;
+  if (ws.hasWithdrawnName(network, base, id, name))
+    throw new Error(
+      `A withdrawn legacy export conflicts with ${base}. Run offckb contract status --network ${network} with the same --output and reconcile its ownership before deploying.`,
+    );
   ws.lookup(network, id, name);
   ws.assertArtifact(network, id, file);
   if (owner && (!activeBinding(owner) || owner.file !== file || !ws.summary(owner).usable || owner.archivePending))
@@ -118,7 +122,7 @@ function selection(
   // A conflict can orphan a formerly confirmed first release. Its legacy
   // migration remains historical and cannot select the next deployment.
   const prior = known ?? explicit ?? (entry ? undefined : findReceipt('inspect', name, { network, output: ws.root }));
-  if (!prior && ws.scripts[network][name])
+  if (!prior && Object.keys(ws.scripts[network]).some((key) => ws.nameKey(key) === ws.nameKey(name)))
     throw new Error('Export key already exists without a matching receipt. Import it first.');
   if (legacy && prior) {
     checkDirectoryMode(name, !!prior.type_id, !!opt.typeId, opt.firstOnly);

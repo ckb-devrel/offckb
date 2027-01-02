@@ -341,6 +341,10 @@ export class Workspace {
   legacyScripts(network: Network) {
     return this.journal.unverified?.[network] ?? this.scripts[network];
   }
+  hasWithdrawnName(network: Network, ...names: string[]) {
+    const keys = new Set(names.map((name) => this.nameKey(name)));
+    return Object.keys(this.journal.withdrawn?.[network] ?? {}).some((name) => keys.has(this.nameKey(name)));
+  }
   withdrawnScripts(network: Network) {
     const withdrawn = (this.journal.withdrawn ??= {});
     return (withdrawn[network] = Object.assign(Object.create(null), withdrawn[network]) as NetworkMyScripts[Network]);
