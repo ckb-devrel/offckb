@@ -1,9 +1,15 @@
+import { atomic } from './workspace';
 import path from 'path';
 import { MyScriptsRecord, NetworkMyScripts } from '../scripts/type';
 import { Network } from '../type/base';
 import fs from 'fs';
 
-export function generateScriptInfoJsonFile(network: Network, myScriptsRecord: MyScriptsRecord, outputFilePath: string) {
+export function generateScriptInfoJsonFile(
+  network: Network,
+  myScriptsRecord: MyScriptsRecord,
+  outputFilePath: string,
+  options: { withdraw?: string; onReplaced?: () => void } = {},
+) {
   let scripts: NetworkMyScripts = {
     devnet: {},
     testnet: {},
@@ -26,6 +32,7 @@ export function generateScriptInfoJsonFile(network: Network, myScriptsRecord: My
     scripts[network] = myScriptsRecord;
   }
 
+  if (options.withdraw) delete scripts[network][options.withdraw];
   fs.mkdirSync(path.dirname(outputFilePath), { recursive: true });
-  fs.writeFileSync(outputFilePath, JSON.stringify(scripts, null, 2));
+  atomic(outputFilePath, JSON.stringify(scripts, null, 2), { publicFile: true, onReplaced: options.onReplaced });
 }

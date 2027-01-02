@@ -126,6 +126,8 @@ Tests use the `ckb-testtool` framework to simulate CKB blockchain execution. Eac
 
 ## Deployment
 
+The deploy script runs `offckb` from PATH and requires `@offckb/cli` 0.6.0 or later for `--bytecode-only`. For a development build, check that `offckb deploy --help` lists that option. Update any older pinned or global CLI before deploying.
+
 Deploy your contracts to CKB networks using the built-in deploy script:
 
 ### Basic Usage
@@ -145,7 +147,7 @@ Note that you can change the `run deploy` to `run deploy:debug` to deploy the de
 
 ### Upgradable contracts
 
-Choose `--type-id` on the first deployment if you plan to upgrade. Rebuild and run the same command with the same key to upgrade. A plain deployment cannot be converted in place. To try both modes, use separate output directories and set `OFFCKB_DEPLOYMENT_DIR` for tests.
+The first interactive deployment offers Type ID upgrades. Use `--type-id` explicitly for upgrades and automation. Use `--only` and `--exclude` to select builds, and `--fail-on-empty` to catch empty selections in CI. The same script can update contracts created with `offckb contract deploy` at their recorded paths. To upgrade, rebuild and rerun the deploy command with `--type-id` and the same key, even if you chose Type ID interactively the first time. A plain deployment cannot be converted in place. To try both modes, use separate output directories and set `OFFCKB_DEPLOYMENT_DIR` for tests.
 
 ```bash
 # Deploy with upgradable type ID

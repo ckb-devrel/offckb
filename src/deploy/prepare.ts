@@ -71,6 +71,8 @@ export function readReceipt(file: string) {
   return receipt;
 }
 
+export class AmbiguousHistoryError extends Error {}
+
 export function findReceipt(action: string, name: string, options: PrepareOptions) {
   if (options.migration) {
     if (action !== 'upgrade') throw new Error('--migration requires prepare upgrade');
@@ -98,7 +100,7 @@ export function findReceipt(action: string, name: string, options: PrepareOption
   for (const file of files) {
     const record = readReceipt(path.join(folder, file));
     if (migrationTimestamp(file) === undefined || record.name !== name || (last && last.type_id !== record.type_id))
-      throw new Error(
+      throw new AmbiguousHistoryError(
         'Ambiguous deployment history. Select the intended Type ID explicitly with prepare upgrade --migration <file>.',
       );
     last = record;

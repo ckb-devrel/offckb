@@ -26,6 +26,13 @@ describe('selectDeployArtifacts', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
+  it('uses the same bytecode extension rule with a broad template filter', () => {
+    for (const name of ['.bc', 'widget.BC', 'widget.js', 'widget.bc.map'])
+      fs.writeFileSync(path.join(tmpDir, name), 'data');
+    const { selected } = selectDeployArtifacts(tmpDir, { only: ['*'], bytecodeOnly: true });
+    expect(selected).toEqual([path.join(tmpDir, 'widget.BC')]);
+  });
+
   it('defaults to ELF and .bc files, skipping small and large .debug, .dSYM, .pdb and non-contract files with reasons', () => {
     writeElf(path.join(tmpDir, 'wots-c-lock')); // ~128 B stripped ELF, no extension
     writeElf(path.join(tmpDir, 'small.elf')); // small ELF with extension

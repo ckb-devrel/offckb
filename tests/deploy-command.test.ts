@@ -22,9 +22,21 @@ jest.mock('../src/deploy', () => ({
   deployBinaries: (...args: unknown[]) => mockDeployBinaries(...args),
 }));
 jest.mock('../src/util/logger', () => ({
-  logger: { info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn(), isJsonMode: jest.fn(() => false) },
+  logger: {
+    result: jest.fn(),
+    info: jest.fn(),
+    warn: jest.fn(),
+    error: jest.fn(),
+    debug: jest.fn(),
+    isJsonMode: jest.fn(() => false),
+  },
 }));
 
+import { Workspace } from '../src/deploy/workspace';
+import { firstDeploymentMode } from '../src/deploy/mode';
+import { contractQuick } from '../src/cmd/contract';
+import * as fork from '../src/devnet/fork';
+import * as commands from '../src/deploy/commands';
 import { deploy, resolveDeployTargetPath } from '../src/cmd/deploy';
 import { isBuiltInDevKey } from '../src/util/fork-safety';
 import { logger } from '../src/util/logger';
@@ -49,7 +61,7 @@ describe('deploy command Phase 0 guardrails and filtering', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'offckb deploy cmd '));
     jest.clearAllMocks();
     mockConfirm.mockResolvedValue(true);
-    mockDeployBinaries.mockResolvedValue([]);
+    mockDeployBinaries.mockResolvedValue({ releases: [] });
     mockValidateMainnetForkSigning.mockReturnValue(undefined);
     setTty(false);
   });
@@ -59,6 +71,46 @@ describe('deploy command Phase 0 guardrails and filtering', () => {
     setTty(origStdinTty, origCI);
     Object.defineProperty(process.stdin, 'isTTY', { value: origStdinTty, configurable: true });
     Object.defineProperty(process.stdout, 'isTTY', { value: origStdoutTty, configurable: true });
+  });
+
+  it('skips the first deployment prompt while a legacy name is withdrawn', async () => {
+    setTty(true);
+    const ws = new Workspace(tmpDir);
+    ws.withdrawnScripts(Network.devnet)['counter.bc'] = { codeHash: '0x01', hashType: 'type', cellDeps: [] };
+    ws.save();
+    const target = path.join(tmpDir, 'counter.bc');
+    fs.writeFileSync(target, 'code');
+    await expect(firstDeploymentMode(Network.devnet, tmpDir, [target], { directoryRun: true })).resolves.toBe(false);
+    expect(mockConfirm).not.toHaveBeenCalled();
+  });
+
+  it('does not offer first Type ID deployment for a TOML-only history', async () => {
+    setTty(true);
+    const target = path.join(tmpDir, 'counter.bc');
+    fs.writeFileSync(target, 'code');
+    const dir = path.join(tmpDir, 'devnet', 'counter.bc');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'deployment.toml'), 'prior binding');
+    await expect(firstDeploymentMode(Network.devnet, tmpDir, [target], { directoryRun: true })).resolves.toBe(false);
+    expect(mockConfirm).not.toHaveBeenCalled();
+  });
+
+  it('rejects a fork with a managed output before interacting or touching records', async () => {
+    setTty(true);
+    const mock = jest.spyOn(fork, 'readForkState').mockReturnValue({} as fork.ForkState);
+    try {
+      const target = path.join(tmpDir, 'counter.bc');
+      fs.writeFileSync(target, 'code');
+      const journal = path.join(tmpDir, 'deployments.json');
+      fs.writeFileSync(journal, 'do not parse');
+      await expect(deploy({ network: Network.devnet, target, output: tmpDir })).rejects.toThrow('separate --output');
+      expect(mockConfirm).not.toHaveBeenCalled();
+      expect(mockDeployBinaries).not.toHaveBeenCalled();
+      expect(fs.readFileSync(journal, 'utf8')).toBe('do not parse');
+      expect(fs.readdirSync(tmpDir).sort()).toEqual(['counter.bc', 'deployments.json']);
+    } finally {
+      mock.mockRestore();
+    }
   });
 
   it('isBuiltInDevKey matches by actual key value regardless of case/0x formatting', () => {
@@ -120,14 +172,14 @@ describe('deploy command Phase 0 guardrails and filtering', () => {
     fs.writeFileSync(path.join(tmpDir, 'contract.bc'), Buffer.from([1, 2, 3]));
     setTty(true);
 
-    mockConfirm.mockResolvedValueOnce(false);
+    mockConfirm.mockResolvedValueOnce(false).mockResolvedValueOnce(false);
     await deploy({ network: Network.testnet, target: tmpDir, privkey: BUILTIN_KEY });
     expect(mockConfirm).toHaveBeenCalledWith({
       message: expect.stringContaining('public built-in key'),
     });
     expect(mockDeployBinaries).not.toHaveBeenCalled();
 
-    mockConfirm.mockResolvedValueOnce(true);
+    mockConfirm.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
     await deploy({ network: Network.testnet, target: tmpDir, privkey: BUILTIN_KEY });
     expect(mockDeployBinaries).toHaveBeenCalledTimes(1);
 
@@ -155,6 +207,99 @@ describe('deploy command Phase 0 guardrails and filtering', () => {
     );
   });
 
+  it('reports empty selections and optionally fails CI', async () => {
+    const opts = { network: Network.devnet, target: tmpDir, yes: true };
+    fs.writeFileSync(path.join(tmpDir, 'counter.bc'), 'code');
+    await deploy({ ...opts, only: ['missing'] });
+    expect(logger.result).toHaveBeenCalledWith(
+      expect.objectContaining({ outcome: 'empty', counts: expect.objectContaining({ skipped: 1, deployed: 0 }) }),
+    );
+    await expect(deploy({ ...opts, only: ['missing'], failOnEmpty: true })).rejects.toMatchObject({
+      details: { counts: { skipped: 1 } },
+    });
+    expect(mockDeployBinaries).not.toHaveBeenCalled();
+  });
+
+  it('offers upgrades on first interactive deployment and respects the chosen mode', async () => {
+    setTty(true);
+    fs.writeFileSync(path.join(tmpDir, 'counter.bc'), 'code');
+    await deploy({ network: Network.devnet, target: tmpDir, output: path.join(tmpDir, 'out') });
+    expect(mockConfirm.mock.calls[0][0].message).toContain('Type ID');
+    expect(mockDeployBinaries.mock.calls[0][3]).toBe(true);
+  });
+
+  it('fails a batch with unavailable results while retaining all transaction references', async () => {
+    fs.writeFileSync(path.join(tmpDir, 'sample.bc'), 'code');
+    const releases = [
+      { id: 'one', status: 'confirmed', txHash: 'a' },
+      { id: 'two', status: 'unavailable', txHash: 'b' },
+      { id: 'three', status: 'pending', txHash: 'c' },
+    ];
+    mockDeployBinaries.mockResolvedValueOnce({ releases });
+    await expect(deploy({ network: Network.devnet, target: tmpDir, yes: true })).rejects.toMatchObject({
+      details: { releases, counts: { deployed: 1, failed: 1, pending: 1 } },
+    });
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('Batch completed with unavailable results'));
+    expect(logger.result).not.toHaveBeenCalled();
+  });
+
+  it('explains a missing managed binding before continuing in plain mode', async () => {
+    setTty(true);
+    const output = path.join(tmpDir, 'records');
+    fs.mkdirSync(output);
+    fs.writeFileSync(
+      path.join(output, 'deployments.json'),
+      JSON.stringify({
+        schema: 1,
+        generation: 0,
+        contracts: [{ id: 'old', network: 'devnet', managed: true, exportKey: 'old.bc', file: '', versions: [] }],
+      }),
+    );
+    fs.writeFileSync(path.join(tmpDir, 'new.bc'), 'new');
+    await deploy({ network: Network.devnet, target: tmpDir, output });
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('missing or unbound'));
+    expect(mockConfirm).toHaveBeenCalledTimes(1);
+    expect(mockDeployBinaries.mock.calls[0][3]).toBe(false);
+  });
+
+  it('withdraws stale public exports under lock before aborting an interactive deployment', async () => {
+    setTty(true);
+    const output = path.join(tmpDir, 'records');
+    fs.mkdirSync(output);
+    fs.writeFileSync(
+      path.join(output, 'deployments.json'),
+      JSON.stringify({ schema: 1, generation: 1, contracts: [] }),
+    );
+    fs.writeFileSync(path.join(output, 'scripts.json'), JSON.stringify({ devnet: { stale: { codeHash: 'old' } } }));
+    fs.writeFileSync(path.join(tmpDir, 'new.bc'), 'new');
+    await expect(deploy({ network: Network.devnet, target: tmpDir, output })).rejects.toThrow('split_export');
+    expect(JSON.parse(fs.readFileSync(path.join(output, 'scripts.json'), 'utf8')).devnet).toEqual({});
+    expect(mockConfirm).not.toHaveBeenCalled();
+    expect(mockDeployBinaries).not.toHaveBeenCalled();
+  });
+
+  it('preserves first-only consent for a quick deployment', async () => {
+    setTty(true);
+    const run = jest.spyOn(commands, 'runDeployments').mockRejectedValue(new Error('before RPC'));
+    try {
+      await expect(
+        contractQuick('deploy', 'first.bc', { network: 'devnet', output: tmpDir }, new Set()),
+      ).rejects.toThrow('before RPC');
+      expect(run.mock.calls[0][2]).toMatchObject({ firstOnly: true, typeId: true });
+    } finally {
+      run.mockRestore();
+    }
+  });
+
+  it('offers upgrades with an empty migration directory', async () => {
+    setTty(true);
+    const output = path.join(tmpDir, 'records');
+    fs.mkdirSync(path.join(output, 'devnet', 'counter.bc', 'migrations'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'counter.bc'), 'code');
+    await deploy({ network: Network.devnet, target: tmpDir, output });
+    expect(mockDeployBinaries.mock.calls[0][4].firstOnly).toBe(true);
+  });
+
   it('redirects mainnet deployments to the reviewed workflow before signing', async () => {
     await expect(deploy({ network: Network.mainnet, target: './', privkey: BUILTIN_KEY, yes: true })).rejects.toThrow(
       /Mainnet requires offckb contract prepare/,
@@ -179,8 +324,8 @@ describe('deploy command Phase 0 guardrails and filtering', () => {
         outputs: [{ lock: { codeHash: '0x' + '11'.repeat(32), hashType: 'type', args: '0x' + '22'.repeat(20) } }],
         outputsData: ['0x010203'],
       });
-      mockDeployBinaries.mockImplementation(async (_out: string, bins: string[]) =>
-        bins.map((bin) => ({
+      mockDeployBinaries.mockImplementation(async (out: string, bins: string[]) => {
+        const records = bins.map((bin) => ({
           deploymentOptions: {
             name: path.basename(bin),
             binFilePath: bin,
@@ -199,8 +344,10 @@ describe('deploy command Phase 0 guardrails and filtering', () => {
             ],
             depGroupRecipes: [],
           },
-        })),
-      );
+        }));
+        await jest.requireActual('../src/deploy').saveArtifacts(out, records, Network.devnet);
+        return { releases: [] };
+      });
 
       await deploy({
         network: Network.devnet,

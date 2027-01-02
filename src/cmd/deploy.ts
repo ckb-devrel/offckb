@@ -1,10 +1,12 @@
+import { firstDeploymentMode } from '../deploy/mode';
+import { batchResult, BatchFailure } from '../deploy/results';
 import { NetworkOption, Network } from '../type/base';
 import path from 'path';
 import fs from 'fs';
 import { deployerAccount } from '../cfg/account';
 import { isAbsolutePath } from '../util/fs';
 import { validateNetworkOpt } from '../util/validator';
-import { deployBinaries, saveArtifacts } from '../deploy';
+import { checkForkOutput, deployBinaries } from '../deploy';
 import { MAX_DEPLOY_ARTIFACT_BYTES, selectDeployArtifacts } from '../deploy/artifacts';
 import { computeMinCellCapacityShannons, formatShannonsInCkb } from '../deploy/capacity';
 import { confirm } from '@inquirer/prompts';
@@ -22,6 +24,8 @@ export interface DeployOptions extends NetworkOption {
   typeId?: boolean;
   yes?: boolean;
   allowExternalKeyOnMainnetFork?: boolean;
+  bytecodeOnly?: boolean;
+  failOnEmpty?: boolean;
   only?: string[];
   exclude?: string[];
 }
@@ -60,15 +64,11 @@ export async function deploy(
   const privateKey = resolvePrivateKey(opt, deployerAccount.privkey);
   const usingBuiltInKey = isBuiltInDevKey(privateKey);
 
-  const enableTypeId = opt.typeId ?? false;
-
   if (network === Network.testnet && usingBuiltInKey) {
     logger.warn([
       '⚠️  TESTNET BUILT-IN DEV KEY RISK:',
       '   The private key is a publicly known OffCKB built-in development key, even if passed via --privkey/--privkey-file.',
-      enableTypeId
-        ? '   ANYONE can spend your deployed code cells or upgrade your Type ID script with this key!'
-        : '   ANYONE can spend cells controlled by this key (and any future Type ID cells using it).',
+      '   ANYONE can spend your deployed code cells or upgrade your Type ID script with this key!',
       '   Use a dedicated testnet key (--privkey or --privkey-file) for real testnet deployments.',
       '   Pass --yes to explicitly confirm this risk in non-interactive or automated environments.',
     ]);
@@ -92,6 +92,7 @@ export async function deploy(
   const outputFolder = isAbsolutePath(output) ? output : path.resolve(process.cwd(), output);
   const binFilesOrFolder = resolveDeployTargetPath(targetFolder);
   const { selected: binPaths, skipped } = selectDeployArtifacts(binFilesOrFolder, {
+    bytecodeOnly: opt.bytecodeOnly,
     only: opt.only,
     exclude: opt.exclude,
   });
@@ -109,10 +110,16 @@ export async function deploy(
   }
 
   if (binPaths.length === 0) {
-    logger.warn('No deployable contract artifacts selected. Nothing to deploy.');
+    const message = 'No deployable contract artifacts selected. Nothing to deploy.';
+    const result = { network, ...batchResult([], skipped.length) };
+    if (opt.failOnEmpty) throw new BatchFailure(new Error(message), result);
+    logger.warn(message);
+    logger.result({ command: 'deploy', outcome: 'empty', ...result });
     return;
   }
 
+  checkForkOutput(network, outputFolder);
+  const enableTypeId = await firstDeploymentMode(network, outputFolder, binPaths, { ...opt, directoryRun: true });
   // Estimate minimum full Cell capacity using standard secp256k1 lock (20-byte args = 61 CKB overhead)
   // plus Type ID script (32-byte args = 65 CKB extra overhead) when --type-id is enabled.
   const previewLock = { args: '0x' + '00'.repeat(20) };
@@ -149,21 +156,57 @@ export async function deploy(
 
     if (!res) {
       logger.info('Deployment cancelled.');
+      logger.result({
+        command: 'deploy',
+        network,
+        outcome: 'cancelled',
+        ...batchResult([], skipped.length, 0, binPaths.length),
+      });
       return;
     }
   }
 
-  const results = await deployBinaries(
-    outputFolder,
-    binPaths,
-    privateKey,
-    enableTypeId,
-    { network, reserved: opt.reserved ?? new Set(), privkeyFile: opt.privkeyFile },
-    rejectInputsAtOrBeforeBlock,
-  );
+  try {
+    const results = await deployBinaries(
+      outputFolder,
+      binPaths,
+      privateKey,
+      enableTypeId,
+      {
+        network,
+        firstOnly: enableTypeId && !opt.typeId,
+        skipped: skipped.length,
+        reserved: opt.reserved ?? new Set(),
+        privkeyFile: opt.privkeyFile,
+      },
+      rejectInputsAtOrBeforeBlock,
+    );
 
-  logger.info('');
-  // record the deployed contract infos
-  if (Array.isArray(results)) await saveArtifacts(outputFolder, results, network);
-  else logger.result({ command: 'deploy', ...results });
+    logger.info('');
+    const { releases } = results;
+    const result = batchResult(releases, skipped.length);
+    logger.info(
+      Object.entries(result.counts)
+        .map(([name, count]) => name + ' ' + count)
+        .join(' · '),
+    );
+    if (result.counts.failed)
+      throw new BatchFailure(new Error('Batch contains unavailable deployments. Run contract status.'), {
+        network,
+        ...result,
+      });
+    logger.result({ command: 'deploy', network, outcome: 'completed', ...result });
+  } catch (error) {
+    if (error instanceof BatchFailure && error.details.releases.length)
+      logger.warn(
+        (error.details.stoppedAt
+          ? 'Batch stopped at ' + error.details.stoppedAt + '. '
+          : error.details.cleanupErrors
+            ? 'Batch completed with lock cleanup errors. '
+            : 'Batch completed with unavailable results. ') +
+          'Recorded transactions: ' +
+          error.details.releases.map((r) => r.id + ' ' + r.status + ' ' + r.txHash).join(', '),
+      );
+    throw error;
+  }
 }

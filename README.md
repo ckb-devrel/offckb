@@ -277,9 +277,13 @@ offckb contract upgrade counter --network testnet --privkey-file "${TESTNET_KEY_
 
 Run `offckb balance "$TESTNET_ADDRESS" --network testnet --no-udt` for the address corresponding to your dedicated key. If needed, [request test CKB](#testnet-faucet-deposit---network-testnet) before deploying. Choose a tier that covers the code size, Cell overhead and fees. A 10 KiB binary alone occupies 10,240 CKB.
 
-Keep the same output directory and deploy once on Testnet before upgrading there. Each network has its own history and Type IDs. Use `contract deploy` for a single file with a stable ID. The v4 deploy script scans `dist` and does not forward `--only` or `--exclude`. If the selection includes a managed contract, the entire run stops. Update managed contracts individually. For the remaining files, run `offckb deploy --target dist` directly with `--only` or `--exclude` and the same network and output directory.
+Keep the same output directory and deploy once on Testnet before upgrading there. Each network has its own history and Type IDs. The CLI, v4 deploy script and template tests read `OFFCKB_DEPLOYMENT_DIR`. An explicit `--output` overrides it for one command.
 
-The first directory deployment below requires **no managed Testnet entries** in the selected output directory. If you already ran the single-file example above, even `--only` cannot create a new Type ID there. Use `offckb contract deploy build/release/beta --network testnet --type-id --privkey-file "${TESTNET_KEY_FILE:?Set TESTNET_KEY_FILE to a dedicated Testnet key file}"` for each new contract and `contract upgrade` for subsequent versions. The directory command can still upgrade its own existing Type IDs until you adopt them with `contract`.
+The v4 template uses `--bytecode-only` to keep even broad `--only` patterns restricted to `.bc` files.
+
+The first interactive deployment of an entirely new selection offers Type ID upgrades. A Type ID occupies an additional 65 CKB and keeps the same identity when code changes. Plain deployments use the code data hash. Pass `--type-id` for directory upgrades and automated Type ID deployments. With `--yes`, CI, JSON or a noninteractive terminal, the mode prompt is skipped.
+
+Directory deployments can update managed contracts at their exact recorded project paths, including contracts with custom IDs. Use a dedicated Testnet key. Select plain and Type ID builds separately with `--only` or `--exclude` (also supported by the v4 script). Missing or unbound managed builds block new directory Type IDs to avoid accidental replacements. Use `contract deploy` for a new ID or `contract upgrade <file> --id <id>` for a renamed build. Check pending or unavailable records with `contract status` first.
 
 ```sh
 # Rust ELF files in an existing project. Use --type-id from the first deployment.
@@ -294,13 +298,17 @@ offckb contract history beta --network testnet
 
 `list` shows the last local snapshot. `status` checks the network and refreshes the exports. Both overviews show the ID, export key when different, availability and transaction hash. Pass an ID or transaction hash to `status` for details. For scripts, use `offckb --json contract status --network testnet` and read `records`.
 
+For a stable CCC lookup by ID, run `offckb --json contract status counter --network testnet` and select `records.find(r => r.id === 'counter' && r.usable && r.script)?.script`. A hash-shaped ID can also match transaction history. The existing export keys in `scripts.json` stay compatible.
+
 After status reports `usable`, use the **export key** printed by the CLI. It can differ from the contract ID. For example, `--id counter` on `dist/counter.bc` normally exports `counter.bc`. CKB identifies the script by code hash, hash type and application-specific args.
 
 ```js
 import { readFileSync } from 'node:fs';
 import { ccc } from '@ckb-ccc/core';
 
-const scripts = JSON.parse(readFileSync('deployment/scripts.json', 'utf8'));
+// For a one-off --output, use that same directory here.
+const recordsDir = process.env.OFFCKB_DEPLOYMENT_DIR || 'deployment';
+const scripts = JSON.parse(readFileSync(`${recordsDir}/scripts.json`, 'utf8'));
 const beta = scripts.testnet['beta'];
 if (!beta) throw new Error('Check offckb contract status beta --network testnet');
 const deps = beta.cellDeps.map(({ cellDep }) => ccc.CellDep.from(cellDep));
@@ -317,6 +325,10 @@ offckb deploy --network <devnet/testnet> --target <path-to-your-contract-binary-
 - Deployment info is written to the `output-folder-path` you specify.
 - `deployment.toml` stores each artifact `location.file` as a path **relative to the project root directory** (the current working directory where `offckb deploy` runs), using forward slashes, so records can be shared across team machines and CI. Project-internal symlink aliases (e.g. `build/current` pointing to a build/cache target) are preserved as relative aliases when they resolve to the selected file. When reading an existing `deployment.toml`, relative paths are resolved against that project root, while legacy absolute `file` paths are preserved with their exact stored spelling so their filesystem identity is unchanged (including foreign Windows drive/UNC absolute paths).
 
+For CI, use `offckb --json deploy --target dist --yes --fail-on-empty`. An empty selection otherwise succeeds with `outcome: "empty"`. The result includes `releases` and `counts` for deployed, unchanged, pending, uncertain, failed, skipped and unattempted items. An `unsent` release counts as failed. Its signed intent was saved but broadcasting never started. On plain Devnet and Testnet, run `contract status` to reconcile local exports before reviewing a retry. An uncertain result means the node did not acknowledge the expected transaction hash. On plain Devnet and Testnet, run `contract status` before retrying. A confirmed transaction with an unavailable export counts as a failure and exits nonzero. If a batch stops during execution on plain Devnet or Testnet, read `details` on stderr for completed releases, the stopped ID and counts. If output lock cleanup fails, `details.cleanupErrors` accompanies the original batch counts and transaction references. Check status before attempting another deployment. Preflight errors happen before sending.
+
+Local forks save each confirmed receipt before moving to the next item. For a `pending` or `uncertain` result, check the reported hash with `get_transaction` on the same fork before retrying. Forks do not support `contract status` or signed retries. An upgrade withdraws its old export before broadcast because that Cell may be spent. If the upgrade confirmed and the newest migration records that transaction but its export is missing, rerun `offckb deploy --target <file> --type-id` with the same build, key and output directory. OffCKB checks the committed transaction and live Type ID Cell and restores the matching export without broadcasting. If the migration is missing or mismatched, preserve the records and reconcile them against the fork before deploying again.
+
 **Artifact selection and `--only` / `--exclude` options**
 
 - **Single file `--target`** (e.g. `--target build/release/my-contract`): the explicitly specified file is selected directly without applying the directory-scan type filter.
@@ -332,7 +344,7 @@ offckb deploy --network <devnet/testnet> --target <path-to-your-contract-binary-
 **Built-in dev key warning on Testnet**
 
 - OffCKB checks whether the **resolved private key itself** (from default, `--privkey`, `--privkey-file` or `OFFCKB_PRIVATE_KEY`) belongs to the built-in public development key set — not just how the flag was passed.
-- On `--network testnet`, deploying with a built-in public key prints a prominent security warning: anyone can spend cells or upgrade the Type ID contract controlled by that key. In a **non-interactive environment** (non-TTY, `--json`, or `CI` set), this requires passing `--yes` to explicitly confirm the risk; interactive runs prompt for confirmation unless `--yes` is given. Use a dedicated testnet key via `--privkey` or `--privkey-file` for testnet deployments you intend to keep. The original command continues to reject Mainnet.
+- On `--network testnet`, deploying with a built-in public key prints a prominent security warning: anyone can spend cells or upgrade the Type ID contract controlled by that key. In a **non-interactive environment** (non-TTY, `--json`, or `CI` set), this requires passing `--yes` to explicitly confirm the risk; interactive runs prompt for confirmation unless `--yes` is given. Use a dedicated testnet key via `--privkey` or `--privkey-file` for testnet deployments you intend to keep. Batches containing managed contracts reject built-in Testnet keys even with `--yes`. The original command continues to reject Mainnet.
 
 **Migration capacity fields and `scripts.json`**
 
@@ -349,7 +361,7 @@ Pass the `--type-id` option if you want your Scripts to be upgradable:
 offckb deploy --type-id --network <devnet/testnet>
 ```
 
-The original command matches upgrades by artifact basename, including the extension. Preserve that name and the deployment directory. A new basename in an unmanaged project can create a new Type ID. A conflicting name, ambiguous history or missing live Cell stops an upgrade. Directory deployment checks all names and rejects aliases of the same artifact before sending and saves each confirmed result independently. A runtime failure can leave part of a batch deployed.
+For unmanaged contracts the original command matches upgrades by artifact basename, including the extension. Preserve that name and the deployment directory. A new basename in an unmanaged project can create a new Type ID. A conflicting name, ambiguous history or missing live Cell stops an upgrade. Directory deployment checks all names and rejects aliases of the same artifact before sending and saves each confirmed result independently. A runtime failure can leave part of a batch deployed.
 
 #### Import existing deployments
 
@@ -359,7 +371,7 @@ offckb contract list --network testnet
 offckb contract history counter --network testnet
 ```
 
-Use a single legacy `migrations/*.json` receipt or replace `--migration` with `--out-point <tx-hash>:<output-index>`. OffCKB checks the confirmed transaction and live Cell. For a spent plain code Cell, an explicit matching migration can also be imported as unavailable before preparing a reviewed replacement. This exception requires a confirmed canonical receipt and excludes Type ID deployments. A receipt keeps its original export key. A first outpoint import uses the supplied ID for the key. IDs and export keys must fit a single path component (up to 200 UTF-16 code units and 255 UTF-8 bytes). A receipt-only refresh preserves the current artifact binding and TOML. If you omitted `--artifact` on import, use `offckb contract upgrade dist/counter.bc --id counter --network testnet` with the artifact recorded in the legacy TOML. To change that path, reimport with `--artifact` before upgrading. This updates the binding without duplicating history. The directory command refuses to overwrite managed entries. If the old history mixes deployment modes or Type IDs, import the intended live receipt into a fresh output directory and use that directory consistently.
+Use a single legacy `migrations/*.json` receipt or replace `--migration` with `--out-point <tx-hash>:<output-index>`. OffCKB checks the confirmed transaction and live Cell. For a spent plain code Cell, an explicit matching migration can also be imported as unavailable before preparing a reviewed replacement. This exception requires a confirmed canonical receipt and excludes Type ID deployments. A receipt keeps its original export key. A first outpoint import uses the supplied ID for the key. IDs and export keys must fit a single path component (up to 200 UTF-16 code units and 255 UTF-8 bytes). A receipt-only refresh preserves the current artifact binding and TOML. If you omitted `--artifact` on import, use `offckb contract upgrade dist/counter.bc --id counter --network testnet` with the artifact recorded in the legacy TOML. To change that path, reimport with `--artifact` before upgrading. This updates the binding without duplicating history. A directory command cannot change a managed artifact binding. If the old history mixes deployment modes or Type IDs, import the intended live receipt into a fresh output directory and use that directory consistently.
 
 #### Review and submit a deployment
 

@@ -17,7 +17,11 @@ import {
   generateDeploymentMigrationFileInPath,
 } from '../src/deploy/migration';
 import { computeDataOccupiedCapacityShannons, computeMinCellCapacityShannons } from '../src/deploy/capacity';
-import { deployBinary } from '../src/deploy';
+import { TYPE_ID_SCRIPT as SYSTEM_TYPE_ID } from '../src/scripts/const';
+import * as devnetScripts from '../src/scripts/private';
+import { CKB } from '../src/sdk/ckb';
+import * as fork from '../src/devnet/fork';
+import { deployBinary, deployBinaries } from '../src/deploy';
 import { getScriptInfoFrom } from '../src/scripts/util';
 import { Network } from '../src/type/base';
 import { logger } from '../src/util/logger';
@@ -544,6 +548,96 @@ describe('full Cell capacity calculations and migration metadata', () => {
     }
   });
 
+  it.each([
+    [true, false, false, 'requires --type-id'],
+    [false, true, false, 'Omit --type-id'],
+    [true, true, true, 'history changed'],
+    [false, true, true, 'history changed'],
+  ] as const)(
+    'checks all fork histories before submitting the first file (previous %s requested %s firstOnly %s)',
+    async (previous, requested, firstOnly, message) => {
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fork-mode-'));
+      const read = jest.spyOn(fork, 'readForkState').mockReturnValue({} as fork.ForkState);
+      try {
+        const dir = path.join(tmp, 'devnet', 'second.bc', 'migrations');
+        fs.mkdirSync(dir, { recursive: true });
+        const hash = '0x' + '11'.repeat(32);
+        fs.writeFileSync(
+          path.join(dir, '2026-01-01-000000.json'),
+          JSON.stringify({
+            cell_recipes: [
+              {
+                name: 'second.bc',
+                tx_hash: hash,
+                data_hash: hash,
+                index: 0,
+                occupied_capacity: 1,
+                type_id: previous ? hash : undefined,
+              },
+            ],
+            dep_group_recipes: [],
+          }),
+        );
+        // A per-item implementation would try to open this missing first file before it saw the second history.
+        const files = ['first.bc', 'second.bc'].map((name) => path.join(tmp, name));
+        await expect(
+          deployBinaries(tmp, files, hash, requested, { network: Network.devnet, reserved: new Set(), firstOnly }),
+        ).rejects.toThrow(message);
+      } finally {
+        read.mockRestore();
+        fs.rmSync(tmp, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.each(['linked', 'ambiguous'])(
+    'rejects %s fork history before the first SDK call with fork-specific guidance',
+    async (kind) => {
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fork-history-'));
+      const read = jest.spyOn(fork, 'readForkState').mockReturnValue({} as fork.ForkState);
+      try {
+        const dir = path.join(tmp, 'devnet', 'second.bc', 'migrations');
+        fs.mkdirSync(path.dirname(dir), { recursive: true });
+        if (kind === 'linked') {
+          const real = path.join(tmp, 'history');
+          fs.mkdirSync(real);
+          fs.symlinkSync(real, dir, process.platform === 'win32' ? 'junction' : 'dir');
+        } else fs.mkdirSync(dir);
+        const hash = '0x' + '11'.repeat(32);
+        for (const day of kind === 'linked' ? ['01'] : ['01', '02']) {
+          fs.writeFileSync(
+            path.join(dir, '2026-01-' + day + '-000000.json'),
+            JSON.stringify({
+              cell_recipes: [
+                {
+                  name: 'second.bc',
+                  tx_hash: hash,
+                  index: 0,
+                  occupied_capacity: 1,
+                  data_hash: hash,
+                  type_id: day === '01' ? hash : undefined,
+                },
+              ],
+              dep_group_recipes: [],
+            }),
+          );
+        }
+        const run = deployBinaries(
+          tmp,
+          ['first.bc', 'second.bc'].map((name) => path.join(tmp, name)),
+          hash,
+          true,
+          { network: Network.devnet, reserved: new Set() },
+        );
+        await expect(run).rejects.toThrow(/fork history for second.bc.*fresh --output/);
+        await expect(run).rejects.not.toThrow('prepare upgrade');
+      } finally {
+        read.mockRestore();
+        fs.rmSync(tmp, { recursive: true, force: true });
+      }
+    },
+  );
+
   it('deployBinary exposes exact full min capacity, output capacity, dataHash in recipe and scripts.json info', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'offckb deploy bin '));
     try {
@@ -596,5 +690,294 @@ describe('full Cell capacity calculations and migration metadata', () => {
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
+  });
+});
+
+describe('fork batch ownership', () => {
+  let root: string;
+  const names = ['a.bc', 'b.bc'];
+  const hash = '0x' + '11'.repeat(32);
+  const run = (typeId = false) =>
+    deployBinaries(
+      root,
+      names.map((name) => path.join(root, name)),
+      hash,
+      typeId,
+      { network: Network.devnet, reserved: new Set() },
+    );
+  function history(name: string, tx_hash: string, type_id?: string) {
+    const dir = path.join(root, 'devnet', name, 'migrations');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, '2026-01-01-000000.json'),
+      JSON.stringify({
+        cell_recipes: [{ name, tx_hash, index: 0, occupied_capacity: 1, data_hash: hash, type_id }],
+        dep_group_recipes: [],
+      }),
+    );
+  }
+  beforeEach(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'fork-batch-'));
+    for (const name of names) fs.writeFileSync(path.join(root, name), 'code');
+    jest.spyOn(fork, 'readForkState').mockReturnValue({} as fork.ForkState);
+    // The SDK constructor otherwise loads system scripts from the user's installed Devnet.
+    jest
+      .spyOn(devnetScripts, 'buildDevnetCCCClient')
+      .mockReturnValue({} as ReturnType<typeof devnetScripts.buildDevnetCCCClient>);
+    jest.spyOn(CKB.prototype, 'deployScript').mockRejectedValue(new Error('unexpected send'));
+    jest.spyOn(CKB.prototype, 'upgradeTypeIdScript').mockRejectedValue(new Error('unexpected upgrade'));
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  it.each([false, true])('rejects a fork TOML without migration before any SDK call (Type ID %s)', async (typeId) => {
+    const dir = path.join(root, 'devnet', 'b.bc');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'deployment.toml');
+    fs.writeFileSync(file, 'prior binding');
+    await expect(run(typeId)).rejects.toThrow(/Fork deployment.toml.*b.bc.*no matching migration/);
+    expect(fs.readFileSync(file, 'utf8')).toBe('prior binding');
+    expect(devnetScripts.buildDevnetCCCClient).not.toHaveBeenCalled();
+  });
+  it('checks a later fork binding for write access before starting the SDK', async () => {
+    history('b.bc', hash);
+    const toml = path.join(root, 'devnet', 'b.bc', 'deployment.toml');
+    fs.writeFileSync(toml, 'prior');
+    const access = fs.accessSync;
+    jest.spyOn(fs, 'accessSync').mockImplementation((file, mode) => {
+      if (String(file) === fs.realpathSync(toml) && mode === fs.constants.W_OK) throw new Error('binding not writable');
+      access(file, mode);
+    });
+    await expect(run()).rejects.toThrow('binding not writable');
+    expect(devnetScripts.buildDevnetCCCClient).not.toHaveBeenCalled();
+    expect(fs.readFileSync(toml, 'utf8')).toBe('prior');
+  });
+
+  it.each(['cell', 'type', 'artifact'])('blocks duplicate %s claims before sending', async (kind) => {
+    if (kind === 'artifact') {
+      fs.unlinkSync(path.join(root, 'b.bc'));
+      fs.linkSync(path.join(root, 'a.bc'), path.join(root, 'b.bc'));
+    } else {
+      history('a.bc', hash, hash);
+      history('b.bc', kind === 'cell' ? hash : '0x' + '22'.repeat(32), kind === 'type' ? hash : '0x' + '33'.repeat(32));
+    }
+    await expect(run(kind !== 'artifact')).rejects.toThrow('Duplicate deployment');
+    expect(CKB.prototype.deployScript).not.toHaveBeenCalled();
+    expect(CKB.prototype.upgradeTypeIdScript).not.toHaveBeenCalled();
+  });
+  it.each([true, false])('rejects inconsistent exports (migration present %s)', async (present) => {
+    if (present) history('b.bc', hash);
+    fs.writeFileSync(path.join(root, 'scripts.json'), JSON.stringify({ devnet: { 'b.bc': { codeHash: 'wrong' } } }));
+    await expect(run()).rejects.toThrow('no matching migration');
+    expect(CKB.prototype.deployScript).not.toHaveBeenCalled();
+  });
+  it.each([
+    ['0x0', true],
+    ['00', true],
+    [1, false],
+    [null, false],
+    ['', false],
+  ] as const)('checks legacy fork output index %p', async (index, matches) => {
+    const txHash = '0x' + 'ab'.repeat(32);
+    history('a.bc', txHash);
+    const outPoint = { txHash: '0x' + 'AB'.repeat(32), index };
+    const script = { codeHash: hash, hashType: 'data2', cellDeps: [{ cellDep: { depType: 'code', outPoint } }] };
+    fs.writeFileSync(path.join(root, 'scripts.json'), JSON.stringify({ devnet: { 'a.bc': script } }));
+    await expect(run()).rejects.toThrow(matches ? 'unexpected send' : 'no matching migration');
+    expect(CKB.prototype.deployScript).toHaveBeenCalledTimes(matches ? 1 : 0);
+  });
+
+  it.each([true, false])(
+    'distinguishes lost replies from fee validation failures (broadcast %s)',
+    async (broadcast) => {
+      const client = new ccc.ClientPublicTestnet({ url: 'http://localhost:1', fallbacks: [] });
+      const transport = jest.fn().mockRejectedValue(new Error('response lost'));
+      client.sendTransactionNoCache = transport;
+      jest.mocked(devnetScripts.buildDevnetCCCClient).mockReturnValue(client);
+      const tx = ccc.Transaction.from({ outputs: [{ lock: LOCK_SCRIPT }], outputsData: ['0x01'] });
+      jest.spyOn(tx, 'getFeeRate').mockResolvedValue(broadcast ? BigInt(0) : BigInt('999999999999'));
+      jest.mocked(CKB.prototype.deployScript).mockImplementationOnce(async () => {
+        await client.sendTransaction(tx);
+        throw new Error('unexpected success');
+      });
+      await expect(run()).rejects.toMatchObject({
+        details: {
+          stoppedAt: 'a.bc',
+          counts: { failed: broadcast ? 0 : 1, uncertain: broadcast ? 1 : 0, unattempted: 1 },
+          releases: broadcast ? [{ id: 'a.bc', txHash: tx.hash(), status: 'uncertain', usable: false }] : [],
+        },
+      });
+      expect(transport).toHaveBeenCalledTimes(broadcast ? 1 : 0);
+    },
+  );
+
+  (process.platform === 'win32' ? it.skip : it)('preserves public script permissions across replacement', () => {
+    const file = path.join(root, 'scripts.json');
+    generateScriptInfoJsonFile(Network.devnet, {}, file);
+    expect(fs.statSync(file).mode & 0o777).toBe(0o666 & ~process.umask());
+    fs.chmodSync(file, 0o640);
+    generateScriptInfoJsonFile(Network.devnet, {}, file);
+    expect(fs.statSync(file).mode & 0o777).toBe(0o640);
+  });
+
+  it('reports the fork transaction to check on confirmation timeout', async () => {
+    const tx = ccc.Transaction.from({ outputs: [{ lock: LOCK_SCRIPT }], outputsData: ['0x01'] });
+    jest
+      .mocked(CKB.prototype.deployScript)
+      .mockResolvedValueOnce({ tx, txHash: hash, isTypeId: false, scriptOutputCellIndex: 0 });
+    jest.spyOn(CKB.prototype, 'waitForTxConfirm').mockRejectedValue(new Error('timeout'));
+    await expect(run()).rejects.toMatchObject({
+      message: expect.stringContaining('Check ' + hash + ' on the fork before retrying'),
+      details: { counts: { pending: 1, unattempted: 1 }, releases: [{ status: 'pending', txHash: hash }] },
+    });
+  });
+
+  it.each(['cell', 'type'])('rejects an unselected competing fork %s before an upgrade', async (kind) => {
+    const txHash = '0x' + 'ab'.repeat(32);
+    const typeId = '0x' + 'cd'.repeat(32);
+    history('b.bc', txHash, typeId);
+    const point = { txHash: '0x' + 'AB'.repeat(32), index: kind === 'cell' ? '0x00' : 1 };
+    const other = {
+      codeHash: kind === 'type' ? '0x' + 'CD'.repeat(32) : hash,
+      hashType: 'type',
+      cellDeps: [{ cellDep: { depType: 'code', outPoint: point } }],
+    };
+    fs.writeFileSync(path.join(root, 'scripts.json'), JSON.stringify({ devnet: { other } }));
+    await expect(run(true)).rejects.toThrow('Duplicate deployment ownership');
+    expect(CKB.prototype.upgradeTypeIdScript).not.toHaveBeenCalled();
+  });
+
+  it('keeps a completed export usable when temporary file cleanup fails after replacement', async () => {
+    const tx = ccc.Transaction.from({ outputs: [{ lock: LOCK_SCRIPT }], outputsData: ['0x01'] });
+    jest
+      .mocked(CKB.prototype.deployScript)
+      .mockResolvedValueOnce({ tx, txHash: hash, isTypeId: false, scriptOutputCellIndex: 0 });
+    jest.spyOn(CKB.prototype, 'waitForTxConfirm').mockResolvedValue(undefined);
+    const remove = fs.rmSync;
+    jest.spyOn(fs, 'rmSync').mockImplementation((file, opts) => {
+      if (path.basename(String(file)).startsWith('scripts.json.')) throw new Error('cleanup failed');
+      return remove(file, opts);
+    });
+    await expect(run()).rejects.toMatchObject({
+      message: expect.stringContaining('was replaced'),
+      details: {
+        cleanupErrors: ['scripts.json: cleanup failed'],
+        counts: { deployed: 1, failed: 0, unattempted: 1 },
+        releases: [{ id: 'a.bc', status: 'confirmed', txHash: hash }],
+      },
+    });
+    expect(
+      JSON.parse(fs.readFileSync(path.join(root, 'scripts.json'), 'utf8')).devnet['a.bc'].cellDeps[0].cellDep.outPoint
+        .txHash,
+    ).toBe(hash);
+  });
+
+  it.each(['output', 'data', 'index'])('rejects a live fork Cell inconsistent with the committed %s', async (kind) => {
+    const tx = ccc.Transaction.from({ outputs: [{ lock: LOCK_SCRIPT }], outputsData: ['0x01'] });
+    const outPoint = { txHash: tx.hash(), index: kind === 'index' ? 1 : 0 };
+    const cell = ccc.Cell.from({
+      outPoint,
+      cellOutput:
+        kind === 'output' ? { lock: LOCK_SCRIPT, capacity: tx.outputs[0].capacity + BigInt(1) } : tx.outputs[0],
+      outputData: kind === 'data' ? '0x02' : '0x01',
+    });
+    const client = new ccc.ClientPublicTestnet({ url: 'http://localhost:1', fallbacks: [] });
+    client.getTransactionNoCache = jest.fn().mockResolvedValue({ status: 'committed', transaction: tx });
+    client.getCellLiveNoCache = jest.fn().mockResolvedValue(cell);
+    jest.mocked(devnetScripts.buildDevnetCCCClient).mockReturnValue(client);
+    await expect(new CKB({ network: Network.devnet }).confirmedLiveCell(outPoint)).resolves.toBeUndefined();
+  });
+
+  it('withdraws a fork Type ID before sending and restores only the confirmed live upgrade after an export failure', async () => {
+    const file = path.join(root, 'scripts.json');
+    const type = ccc.Script.from({ ...SYSTEM_TYPE_ID.script, args: hash });
+    const name = 'a.bc';
+    history(name, hash, type.hash());
+    const previous = {
+      codeHash: type.hash(),
+      hashType: 'type',
+      cellDeps: [{ cellDep: { depType: 'code', outPoint: { txHash: hash, index: 0 } } }],
+    };
+    const other = {
+      codeHash: hash,
+      hashType: 'data2',
+      cellDeps: [{ cellDep: { depType: 'code', outPoint: { txHash: hash, index: 1 } } }],
+    };
+    fs.writeFileSync(file, JSON.stringify({ devnet: { [name]: previous, other } }));
+    const scripts = () => JSON.parse(fs.readFileSync(file, 'utf8')).devnet;
+    const tx = ccc.Transaction.from({
+      outputs: [{ lock: LOCK_SCRIPT, type }],
+      outputsData: [ccc.hexFrom(Buffer.from('code'))],
+    });
+    const txHash = tx.hash();
+    const client = new ccc.ClientPublicTestnet({ url: 'http://localhost:1', fallbacks: [] });
+    const send = jest.fn().mockImplementation(async () => {
+      expect(scripts()[name]).toBeUndefined();
+      return txHash;
+    });
+    client.sendTransactionNoCache = send;
+    jest.mocked(devnetScripts.buildDevnetCCCClient).mockReturnValue(client);
+    jest.mocked(CKB.prototype.upgradeTypeIdScript).mockImplementationOnce(async () => {
+      await client.sendTransactionNoCache(tx);
+      return { tx, txHash, typeId: type, isTypeId: true, scriptOutputCellIndex: 0 };
+    });
+    jest.spyOn(CKB.prototype, 'waitForTxConfirm').mockResolvedValue(undefined);
+    const rename = fs.renameSync;
+    let replacements = 0;
+    jest.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (path.basename(String(to)) === 'scripts.json' && ++replacements === 2) throw new Error('replacement failed');
+      rename(from, to);
+    });
+    const upgrade = () =>
+      deployBinaries(root, [path.join(root, name)], hash, true, { network: Network.devnet, reserved: new Set() });
+    await expect(upgrade()).rejects.toThrow('replacement failed');
+    expect(scripts()).toEqual({ other });
+    client.getTransactionNoCache = jest.fn().mockResolvedValue({ status: 'committed', transaction: tx });
+    client.getCellLiveNoCache = jest
+      .fn()
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValue(
+        ccc.Cell.from({ outPoint: { txHash, index: 0 }, cellOutput: tx.outputs[0], outputData: tx.outputsData[0] }),
+      );
+    await expect(upgrade()).rejects.toThrow('Cannot restore fork export');
+    expect(scripts()[name]).toBeUndefined();
+    await expect(upgrade()).resolves.toMatchObject({ releases: [{ status: 'unchanged', txHash }] });
+    expect(scripts()[name].cellDeps[0].cellDep.outPoint.txHash).toBe(txHash);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(CKB.prototype.upgradeTypeIdScript).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves the first export if replacing the second one fails', async () => {
+    const tx = ccc.Transaction.from({ outputs: [{ lock: LOCK_SCRIPT }], outputsData: ['0x010203'] });
+    jest
+      .mocked(CKB.prototype.deployScript)
+      .mockResolvedValue({ tx, txHash: hash, isTypeId: false, scriptOutputCellIndex: 0 });
+    jest.spyOn(CKB.prototype, 'waitForTxConfirm').mockResolvedValue(undefined);
+    const rename = fs.renameSync;
+    let replacements = 0;
+    jest.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (path.basename(String(to)) === 'scripts.json' && ++replacements === 2) throw new Error('replacement failed');
+      rename(from, to);
+    });
+    await expect(run()).rejects.toThrow('replacement failed');
+    expect(Object.keys(JSON.parse(fs.readFileSync(path.join(root, 'scripts.json'), 'utf8')).devnet)).toEqual(['a.bc']);
+    expect(fs.readdirSync(root).filter((name) => name.endsWith('.tmp'))).toEqual([]);
+  });
+
+  it('persists confirmed siblings before later SDK failures', async () => {
+    const tx = ccc.Transaction.from({ outputs: [{ lock: LOCK_SCRIPT }], outputsData: ['0x010203'] });
+    jest
+      .mocked(CKB.prototype.deployScript)
+      .mockResolvedValueOnce({ tx, txHash: hash, isTypeId: false, scriptOutputCellIndex: 0 });
+    jest.spyOn(CKB.prototype, 'waitForTxConfirm').mockResolvedValue(undefined);
+    await expect(run()).rejects.toMatchObject({
+      details: { stoppedAt: 'b.bc', counts: { deployed: 1, failed: 1 }, releases: [{ id: 'a.bc', txHash: hash }] },
+    });
+    expect(
+      JSON.parse(fs.readFileSync(path.join(root, 'scripts.json'), 'utf8')).devnet['a.bc'].cellDeps[0].cellDep.outPoint
+        .txHash,
+    ).toBe(hash);
+    expect(fs.readdirSync(path.join(root, 'devnet', 'a.bc', 'migrations'))).toHaveLength(1);
   });
 });

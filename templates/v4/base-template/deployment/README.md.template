@@ -11,7 +11,7 @@ This folder contains deployment configuration files for your CKB JavaScript VM c
 
 Run these commands from the project root. Start `offckb node` in another terminal for Devnet.
 
-The deploy script reads `OFFCKB_DEPLOYMENT_DIR`. Direct `offckb contract` commands need the same directory via `--output`. If you previously used a one-off `--output`, set `DEPLOY_DIR` to that path before querying the records.
+The deploy script, tests and direct CLI commands read `OFFCKB_DEPLOYMENT_DIR`. If you previously used a one-off `--output`, set `DEPLOY_DIR` to that path before querying the records.
 
 ```sh
 offckb plugin install ckb-cli --allow devnet-read
@@ -27,9 +27,7 @@ offckb contract status --network testnet --output "$records_dir"
 
 Use `--type-id` from the first deployment for upgrades. Mainnet requires [prepare, review, sign and submit](https://github.com/ckb-devrel/offckb/blob/develop/README.md#review-and-submit-a-deployment). Rehearse those steps on Testnet first.
 
-The deploy script scans `dist` and does not forward `--only` or `--exclude`. A managed contract in the selection stops the whole run. Update managed contracts individually with `offckb contract deploy` or `offckb contract upgrade`. For other files, use `offckb deploy --target dist` directly with `--only` or `--exclude` and the same network and output directory.
-
-Creating a new Type ID by directory deployment requires **no managed entries** for that network in the output directory, even with filters. Otherwise use `offckb contract deploy <artifact> --type-id` for each new Type ID.
+The deploy script scans `dist`. It accepts `--only`, `--exclude` and `--fail-on-empty`. Use `--type-id` for upgrades. Select plain builds separately. Managed contracts can be updated at their recorded paths. Use `offckb contract status` for pending or unavailable records and `offckb contract upgrade <file> --id <id>` for renamed Type ID builds. Missing or unbound managed builds block new directory Type IDs.
 
 ## After Deployment
 

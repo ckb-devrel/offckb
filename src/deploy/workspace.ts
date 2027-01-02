@@ -6,6 +6,8 @@ import { isDeepStrictEqual } from 'node:util';
 import toml from '@iarna/toml';
 import { ccc } from '@ckb-ccc/core';
 import { JsonRpcTransformers as rpc } from '@ckb-ccc/core/advanced';
+import { BatchFailure } from './results';
+import { logger } from '../util/logger';
 import { Network } from '../type/base';
 import { NetworkMyScripts } from '../scripts/type';
 import { getScriptInfoFrom } from '../scripts/util';
@@ -87,11 +89,16 @@ interface Journal {
   withdrawn?: Partial<NetworkMyScripts>;
 }
 
-function atomic(file: string, body: string) {
+export function atomic(file: string, body: string, options: { onReplaced?: () => void; publicFile?: boolean } = {}) {
   const tmp = file + '.' + randomUUID() + '.tmp';
   try {
-    fs.writeFileSync(tmp, body, { mode: 0o600, flag: 'wx', flush: true });
+    const existing = options.publicFile ? fs.lstatSync(file, { throwIfNoEntry: false }) : undefined;
+    if (existing && !existing.isFile()) throw new Error('Expected a regular deployment file: ' + file);
+    fs.writeFileSync(tmp, body, { mode: options.publicFile && !existing ? 0o666 : 0o600, flag: 'wx', flush: true });
+    if (existing && process.platform !== 'win32') fs.chmodSync(tmp, existing.mode & 0o777);
     fs.renameSync(tmp, file);
+    // The replacement is visible even if directory sync or cleanup fails.
+    options.onReplaced?.();
     if (process.platform !== 'win32') {
       const dir = fs.openSync(path.dirname(file), 'r');
       try {
@@ -116,6 +123,12 @@ export function latest(entry: RecordEntry, before?: Version) {
   for (let i = (before ? entry.versions.indexOf(before) : entry.versions.length) - 1; i >= 0; i--) {
     if (entry.versions[i].inclusion !== 'conflicted') return entry.versions[i];
   }
+}
+
+// Replaying the current transaction must not reclaim an old artifact path.
+export function pendingBinding(entry: RecordEntry) {
+  const plan = entry.pending?.plan;
+  return plan && plan.txHash !== latest(entry)?.receipt.tx_hash ? plan.artifact.file : undefined;
 }
 
 export function scriptFor(receipt: Receipt) {
@@ -328,6 +341,10 @@ export class Workspace {
   legacyScripts(network: Network) {
     return this.journal.unverified?.[network] ?? this.scripts[network];
   }
+  hasWithdrawnName(network: Network, ...names: string[]) {
+    const keys = new Set(names.map((name) => this.nameKey(name)));
+    return Object.keys(this.journal.withdrawn?.[network] ?? {}).some((name) => keys.has(this.nameKey(name)));
+  }
   withdrawnScripts(network: Network) {
     const withdrawn = (this.journal.withdrawn ??= {});
     return (withdrawn[network] = Object.assign(Object.create(null), withdrawn[network]) as NetworkMyScripts[Network]);
@@ -361,9 +378,7 @@ export class Workspace {
     const keys = new Set(artifactKeys(file));
     for (const c of this.entries(network)) {
       if (c.id === id) continue;
-      const pendingFile =
-        c.pending?.plan.txHash === latest(c)?.receipt.tx_hash ? undefined : c.pending?.plan.artifact.file;
-      for (const other of [c.artifactWithdrawn ? undefined : c.file, pendingFile]) {
+      for (const other of [c.artifactWithdrawn ? undefined : c.file, pendingBinding(c)]) {
         if (other && artifactKeys(other).some((k) => keys.has(k)))
           throw new OwnershipConflict('This artifact belongs to another deployment (' + c.id + '). Specify its --id.');
       }
@@ -423,7 +438,9 @@ export class Workspace {
       network: entry.network,
       id: entry.id,
       exportKey: entry.exportKey,
+      managed: entry.managed,
       artifact: entry.file,
+      pendingArtifact: pendingBinding(entry),
       status: entry.pending
         ? 'pending'
         : entry.unavailable || entry.ownershipWithdrawn || entry.artifactWithdrawn || !current
@@ -456,7 +473,7 @@ export class Workspace {
   }
   // Mutating callers hold the output lock. Validate the actual filesystem
   // before recording a pending release, an import or a changed binding.
-  preflightExport(network: Network, key: string) {
+  preflightExport(network: Network, key: string, unbound = false) {
     const net = path.join(this.root, safeName(network));
     const dir = path.join(net, safeName(key));
     const migrations = path.join(dir, 'migrations');
@@ -470,7 +487,9 @@ export class Workspace {
       if (!stat.isDirectory()) throw new Error('Expected a real deployment directory: ' + target);
       if (target !== net) fs.accessSync(target, fs.constants.W_OK | fs.constants.X_OK);
     }
-    regularFile(path.join(dir, 'deployment.toml'));
+    const tomlFile = path.join(dir, 'deployment.toml');
+    if (regularFile(tomlFile) && unbound)
+      throw new Error('Conflicting deployment TOML without a prior binding: ' + tomlFile);
     return { dir, migrations };
   }
   snapshotBinding(c: RecordEntry, artifact = c.pending?.plan.artifact.file) {
@@ -495,6 +514,8 @@ export class Workspace {
   // from the journal. The plain JSON reader loses a pending outpoint before send.
   save(
     options: {
+      onJournalReplaced?: () => void;
+      onStatusReplaced?: () => void;
       verifiedNetwork?: Network;
       promotion?: RecordEntry;
       priorTomlSha256?: string | null;
@@ -524,7 +545,7 @@ export class Workspace {
     let journalSha256: string;
     const saveJournal = () => {
       const content = JSON.stringify(this.journal, null, 2);
-      atomic(this.file('deployments.json'), content);
+      atomic(this.file('deployments.json'), content, { onReplaced: options.onJournalReplaced });
       journalSha256 = sha256(content);
     };
     saveJournal();
@@ -574,6 +595,7 @@ export class Workspace {
         null,
         2,
       ),
+      { onReplaced: options.onStatusReplaced },
     );
     for (const name of retire) {
       if (/^exports-[a-f0-9]{64}\.json$/.test(name))
@@ -773,24 +795,49 @@ function claim(file: string, temp: string, token: string, depth = 0): void {
 
 // A single cross-network output lock also serializes per-contract reservations
 // and legacy writers. Publish a complete PID record with an exclusive hard link.
-export async function withOutputLock<T>(output: string, use: (workspace: Workspace) => Promise<T>) {
+export async function withOutputLock<T>(
+  output: string,
+  use: (workspace: Workspace) => Promise<T>,
+  cleanupFailure?: (errors: string[]) => Error,
+) {
   fs.mkdirSync(output, { recursive: true });
   const root = fs.realpathSync(output);
   const lock = path.join(root, '.offckb-deploy.lock');
   const temp = lock + '.' + randomUUID();
   const token = randomUUID();
   fs.writeFileSync(temp, JSON.stringify({ pid: process.pid, host: os.hostname(), token }), { flag: 'wx', mode: 0o600 });
+  let claimed = false;
+  let result: T;
+  const errors: string[] = [];
+  let primary: unknown;
   try {
     claim(lock, temp, token);
-    try {
-      const ws = new Workspace(root);
-      // Persist withdrawals under the same lock before even opening the RPC.
-      ws.quarantine();
-      return await use(ws);
-    } finally {
-      releaseLock(lock, token);
-    }
+    claimed = true;
+    const ws = new Workspace(root);
+    // Persist withdrawals under the same lock before even opening the RPC.
+    ws.quarantine();
+    result = await use(ws);
+  } catch (error) {
+    primary = error;
+    throw error;
   } finally {
-    fs.rmSync(temp, { force: true });
+    // Always attempt both removals. Neither may replace a deployment failure.
+    try {
+      if (claimed) releaseLock(lock, token);
+    } catch (error) {
+      errors.push('Output lock: ' + (error as Error).message);
+    }
+    try {
+      fs.rmSync(temp, { force: true });
+    } catch (error) {
+      errors.push('Temporary lock: ' + (error as Error).message);
+    }
+    if (errors.length && primary) {
+      if (primary instanceof BatchFailure)
+        primary.details.cleanupErrors = [...(primary.details.cleanupErrors ?? []), ...errors];
+      logger.warn('Output lock cleanup failed. ' + errors.join(' '));
+    }
   }
+  if (errors.length) throw cleanupFailure?.(errors) ?? new Error('Output lock cleanup failed. ' + errors.join(' '));
+  return result;
 }

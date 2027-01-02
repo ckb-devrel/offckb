@@ -39,6 +39,9 @@ function parseDeployArgs() {
   const { values } = parseArgs({
     args,
     options: {
+      only: { type: 'string', multiple: true },
+      exclude: { type: 'string', multiple: true },
+      'fail-on-empty': { type: 'boolean' },
       network: { type: 'string', default: 'devnet' },
       output: { type: 'string', short: 'o' },
       privkey: { type: 'string' },
@@ -79,7 +82,7 @@ function main() {
 
   // Check if there are any .bc files to deploy
   const distFiles = fs.readdirSync(TARGET);
-  const bcFiles = distFiles.filter((file) => file.endsWith('.bc'));
+  const bcFiles = distFiles.filter((file) => path.extname(file).toLowerCase() === '.bc');
 
   if (bcFiles.length === 0) {
     console.error('❌ Error: No .bc files found in dist/ directory.');
@@ -87,7 +90,7 @@ function main() {
     process.exit(1);
   }
 
-  console.log(`🚀 Deploying ${bcFiles.length} contract(s): ${bcFiles.map((f) => f.replace('.bc', '')).join(', ')}`);
+  console.log(`🔎 Found ${bcFiles.length} contract(s): ${bcFiles.map((f) => path.parse(f).name).join(', ')}`);
   console.log(`   📁 Target: ${TARGET}`);
   console.log(`   📄 Output: ${OUTPUT}`);
   console.log(`   🌐 Network: ${NETWORK}`);
@@ -100,8 +103,16 @@ function main() {
   console.log('');
 
   // Build offckb deploy command
-  const args = ['deploy', '--network', NETWORK, '--target', TARGET, '--output', OUTPUT];
+  const args = ['deploy', '--bytecode-only', '--network', NETWORK, '--target', TARGET, '--output', OUTPUT];
 
+  for (const flag of ['only', 'exclude']) {
+    for (const pattern of options[flag] ?? []) {
+      if (process.platform === 'win32' && !/^[a-zA-Z0-9._*,?\[\]-]+$/.test(pattern))
+        throw new Error('Use a simple file pattern on Windows.');
+      args.push('--' + flag + '=' + pattern);
+    }
+  }
+  if (options['fail-on-empty']) args.push('--fail-on-empty');
   if (TYPE_ID) {
     args.push('--type-id');
   }

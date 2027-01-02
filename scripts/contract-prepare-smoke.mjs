@@ -77,6 +77,13 @@ const worker = `
      return req;
    };
  }
+ if(process.env.FAIL_LOCK_RELEASE){
+   const fs=require('node:fs'),unlink=fs.unlinkSync;
+   fs.unlinkSync=function(file){
+     if(String(file).endsWith('.offckb-deploy.lock')) throw Error('simulated lock failure');
+     return unlink(file);
+   };
+ }
  const bundle = require(${JSON.stringify(cli)});
  bundle.Request.transport = async url => {
   if (url !== ${JSON.stringify(asset.url)}) throw Error('Unexpected download');
@@ -328,11 +335,31 @@ try {
   assert.equal((await contract('history', 'counter', ...options)).records[0].versions.length, 2);
   await assert.rejects(contract('submit', ...signedArgs, ...options), /current deployment/);
   console.log('PASS import, review, detached signing, pre-invalidation and recovery after process death');
-  const simple = await contract('deploy', 'template.bc', '--type-id', ...options);
+  const simple = await contract('deploy', 'template.bc', '--id', 'widget', '--type-id', ...options);
   assert.equal(simple.releases[0].status, 'confirmed');
   fs.writeFileSync(path.join(project, 'template.bc'), 'template v2');
-  await assert.rejects(invoke('deploy', '--target', 'template.bc', '--yes', ...options), /managed contract/);
-  const next = await contract('upgrade', 'template.bc', ...options);
+  await assert.rejects(invoke('deploy', '--target', 'template.bc', '--yes', ...options), /requires --type-id/);
+  const next = JSON.parse(
+    await invoke('--json', 'deploy', '--target', 'template.bc', '--type-id', '--yes', ...options),
+  );
+  assert.equal(next.counts.deployed, 1);
+  assert.equal(next.releases[0].id, 'widget');
+  env.FAIL_LOCK_RELEASE = 'yes';
+  await assert.rejects(
+    invoke('--json', 'deploy', '--target', 'template.bc', '--type-id', '--yes', ...options),
+    (error) => {
+      const result = JSON.parse(error.stderr.trim().split('\n').at(-1));
+      assert.equal(result.ok, false);
+      assert.equal(result.details.counts.unchanged, 1);
+      assert.equal(result.details.releases[0].txHash, next.releases[0].txHash);
+      assert.match(result.details.cleanupErrors[0], /simulated lock failure/);
+      return error.code === 1;
+    },
+  );
+  delete env.FAIL_LOCK_RELEASE;
+  const checked = await contract('status', 'widget', ...options);
+  assert.equal(checked.records[0].script.codeHash, simple.releases[0].lastConfirmed.type_id);
+  assert.equal((await contract('upgrade', 'widget', ...options)).releases[0].status, 'unchanged');
   assert.equal(next.releases[0].status, 'confirmed');
   assert.equal(next.releases[0].lastConfirmed.type_id, simple.releases[0].lastConfirmed.type_id);
   assert.equal(json(managedScripts).devnet.counter.codeHash, changed.typeId);
@@ -406,6 +433,11 @@ try {
       assert(stdout.includes('Data hash: ' + scripts[name].codeHash));
       assert(stdout.includes(`scripts.devnet[${JSON.stringify(name)}]`));
     }
+    fs.writeFileSync(path.join(app, 'dist', 'first.js'), 'bundle');
+    fs.writeFileSync(path.join(app, 'dist', 'first.js.map'), 'map');
+    await assert.rejects(runTemplate('--only', '*.bc', '--exclude', '*.bc', '--fail-on-empty'), /No deployable/);
+    await runTemplate('--only', 'first.*', '--fail-on-empty', '--privkey-file', key);
+    assert.deepEqual(Object.keys(json(path.join(app, 'deployment', 'scripts.json')).devnet), ['first.bc']);
     fs.rmSync(path.join(app, 'dist', 'second.bc'));
     await runTemplate('--privkey-file', key);
     assert.equal(
@@ -425,7 +457,10 @@ try {
     }
     // Declining a deployment is a successful CLI exit without any broadcast.
     fs.writeFileSync(path.join(app, 'offckb'), '#!/bin/sh\necho "Deployment cancelled."\n');
+    fs.renameSync(path.join(app, 'dist', 'first.bc'), path.join(app, 'dist', 'upper.BC'));
+    fs.writeFileSync(path.join(app, 'dist', '.bc'), 'dotfile');
     const cancelled = await runTemplate();
+    assert.match(cancelled.stdout, /Found 1 contract\(s\): upper/);
     assert.match(cancelled.stdout, /Deployment cancelled/);
     assert.doesNotMatch(cancelled.stdout, /successfully deployed|deployment completed/i);
     console.log(

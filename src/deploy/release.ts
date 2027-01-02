@@ -1,3 +1,4 @@
+import type { SubmissionProgress } from './results';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ccc } from '@ckb-ccc/core';
 import { JsonRpcTransformers as rpc } from '@ckb-ccc/core/advanced';
@@ -47,6 +48,7 @@ async function checkedVersion(
   hash: string,
   index: number,
   file: string,
+  onUnavailable?: () => void,
 ): Promise<{ version: Version; spent: boolean; transaction: Plan['transaction'] } | null> {
   const verified = await confirmed(chain, hash);
   if (!verified) return null;
@@ -64,6 +66,7 @@ async function checkedVersion(
       throw new Error('Code Cell does not match the confirmed transaction.');
   } catch (error) {
     if (!(error instanceof UnavailableCell)) throw error;
+    onUnavailable?.();
     spent = true;
   }
   // The same transaction may already be live again in a newer, shallow block.
@@ -106,10 +109,20 @@ function reserves(other: RecordEntry, hash: string, index: number, typeId?: stri
   );
 }
 
-function samePoint(point: { txHash: string; index: unknown }, hash: string, index: number) {
+export function validOutputIndex(value: unknown) {
+  return (
+    (typeof value === 'number' || (typeof value === 'string' && /^(0x[0-9a-f]+|[0-9]+)$/i.test(value))) &&
+    Number.isInteger(Number(value)) &&
+    Number(value) >= 0 &&
+    Number(value) <= 0xffffffff
+  );
+}
+
+export function samePoint(point: { txHash: string; index: unknown }, hash: string, index: number) {
   return (
     typeof point.txHash === 'string' &&
     point.txHash.toLowerCase() === hash.toLowerCase() &&
+    validOutputIndex(point.index) &&
     Number(point.index) === index
   );
 }
@@ -194,7 +207,7 @@ function checkExport<T>(ws: Workspace, entry: RecordEntry, check: () => T) {
   }
 }
 
-function promote(ws: Workspace, c: RecordEntry, version: Version, spent: boolean) {
+function promote(ws: Workspace, c: RecordEntry, version: Version, spent: boolean, progress?: SubmissionProgress) {
   const r = version.receipt;
   const active = latest(c);
   const replaceBinding = !!version.file;
@@ -227,7 +240,14 @@ function promote(ws: Workspace, c: RecordEntry, version: Version, spent: boolean
   delete c.ownershipWithdrawn;
   if (!replay) delete c.artifactWithdrawn;
   c.unavailable = spent ? 'cell_spent' : c.artifactWithdrawn ? 'artifact_conflict' : undefined;
-  ws.save({ promotion: c.artifactWithdrawn ? undefined : c, priorTomlSha256, replaceBinding });
+  ws.save({
+    promotion: c.artifactWithdrawn ? undefined : c,
+    priorTomlSha256,
+    replaceBinding,
+    onStatusReplaced: () => {
+      if (progress && progress.txHash === version.receipt.tx_hash && ws.summary(c).usable) progress.published = true;
+    },
+  });
 }
 
 function sameChain(entry: RecordEntry, chain: DeployChain) {
@@ -261,7 +281,20 @@ async function refreshInclusion(chain: DeployChain, v: Version) {
   }
 }
 
-export async function refreshEntry(ws: Workspace, chain: DeployChain, entry: RecordEntry) {
+// A missing live Cell alone cannot distinguish a spend from a detached block.
+// Keep the projection withdrawn if the canonicality check cannot finish.
+export function withdrawForRevalidation(ws: Workspace, entry: RecordEntry) {
+  if (entry.pending || entry.unavailable) return;
+  entry.unavailable = 'revalidation_required';
+  ws.save();
+}
+
+export async function refreshEntry(
+  ws: Workspace,
+  chain: DeployChain,
+  entry: RecordEntry,
+  progress?: SubmissionProgress,
+) {
   if (!sameChain(entry, chain)) {
     entry.unavailable = 'chain_changed';
     return;
@@ -282,6 +315,7 @@ export async function refreshEntry(ws: Workspace, chain: DeployChain, entry: Rec
     hash,
     plan ? 0 : active!.receipt.index,
     plan?.artifact.file ?? entry.file,
+    !plan && active ? () => withdrawForRevalidation(ws, entry) : undefined,
   );
   if (!checked) {
     entry.unavailable = plan ? undefined : 'reorg_rollback';
@@ -298,7 +332,8 @@ export async function refreshEntry(ws: Workspace, chain: DeployChain, entry: Rec
     )
       throw new Error('Confirmed deployment differs from the intended code, Type ID, capacity or lock.');
     v.approvalDigest = plan.approvalDigest;
-    promote(ws, entry, v, spent);
+    if (progress) progress.status = 'confirmed';
+    promote(ws, entry, v, spent, progress);
   } else if (active) {
     if (!sameReceipt(active.receipt, v.receipt) || !rpc.scriptTo(active.lock).eq(rpc.scriptTo(v.lock)))
       throw new Error('Confirmed deployment differs from local records.');
@@ -347,13 +382,7 @@ export async function reconcile(ws: Workspace, chain: DeployChain) {
       continue;
     }
     const rawIndex = dep.outPoint?.index;
-    if (
-      (typeof rawIndex !== 'number' && (typeof rawIndex !== 'string' || !/^(0x[0-9a-f]+|[0-9]+)$/.test(rawIndex))) ||
-      !Number.isInteger(Number(rawIndex)) ||
-      Number(rawIndex) < 0 ||
-      Number(rawIndex) > 0xffffffff
-    )
-      throw new Error('Invalid legacy output index for ' + name);
+    if (!validOutputIndex(rawIndex)) throw new Error('Invalid legacy output index for ' + name);
     const point = ccc.OutPoint.from(dep.outPoint);
     const index = Number(point.index);
 
@@ -428,6 +457,32 @@ function newEntry(chain: DeployChain, id: string, key: string, file: string, man
   };
 }
 
+// Reserve hidden legacy keys until their own confirmed receipt is adopted.
+// Case aliases must agree on both the output and script identity.
+export function withdrawnForImport(ws: Workspace, network: Network, name: string, receipt?: Receipt) {
+  const hidden = ws.journal.withdrawn?.[network] ?? {};
+  const keys = Object.keys(hidden).filter((key) => ws.nameKey(key) === ws.nameKey(name));
+  for (const key of keys) {
+    const script = hidden[key];
+    const dep = script?.cellDeps?.[0]?.cellDep;
+    if (
+      !receipt ||
+      !script ||
+      script.cellDeps?.length !== 1 ||
+      dep?.depType !== 'code' ||
+      !dep.outPoint ||
+      !samePoint(dep.outPoint, receipt.tx_hash, receipt.index) ||
+      (receipt.type_id ? script.hashType !== 'type' : !['data', 'data1', 'data2'].includes(script.hashType)) ||
+      script.codeHash !== (receipt.type_id ?? receipt.data_hash) ||
+      (script.dataHash !== undefined && script.dataHash !== receipt.data_hash)
+    )
+      throw new Error(
+        `A withdrawn legacy export conflicts with ${name}. Run offckb contract status --network ${network} with the same --output and reconcile its ownership before deploying.`,
+      );
+  }
+  return keys;
+}
+
 // Stage new bindings until preparation succeeds. An independently verified
 // spend of a tracked Cell invalidates its export even if the import fails.
 export async function stageImport(
@@ -467,6 +522,7 @@ export async function stageImport(
   )
     throw new Error('Migration does not match a confirmed live Cell.');
   const { version, spent } = result;
+  const retiring = withdrawnForImport(ws, chain.network, key, version.receipt);
   const candidate = entry ?? newEntry(chain, id, key, file, managed);
   assertOwnership(ws, candidate, point.txHash, point.index, version.receipt.type_id);
   if (entry) {
@@ -495,6 +551,8 @@ export async function stageImport(
   return {
     version,
     commit() {
+      // Transfer ownership only when committing the verified import, never while staging siblings.
+      for (const name of retiring) delete ws.journal.withdrawn![chain.network]![name];
       const refresh = current && sameReceipt(current.receipt, version.receipt);
       if (refresh && !file) {
         ws.assertArtifact(chain.network, id, candidate.file);
@@ -972,6 +1030,7 @@ export async function publish(
   signature: Signature,
   managed: boolean,
   retry = false,
+  progress: SubmissionProgress = {},
 ) {
   let entry = ws.lookup(chain.network, plan.contractId, plan.name);
   let attempts = 0;
@@ -1038,21 +1097,54 @@ export async function publish(
     attempts: attempts + 1,
     priorTomlSha256,
   };
-  ws.save();
+  try {
+    ws.save({
+      onJournalReplaced: () => {
+        progress.txHash = plan.txHash;
+        progress.status = 'unsent';
+      },
+    });
+  } catch (error) {
+    if (progress.status !== 'unsent') throw error;
+    throw new Error(
+      'Replaced the journal for ' +
+        plan.txHash +
+        ' but did not broadcast it. ' +
+        statusHint(chain.network, ws.root) +
+        ' ' +
+        (error as Error).message,
+    );
+  }
   logger.info('Submitting ' + plan.name + ' ' + plan.txHash);
   try {
+    // Only a persisted intent can reach the RPC. A lost response leaves submission uncertain.
+    progress.status = 'uncertain';
     const returned = await callJsonRpc(chain.rpcUrl, 'send_transaction', [tx]);
     if (returned !== plan.txHash) throw new Error('Unexpected transaction hash returned by node.');
+    progress.status = 'pending';
     // Mainnet finality typically outlasts an interactive command. The durable
     // intent is enough for status to resume without another signature or send.
     if (chain.network === Network.mainnet) return ws.summary(entry);
     const deadline = Date.now() + (chain.network === Network.devnet ? 60000 : 120000);
     do {
-      await refreshEntry(ws, chain, entry);
+      await refreshEntry(ws, chain, entry, progress);
       if (!entry.pending) return ws.summary(entry);
       await delay(chain.network === Network.devnet ? 500 : 4000);
     } while (Date.now() < deadline);
   } catch (e) {
+    if (progress.published)
+      throw new Error(
+        `Confirmed ${plan.txHash} and published deployment records, but sync or cleanup failed. ${statusHint(chain.network, ws.root)} ${(e as Error).message}`,
+      );
+    if ((progress as SubmissionProgress).status === 'confirmed')
+      throw new Error(
+        'Confirmed ' +
+          plan.txHash +
+          ' but failed to save deployment records. ' +
+          statusHint(chain.network, ws.root) +
+          ' ' +
+          (e as Error).message,
+      );
     logger.warn('Confirmation was interrupted: ' + (e as Error).message);
   }
   throw new Error(`Deployment pending ${plan.txHash}. Check before retrying. ${statusHint(chain.network, ws.root)}`);
