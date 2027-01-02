@@ -32,6 +32,7 @@ jest.mock('../src/util/logger', () => ({
   },
 }));
 
+import { firstDeploymentMode } from '../src/deploy/mode';
 import { contractQuick } from '../src/cmd/contract';
 import * as fork from '../src/devnet/fork';
 import * as commands from '../src/deploy/commands';
@@ -69,6 +70,17 @@ describe('deploy command Phase 0 guardrails and filtering', () => {
     setTty(origStdinTty, origCI);
     Object.defineProperty(process.stdin, 'isTTY', { value: origStdinTty, configurable: true });
     Object.defineProperty(process.stdout, 'isTTY', { value: origStdoutTty, configurable: true });
+  });
+
+  it('does not offer first Type ID deployment for a TOML-only history', async () => {
+    setTty(true);
+    const target = path.join(tmpDir, 'counter.bc');
+    fs.writeFileSync(target, 'code');
+    const dir = path.join(tmpDir, 'devnet', 'counter.bc');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'deployment.toml'), 'prior binding');
+    await expect(firstDeploymentMode(Network.devnet, tmpDir, [target], { directoryRun: true })).resolves.toBe(false);
+    expect(mockConfirm).not.toHaveBeenCalled();
   });
 
   it('rejects a fork with a managed output before interacting or touching records', async () => {

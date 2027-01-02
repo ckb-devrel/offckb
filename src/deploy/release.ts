@@ -48,6 +48,7 @@ async function checkedVersion(
   hash: string,
   index: number,
   file: string,
+  onUnavailable?: () => void,
 ): Promise<{ version: Version; spent: boolean; transaction: Plan['transaction'] } | null> {
   const verified = await confirmed(chain, hash);
   if (!verified) return null;
@@ -65,6 +66,7 @@ async function checkedVersion(
       throw new Error('Code Cell does not match the confirmed transaction.');
   } catch (error) {
     if (!(error instanceof UnavailableCell)) throw error;
+    onUnavailable?.();
     spent = true;
   }
   // The same transaction may already be live again in a newer, shallow block.
@@ -279,6 +281,14 @@ async function refreshInclusion(chain: DeployChain, v: Version) {
   }
 }
 
+// A missing live Cell alone cannot distinguish a spend from a detached block.
+// Keep the projection withdrawn if the canonicality check cannot finish.
+export function withdrawForRevalidation(ws: Workspace, entry: RecordEntry) {
+  if (entry.pending || entry.unavailable) return;
+  entry.unavailable = 'revalidation_required';
+  ws.save();
+}
+
 export async function refreshEntry(
   ws: Workspace,
   chain: DeployChain,
@@ -305,6 +315,7 @@ export async function refreshEntry(
     hash,
     plan ? 0 : active!.receipt.index,
     plan?.artifact.file ?? entry.file,
+    !plan && active ? () => withdrawForRevalidation(ws, entry) : undefined,
   );
   if (!checked) {
     entry.unavailable = plan ? undefined : 'reorg_rollback';

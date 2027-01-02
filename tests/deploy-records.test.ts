@@ -731,6 +731,15 @@ describe('fork batch ownership', () => {
     jest.restoreAllMocks();
     fs.rmSync(root, { recursive: true, force: true });
   });
+  it.each([false, true])('rejects a fork TOML without migration before any SDK call (Type ID %s)', async (typeId) => {
+    const dir = path.join(root, 'devnet', 'b.bc');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'deployment.toml');
+    fs.writeFileSync(file, 'prior binding');
+    await expect(run(typeId)).rejects.toThrow(/Fork deployment.toml.*b.bc.*no matching migration/);
+    expect(fs.readFileSync(file, 'utf8')).toBe('prior binding');
+    expect(devnetScripts.buildDevnetCCCClient).not.toHaveBeenCalled();
+  });
   it.each(['cell', 'type', 'artifact'])('blocks duplicate %s claims before sending', async (kind) => {
     if (kind === 'artifact') {
       fs.unlinkSync(path.join(root, 'b.bc'));

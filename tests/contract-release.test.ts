@@ -3061,6 +3061,43 @@ describe('directory deployment review regressions', () => {
     },
   );
 
+  it.each([1, 2])(
+    'withholds an unavailable predecessor when the depth RPC fails during managed check %s',
+    async (stage) => {
+      const { run, chain, tool } = await managed(true);
+      const normal = request.getMockImplementation()!;
+      let reads = 0;
+      request.mockImplementation(async (url, method, params) => {
+        if (method === 'get_live_cell' && ++reads === stage) return { status: 'unknown' };
+        if (reads === stage && method === 'get_block_hash') throw Error('depth RPC offline');
+        return normal(url, method, params);
+      });
+      await expect(run()).rejects.toThrow('depth RPC offline');
+      const disk = new Workspace(root);
+      expect(disk.summary(disk.entries(chain.network)[0])).toMatchObject({
+        usable: false,
+        reason: 'revalidation_required',
+      });
+      expect(disk.scripts.testnet['counter.bc']).toBeUndefined();
+      expect(tool).not.toHaveBeenCalled();
+      request.mockImplementation(normal);
+      expect((await reconcile(disk, chain))[0].usable).toBe(true);
+    },
+  );
+
+  it('classifies a detached predecessor as a rollback after validation finds it unavailable', async () => {
+    const { run, tool, chain, state, plan } = await managed(true);
+    tool.mockImplementationOnce(async (_, cb) => {
+      state.canonical = false;
+      request.mockResolvedValueOnce({ status: 'unknown' });
+      return cb({ ...chain, identity: plan.plugin } as unknown as toolModule.DeployTool);
+    });
+    await expect(run()).rejects.toThrow('Input is not live');
+    const disk = new Workspace(root);
+    expect(disk.summary(disk.entries(chain.network)[0])).toMatchObject({ usable: false, reason: 'reorg_rollback' });
+    expect(disk.scripts.testnet['counter.bc']).toBeUndefined();
+  });
+
   it.each([0, 1])(
     'only withdraws an unavailable predecessor with matching output index %s when RPC goes offline',
     async (index) => {
@@ -3073,6 +3110,7 @@ describe('directory deployment review regressions', () => {
       await expect(run()).rejects.toThrow('Input is not live: ' + plan.txHash + ':' + index);
       const disk = new Workspace(root);
       expect(disk.summary(disk.entries(chain.network)[0]).usable).toBe(index !== 0);
+      if (index === 0) expect(disk.entries(chain.network)[0].unavailable).toBe('revalidation_required');
       expect(!!disk.scripts.testnet['counter.bc']).toBe(index !== 0);
     },
   );

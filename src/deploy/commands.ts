@@ -12,7 +12,15 @@ import { deploymentChain, networkOf } from './chain';
 import { withDeployTool } from './ckb-cli';
 import { addressForKey, safeName } from './identity';
 import { findReceipt, prepareContract, PrepareOptions, readReceipt, selectContract, Selection } from './prepare';
-import { assertCurrent, isSpentPlain, stageImport, publish, refreshEntry, statusHint } from './release';
+import {
+  assertCurrent,
+  isSpentPlain,
+  stageImport,
+  publish,
+  refreshEntry,
+  statusHint,
+  withdrawForRevalidation,
+} from './release';
 import { deploymentArtifactPath } from './toml';
 import { UnavailableCell } from './verify-prepared';
 import { signPlan } from './sign';
@@ -370,10 +378,9 @@ export async function runDeployments(
               Number(error.point.index) === receipt.index
             ) {
               // Withdraw known stale dependencies before any further RPC can fail.
-              predecessor.unavailable = 'cell_spent';
-            } else {
-              await refreshEntry(ws, chain, predecessor);
+              withdrawForRevalidation(ws, predecessor);
             }
+            await refreshEntry(ws, chain, predecessor);
             ws.save();
           } catch (reconcileError) {
             logger.warn('Could not refresh ' + item.id + ' after validation failed: ' + String(reconcileError));

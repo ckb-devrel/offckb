@@ -88,6 +88,7 @@ export async function firstDeploymentMode(
         return true;
       ws.lookup(network, options.id ?? name, name);
       ws.assertArtifact(network, options.id ?? name, binding);
+      if (fs.lstatSync(path.join(path.dirname(folder), 'deployment.toml'), { throwIfNoEntry: false })) return true;
       const dir = fs.lstatSync(folder, { throwIfNoEntry: false });
       if (dir && !dir.isDirectory()) {
         logger.warn('Cannot offer a new Type ID with an invalid migrations directory. Check the history in ' + folder);

@@ -136,6 +136,12 @@ export async function deployBinaries(
     const scriptFile = ws.file('scripts.json');
     for (const item of selected) {
       const prior = forkReceipt(outputFolder, item.file, network, enableTypeId, context.firstOnly);
+      const { dir } = ws.preflightExport(network, item.name);
+      if (!prior && fs.lstatSync(path.join(dir, 'deployment.toml'), { throwIfNoEntry: false })) {
+        throw new Error(
+          `Fork deployment.toml for ${item.name} has no matching migration. Preserve the records and reconcile them against the fork before deploying, or use a fresh --output directory.`,
+        );
+      }
       if (prior) claimReceipt(claims, prior);
       const exported = ws.scripts[network];
       if (prior) {
