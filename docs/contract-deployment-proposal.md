@@ -1,5 +1,7 @@
 # OffCKB 合约部署与发布管理方案
 
+> 项目级部署的目标体验、公开文件与内部状态的边界、后续验收场景见[项目与合约管理的目标体验](projects-and-contracts.md)。本文保留现有部署机制与验证记录。
+
 本文记录从 [v0.5.1](https://github.com/ckb-devrel/offckb/releases/tag/v0.5.1) 迁入的路径、当前实现和待验收项目。[#597](https://github.com/ckb-devrel/offckb/issues/597) 的验收场景是沿用已有 Rust 合约，在 Devnet 部署、在 Pudge Testnet 升级 Type ID，并通过 `@ckb-ccc/core` 直接使用导出产物。
 
 ## 当前进展
